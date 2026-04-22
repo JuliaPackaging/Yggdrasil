@@ -1,0 +1,21 @@
+Add a 'programs' option to build only libcrystfel.
+
+--- a/meson.build
++++ b/meson.build
+@@ -103,6 +103,10 @@
+ 
+ subdir('libcrystfel')
+ 
++if not get_option('programs')
++  subdir_done()
++endif
++
+ # ************************ The programs ************************
+ 
+ configure_file(input: 'config.h.in',
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -1 +1,3 @@
+ option('hdf5', type: 'feature', value: 'enabled')
++option('programs', type: 'boolean', value: true,
++       description: 'Build the programs and tests, not only libcrystfel')
