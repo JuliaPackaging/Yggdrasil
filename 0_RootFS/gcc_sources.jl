@@ -335,17 +335,7 @@ function gcc_sources(gcc_version::VersionNumber, compiler_target::Platform; kwar
             ]
         end
     elseif Sys.isfreebsd(compiler_target)
-        if arch(compiler_target) == "aarch64"
-            libc_sources = [
-                ArchiveSource("http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/arm64/14.1-RELEASE/base.txz",
-                              "b25830252e0dce0161004a5b69a159cbbd92d5e92ae362b06158dbb3f2568d32"),
-            ]
-        else
-            libc_sources = [
-                ArchiveSource("http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/amd64/13.4-RELEASE/base.txz",
-                              "8e13b0a93daba349b8d28ad246d7beb327659b2ef4fe44d89f447392daec5a7c"),
-            ]
-        end
+        libc_sources = [freebsd_base_source(compiler_target)]
     elseif Sys.iswindows(compiler_target)
         libc_sources = [
             ArchiveSource("https://sourceforge.net/projects/mingw-w64/files/mingw-w64/mingw-w64-release/mingw-w64-v11.0.1.tar.bz2",
