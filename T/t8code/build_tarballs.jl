@@ -25,14 +25,6 @@ if [[ "${target}" == *-mingw* ]]; then
   ln -s $(which mpiexec.exe) /workspace/destdir/bin/mpiexec
 fi
 
-# Hard link OpenCASCADE
-OCC_FLAGS=(
-  -DT8CODE_ENABLE_OCC=ON
-  -DOpenCASCADE_FOUND=TRUE
-  -DOpenCASCADE_INCLUDE_DIR="${includedir}/opencascade"
-  -DOpenCASCADE_LINK_DIRECTORY="${prefix}/lib"
-)
-
 cmake . \
       -B build \
       -DCMAKE_INSTALL_PREFIX=${prefix} \
@@ -50,7 +42,7 @@ cmake . \
       -DT8CODE_BUILD_TESTS=OFF \
       -DT8CODE_BUILD_TUTORIALS=OFF \
       -DT8CODE_ENABLE_MPI=ON \
-      "${OCC_FLAGS[@]}"
+      -DT8CODE_ENABLE_OCC=ON
 
 # Fixes for mingw, which is WIN32 for cmake, but uses Linux syntax
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/mingw.patch"
