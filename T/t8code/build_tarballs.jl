@@ -94,10 +94,14 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    # Fix Zlib_jll version to v1.4.0 since v1.4.1 from BinaryBuilder2 only provides
-    # FreeBSD 14.1 artifacts, so the x86_64 FreeBSD 13.4 builds would not find libz and linking against libmpi fails.
+    # Zlib_jll v1.4.1, XML2_jll v2.15.5 and Libiconv_jll v1.18.1 are built with BinaryBuilder2 and only provide
+    # FreeBSD 14.1 artifacts, so the x86_64 FreeBSD 13.4 build finds none and linking against libmpi fails.
+    # Once https://github.com/JuliaPackaging/Yggdrasil/pull/15736 or another fix moves x86_64 FreeBSD builds to 14.1, remove the
+    # XML2_jll and Libiconv_jll entries and the v"1.4.0" from Zlib_jll (libt8 links libz, so Zlib_jll stays).
     Dependency(PackageSpec(name="Zlib_jll", uuid="83775a58-1f1d-513f-b197-d71354ab007a"), v"1.4.0";
                compat="1.2.12"),
+    BuildDependency(PackageSpec(name="XML2_jll", uuid="02c8fc9c-b97f-50b9-bbe4-9be30ff0a78a", version="2.15.4")),
+    BuildDependency(PackageSpec(name="Libiconv_jll", uuid="94ce4f54-9a6c-5748-9c1c-f9c7231a4531", version="1.18.0")),
     # OCCT sonames carry major.minor (libTKernel.so.7.9): a new minor is ABI-breaking
     Dependency(PackageSpec(name="OCCT_jll", uuid="baad4e97-8daa-5946-aac2-2edac59d34e1"); compat="~7.9.3"),
 ]
