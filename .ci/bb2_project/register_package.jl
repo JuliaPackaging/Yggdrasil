@@ -7,8 +7,8 @@ using BinaryBuilder2: import_archives
 #
 # With `BB2_EXPORT_DIR` set (for the load check), nothing is deployed or registered anywhere:
 # the projects are registered into a throwaway local universe, and each JLL version that
-# it registers is exported, with the universe's registry, to a depot in that directory
-# (see `load_check/export_depot.jl`).
+# it registers is exported, with the universe's registry, to a depot and its artifacts to
+# tarballs, in that directory (see `load_check/export_depot.jl`).
 const EXPORT_DIR = get(ENV, "BB2_EXPORT_DIR", nothing)
 EXPORT_DIR === nothing || include(joinpath(@__DIR__, "load_check", "export_depot.jl"))
 meta = BuildMeta(;

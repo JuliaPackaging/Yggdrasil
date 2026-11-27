@@ -314,9 +314,10 @@ function render(rs::AbstractRegisterStep)
 end
 
 # Registers the BinaryBuilder2 packages that a build builds (`projects`, in dependency
-# order) into a local universe without deploying them, and uploads their JLLs, with their
-# artifacts and a registry for them, as the depot `jll-depot.tar.gz`.  On pull requests,
-# this runs the pull request's code, but without any secrets.
+# order) into a local universe without deploying them, and uploads their JLLs, with a
+# registry for them, as the depot `jll-depot.tar.gz`, and each of their artifacts that a
+# load-check agent may install as `jll-artifacts/<hash>.tar.gz`.  On pull requests, this
+# runs the pull request's code, but without any secrets.
 struct BB2PackageStep <: AbstractStep
     projects::Vector{String}
     dependencies::Vector{AbstractStep}
@@ -333,12 +334,13 @@ function render(ps::BB2PackageStep)
         :timeout_in_minutes => 90,
         :commands => [".ci/bb2_project/load_check/package_jlls.sh $(join(ps.projects, " "))"],
         :env => env(),
-        :artifacts => ["jll-depot.tar.gz"],
+        :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
     )
 end
 
-# Installs JLLs from the depot that `package_key` uploaded on Julia `julia_version`, next
-# to a fresh `General`, and loads them and their products: those of `jlls`
+# Installs JLLs from the depot that `package_key` uploaded on Julia `julia_version`, with
+# those of its artifacts that this Julia selects, next to a fresh `General`, and loads them
+# and their products: those of `jlls`
 # (`<Name>_jll@<version>`) that, with `oldest_only`, have a `julia` compat that allows no
 # older Julia (see `oldest_julia()`), otherwise all of them.
 struct BB2LoadCheckStep <: AbstractStep
@@ -363,7 +365,7 @@ function render(ls::BB2LoadCheckStep)
             "buildkite-agent artifact download jll-depot.tar.gz . --step $(ls.package_key)",
             ".ci/bb2_project/load_check/load_check.sh jll-depot.tar.gz$(ls.oldest_only ? " --oldest-julia-only" : "") $(join(ls.jlls, " "))",
         ],
-        :env => env(),
+        :env => merge(env(), Dict("BB2_PACKAGE_STEP" => ls.package_key)),
     )
 end
 
