@@ -1,0 +1,38 @@
+Backport of PR middle-end/108300 (LIU Hao, 2023-01-07, GCC 13), gcc/ part:
+define WIN32_LEAN_AND_MEAN before <windows.h>.  Without it, current mingw-w64
+headers pulled in by <windows.h> redeclare abort() after gcc/system.h has
+made it a macro, which breaks the mingw-hosted (native) build.
+
+diff -ru a/gcc/diagnostic-color.c b/gcc/diagnostic-color.c
+--- a/gcc/diagnostic-color.c
++++ b/gcc/diagnostic-color.c
+@@ -21,6 +21,7 @@
+ #include "diagnostic-color.h"
+ 
+ #ifdef __MINGW32__
++#  define WIN32_LEAN_AND_MEAN
+ #  include <windows.h>
+ #endif
+ 
+diff -ru a/gcc/plugin.c b/gcc/plugin.c
+--- a/gcc/plugin.c
++++ b/gcc/plugin.c
+@@ -41,6 +41,7 @@
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
++#define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+ #endif
+ 
+diff -ru a/gcc/prefix.c b/gcc/prefix.c
+--- a/gcc/prefix.c
++++ b/gcc/prefix.c
+@@ -67,6 +67,7 @@
+ #include "system.h"
+ #include "coretypes.h"
+ #if defined(_WIN32) && defined(ENABLE_WIN32_REGISTRY)
++#define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+ #endif
+ #include "prefix.h"
