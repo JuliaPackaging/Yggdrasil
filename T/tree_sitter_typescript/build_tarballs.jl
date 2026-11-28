@@ -41,6 +41,7 @@ platforms = supported_platforms()
 # The products that we will ensure are always built
 products = [
     LibraryProduct("libtreesitter_typescript", :libtreesitter_typescript),
+    LibraryProduct("libtreesitter_tsx", :libtreesitter_tsx),
 ]
 
 # Dependencies that must be installed before this package can be built
