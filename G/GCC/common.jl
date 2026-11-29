@@ -2,6 +2,17 @@ using BinaryBuilder2
 using BinaryBuilder2: BuildTargetSpec, gcc_platform, get_target_spec_by_name, get_default_target_spec,
                       default_build_spec_generator
 
+# Download URLs for GNU release tarballs (`path` is relative to `gnu/`), and for the
+# prerequisites in GCC's `infrastructure` directory, tried in order.
+gnu_urls(path) = ["https://mirrors.kernel.org/gnu/$(path)",
+                  "https://ftp.gnu.org/gnu/$(path)",
+                  "https://ftpmirror.gnu.org/$(path)"]
+gcc_release_urls(version) = [gnu_urls("gcc/gcc-$(version)/gcc-$(version).tar.xz");
+                             "https://sourceware.org/pub/gcc/releases/gcc-$(version)/gcc-$(version).tar.xz"]
+gcc_infrastructure_urls(file) = ["https://gcc.gnu.org/pub/gcc/infrastructure/$(file)",
+                                 "https://sourceware.org/pub/gcc/infrastructure/$(file)",
+                                 "https://libisl.sourceforge.io/$(file)"]
+
 # GCC cross and native compilers, the compilers behind `CToolchain(; vendor=:gcc)`.
 # Each build is split into four JLLs:
 # - `GCC_jll`: the compiler itself, for the `CrossPlatform(host => target)`
