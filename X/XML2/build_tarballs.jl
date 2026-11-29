@@ -11,8 +11,12 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/libxml2-*
 
+# Schematron is off by default since libxml2 2.15, but distribution and conda
+# builds of the same soname (libxml2.so.16) export it, and code built against
+# them (e.g. lxml) fails to load when this library is already in the process.
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} \
     --without-python \
+    --with-schematron \
     --disable-static \
     --with-zlib=${prefix} \
     --with-iconv=${prefix}
