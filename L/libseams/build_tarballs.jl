@@ -7,18 +7,17 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libseams"
-version = v"2.14.2"
+version = v"2.15.0"
 
 # The source archive carries the patched dependencies and Cargo vendor trees.
 sources = [
     ArchiveSource("https://github.com/d-SEAMS/seams-core/releases/download/v$(version)/seams-core-$(version).tar.gz",
-                  "4336e91c672f63c6b0a2dea9e05192c3cfcc9b0046b490958e646d56d1744e67"),
+                  "43a97f0fa938b2e11dd7efb32a5abfcdacdf0779c8ee7cd8ff5a154b27f995ca"),
     DirectorySource(joinpath(@__DIR__, "bundled"); target = "seams-overlays"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/seams-core-*
-atomic_patch -p1 ${WORKSPACE}/srcdir/seams-overlays/patches/cargo-cross-artifacts.patch
 export CARGO_NET_OFFLINE=true
 export CARGO_BUILD_TARGET="${rust_target}"
 # The C dependencies of Rust crates use the target compiler and archiver.
