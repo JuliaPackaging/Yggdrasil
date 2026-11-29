@@ -1,5 +1,6 @@
 using BinaryBuilder2
 using BinaryBuilder2: BuildTargetSpec, gcc_platform
+using BinaryBuilder2.BinaryBuilderToolchains: macos_sdk_platform
 
 # A bootstrap GCC for macOS and FreeBSD targets.  crosstool-ng (which builds `GCCBootstrap`)
 # supports neither, so this builds GCC directly against the target's SDK/sysroot.  It is the
@@ -47,10 +48,22 @@ ln -s "$(which "${HOST_CXXFILT}")" /usr/local/bin/c++filt
 if [[ "${target}" == *-darwin* ]]; then
     GCC_CONF_ARGS+=( --enable-plugin )
 
-    # GCC doesn't know how to use availability macros properly, so tell it not to use functions
-    # that are available only starting in later macOS versions such as `clock_gettime` or `mkostemp`
+    # The new compiler (`xgcc`) builds the target libraries for the macOS version in
+    # MACOSX_DEPLOYMENT_TARGET.  These are BinaryBuilderToolchains' default deployment targets,
+    # which the target triplets (x86_64-apple-darwin14, aarch64-apple-darwin20) also encode.
+    if [[ "${target}" == x86_64-* ]]; then
+        export MACOSX_DEPLOYMENT_TARGET=10.10
+    else
+        export MACOSX_DEPLOYMENT_TARGET=11.0
+    fi
+
+    # GCC ignores the SDK's availability annotations, so tell it not to use functions that
+    # macOS 10.10 doesn't have: `clock_gettime` and `mkostemp` are available from macOS 10.12,
+    # `utimensat` from macOS 10.13 and `aligned_alloc` from macOS 10.15.
     export ac_cv_func_clock_gettime=no
     export ac_cv_func_mkostemp=no
+    export ac_cv_func_aligned_alloc=no
+    export glibcxx_cv_utimensat=no
 elif [[ "${target}" == *-freebsd ]]; then
     # GCC needs the FreeBSD version in the target triplet
     target_suffix="${FREEBSD_TARGET_SDK}"
@@ -161,7 +174,8 @@ products = [
 function gcc_build_spec_generator(host, platform)
     target_str = triplet(gcc_platform(platform.target))
     if Sys.isapple(platform.target)
-        sysroot = JLLSource("macOSSDK_jll", platform.target; version=v"11.1.1", target=target_str)
+        # `macOSSDK_jll` exists only for the SDK's own macOS version
+        sysroot = JLLSource("macOSSDK_jll", macos_sdk_platform(platform.target); version=v"11.1.1", target=target_str)
     elseif Sys.isfreebsd(platform.target)
         sysroot = JLLSource("FreeBSDSysroot_jll", platform.target; version=v"14.1.0", target=target_str)
     else
