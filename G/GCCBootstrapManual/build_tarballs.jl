@@ -8,19 +8,30 @@ using BinaryBuilder2.BinaryBuilderToolchains: macos_sdk_platform
 name = "GCCBootstrapManual"
 version = v"14.2.0"
 
+# Download URLs for GNU release tarballs (`path` is relative to `gnu/`), and for the
+# prerequisites in GCC's `infrastructure` directory, tried in order.
+gnu_urls(path) = ["https://mirrors.kernel.org/gnu/$(path)",
+                  "https://ftp.gnu.org/gnu/$(path)",
+                  "https://ftpmirror.gnu.org/$(path)"]
+gcc_release_urls(version) = [gnu_urls("gcc/gcc-$(version)/gcc-$(version).tar.xz");
+                             "https://sourceware.org/pub/gcc/releases/gcc-$(version)/gcc-$(version).tar.xz"]
+gcc_infrastructure_urls(file) = ["https://gcc.gnu.org/pub/gcc/infrastructure/$(file)",
+                                 "https://sourceware.org/pub/gcc/infrastructure/$(file)",
+                                 "https://libisl.sourceforge.io/$(file)"]
+
 sources = [
-    ArchiveSource("https://mirrors.kernel.org/gnu/gcc/gcc-$(version)/gcc-$(version).tar.xz",
+    ArchiveSource(gcc_release_urls(version),
                   "a7b39bc69cbf9e25826c5a60ab26477001f7c08d85cec04bc0e29cabed6f3cc9"),
-    ArchiveSource("https://mirrors.kernel.org/gnu/mpfr/mpfr-4.1.0.tar.xz",
+    ArchiveSource(gnu_urls("mpfr/mpfr-4.1.0.tar.xz"),
                   "0c98a3f1732ff6ca4ea690552079da9c597872d30e96ec28414ee23c95558a7f";
                   target="gcc-$(version)"),
-    ArchiveSource("https://mirrors.kernel.org/gnu/mpc/mpc-1.2.1.tar.gz",
+    ArchiveSource(gnu_urls("mpc/mpc-1.2.1.tar.gz"),
                   "17503d2c395dfcf106b622dc142683c1199431d095367c6aacba6eec30340459";
                   target="gcc-$(version)"),
-    ArchiveSource("https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.24.tar.bz2",
+    ArchiveSource(gcc_infrastructure_urls("isl-0.24.tar.bz2"),
                   "fcf78dd9656c10eb8cf9fbd5f59a0b6b01386205fe1934b3b287a0a1898145c0";
                   target="gcc-$(version)"),
-    ArchiveSource("https://mirrors.kernel.org/gnu/gmp/gmp-6.2.1.tar.xz",
+    ArchiveSource(gnu_urls("gmp/gmp-6.2.1.tar.xz"),
                   "fd4829912cddd12f84181c3451cc752be224643e87fac497b69edddadc49b4f2";
                   target="gcc-$(version)"),
     DirectorySource("./bundled/patches"; target="patches"),
