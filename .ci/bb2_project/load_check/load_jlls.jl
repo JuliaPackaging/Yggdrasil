@@ -3,6 +3,11 @@
 # registries hold the JLLs; `General` is added unless the depot already holds it.
 #
 #   julia load_jlls.jl [--oldest-julia-only] <Name_jll>@<version>...
+#   julia load_jlls.jl --list-artifacts
+#
+# With `--list-artifacts`, it only prints the tree hash of each artifact that the running
+# Julia's Pkg installs with the JLL versions in the depot's `packages` directory, one per
+# line, so that only those need to be put into the depot.
 #
 # With `--oldest-julia-only`, it skips the JLLs whose `julia` compat allows an older Julia
 # than the running one (counting from v1.3), reading it from each JLL version in the
@@ -28,6 +33,7 @@ using Pkg: PackageSpec
 const TOML = Pkg.TOML
 
 oldest_julia_only = "--oldest-julia-only" in ARGS
+list_artifacts = "--list-artifacts" in ARGS
 # Internal: check the one JLL given, in this process
 single = "--single" in ARGS
 jlls = Tuple{String,VersionNumber}[]
@@ -218,6 +224,45 @@ function check_jll(name::String, version::VersionNumber)
         println("    checked $(num_checked) product(s)")
     end
     return problems
+end
+
+# The tree hashes of the artifacts that Pkg installs on the running Julia with the package
+# version in `package_dir`, selected as `Pkg.add()` selects them
+function installed_artifacts(package_dir::String)
+    if isdefined(Pkg.Operations, :collect_artifacts)
+        return [meta["git-tree-sha1"] for (_, metas) in Pkg.Operations.collect_artifacts(package_dir)
+                for meta in values(metas)]
+    end
+    # Before Julia v1.7, as `Pkg.Artifacts.ensure_all_artifacts_installed()` does
+    hashes = String[]
+    for file in Pkg.Artifacts.artifact_names
+        artifacts_toml = joinpath(package_dir, file)
+        isfile(artifacts_toml) || continue
+        artifact_dict = TOML.parsefile(artifacts_toml)
+        for name in keys(artifact_dict)
+            meta = Pkg.Artifacts.artifact_meta(name, artifact_dict, artifacts_toml)
+            (meta === nothing || get(meta, "lazy", false)) && continue
+            push!(hashes, meta["git-tree-sha1"])
+        end
+        break
+    end
+    return hashes
+end
+
+if list_artifacts
+    packages = joinpath(first(DEPOT_PATH), "packages")
+    hashes = String[]
+    for name in readdir(packages), slug in readdir(joinpath(packages, name))
+        # When Pkg cannot select the artifacts, e.g. because it cannot parse a platform,
+        # installing the JLL fails the same way in its check
+        try
+            append!(hashes, installed_artifacts(joinpath(packages, name, slug)))
+        catch e
+            @warn("Cannot select the artifacts of $(name) ($(slug))", exception=e)
+        end
+    end
+    foreach(println, unique(hashes))
+    exit(0)
 end
 
 if !single && !isdir(joinpath(first(DEPOT_PATH), "registries", "General"))
