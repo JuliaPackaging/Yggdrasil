@@ -106,10 +106,11 @@ elif [[ "${target}" == *-darwin* ]]; then
 
     # GCC ignores the SDK's availability annotations, so tell it not to use functions that
     # macOS 10.10 doesn't have: `clock_gettime` and `mkostemp` are available from macOS 10.12,
-    # `aligned_alloc` from macOS 10.15.
+    # `utimensat` from macOS 10.13 and `aligned_alloc` from macOS 10.15.
     export ac_cv_func_clock_gettime=no
     export ac_cv_func_mkostemp=no
     export ac_cv_func_aligned_alloc=no
+    export glibcxx_cv_utimensat=no
 
     # Without `-sdk_version`, ld64 leaves LC_BUILD_VERSION's SDK version of the runtime
     # dylibs (libstdc++, libgcc_s, ...) unset, which macOS 26's stricter dyld rejects.
