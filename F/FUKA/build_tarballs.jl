@@ -27,27 +27,13 @@ cp -rv ${WORKSPACE}/srcdir/files/. .
 
 export MPITRAMPOLINE_CC=${CC} MPITRAMPOLINE_CXX=${CXX} MPITRAMPOLINE_FC=${FC}
 
-if [[ ${target} == *-mingw* ]]; then
-    LBT=blastrampoline-5
-else
-    LBT=blastrampoline
-fi
-
 cmake_args=(
     -DCMAKE_INSTALL_PREFIX=${prefix}
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN}
     -DCMAKE_BUILD_TYPE=Release
     -DMPI_HOME=${prefix}
-    -DLAPACK_LIBRARIES=${LBT}
+    -DLAPACK_LIBRARIES=blastrampoline
 )
-if [[ ${target} == *-mingw* ]]; then
-    # SCALAPACK32_jll installs only its DLL, in ${libdir}
-    export LDFLAGS="-L${libdir}"
-    cmake_args+=(-DMPI_GUESS_LIBRARY_NAME=MSMPI)
-    if [[ ${target} == x86_64-* ]]; then
-        cmake_args+=(-DMPI_C_LIBRARIES=msmpi64)
-    fi
-fi
 
 cmake -B build "${cmake_args[@]}"
 cmake --build build --parallel ${nproc}
@@ -70,6 +56,8 @@ augment_platform_block = """
 platforms = supported_platforms()
 # include/implementation/flat_hash_map.hpp keeps primes up to 2^63 in a size_t array
 filter!(p -> nbits(p) == 64, platforms)
+# Windows is not supported upstream: FUKA opens its binary files in text mode
+filter!(!Sys.iswindows, platforms)
 platforms = expand_cxxstring_abis(platforms)
 platforms, platform_dependencies = MPI.augment_platforms(platforms)
 
