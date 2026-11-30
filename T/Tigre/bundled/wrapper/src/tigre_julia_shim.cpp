@@ -2,14 +2,12 @@
 
 #include <algorithm>
 #include <cstring>
-#include <functional>
-#include <string>
 #include <vector>
+#include <cuda_runtime_api.h>
 
 #include "GpuIds.hpp"
 #include "GD_AwTV.hpp"
 #include "GD_TV.hpp"
-#undef GD_TV_HPP
 #include "PICCS.hpp"
 #include "Siddon_projection.hpp"
 #include "Siddon_projection_parallel.hpp"
@@ -86,7 +84,8 @@ GpuIds make_gpu_ids(const int* gpu_ids, int gpu_count) {
     return ids;
 }
 
-int wrap_call(const char* tag, const std::function<void()>& fn) {
+template <typename Function>
+int wrap_call(const char* tag, Function&& fn) {
     try {
         tigre_julia_clear_last_error();
         fn();
@@ -296,15 +295,31 @@ extern "C" int tigre_julia_piccs_tv(
 }
 
 extern "C" int tigre_julia_get_gpu_name(int device_id, char* name, size_t name_len) {
+    constexpr const char* tag = "tigre_julia_get_gpu_name";
+    if (name != nullptr && name_len > 0) {
+        name[0] = '\0';
+    }
     if (name == nullptr || name_len == 0 || device_id < 0) {
-        tigre_julia_set_last_error("tigre_julia_get_gpu_name", "invalid output buffer");
+        tigre_julia_set_last_error(tag, device_id < 0 ? "negative GPU ID" : "invalid output buffer");
         return TIGRE_JULIA_STATUS_INVALID_ARGUMENT;
     }
 
-    char local_name[128];
-    GetGpuName(device_id, local_name);
-    std::strncpy(name, local_name, name_len - 1);
-    name[name_len - 1] = '\0';
+    cudaDeviceProp properties{};
+    const cudaError_t status = cudaGetDeviceProperties(&properties, device_id);
+    if (status != cudaSuccess) {
+        tigre_julia_set_last_error(tag, cudaGetErrorString(status));
+        return status == cudaErrorInvalidDevice ? TIGRE_JULIA_STATUS_INVALID_ARGUMENT
+                                                : TIGRE_JULIA_STATUS_RUNTIME_ERROR;
+    }
+
+    const char* end = static_cast<const char*>(
+        std::memchr(properties.name, '\0', sizeof(properties.name)));
+    const size_t available = end == nullptr ? sizeof(properties.name)
+                                            : static_cast<size_t>(end - properties.name);
+    const size_t copied = std::min(available, name_len - 1);
+    std::memcpy(name, properties.name, copied);
+    name[copied] = '\0';
+    tigre_julia_clear_last_error();
     return TIGRE_JULIA_STATUS_SUCCESS;
 }
 

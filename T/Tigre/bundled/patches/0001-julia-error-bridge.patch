@@ -1,0 +1,76 @@
+Julia error bridge against CERN/TIGRE v3.3.1 (9341da7bcc21089a0483d40b8ad103836bd3c318).
+Adapted from the Builder4Tigre overlay sourced from Tigre.jl da939625f5934c181c1b68f8f03c9922b64f7f71.
+
+--- a/Common/CUDA/TIGRE_common.hpp
++++ b/Common/CUDA/TIGRE_common.hpp
+@@ -7,11 +7,12 @@
+ #define PRINT_HERE printf(__HERE__);printf
+ // #define PRINT_HERE (void*)0
+
+-#if defined(IS_FOR_PYTIGRE)
++#if defined(IS_FOR_PYTIGRE) || defined(IS_FOR_JULIA_TIGRE)
+ #ifndef IS_FOR_MATLAB_TIGRE
+     #define IS_FOR_MATLAB_TIGRE 0
+ #endif  // IS_FOR_MATLAB_TIGRE
+ #include <stddef.h>
++#include <stdio.h>
+ #include <stdexcept>
+ #include <string>
+ void mexPrintf(const char*, ...);
+@@ -26,7 +27,13 @@
+ // Report a failed CUDA call. `where` is what TIGRE was doing, `what` the CUDA
+ // error string.
+ inline void tigreCudaError(const char* tag, const char* where, const char* what) {
++#if defined(IS_FOR_JULIA_TIGRE)
++    char message[512];
++    snprintf(message, sizeof(message), "%s: %s", where, what);
++    mexErrMsgIdAndTxt(tag, message);
++#else
+     throw std::runtime_error(std::string(tag) + ": " + where + ": " + what);
++#endif
+ }
+ // Code that only runs in the MATLAB build. Used for the cudaDeviceReset() some
+ // error macros do before raising: in Python, where the error can now be caught,
+--- a/Common/CUDA/TIGRE_common.cpp
++++ b/Common/CUDA/TIGRE_common.cpp
+@@ -1,10 +1,13 @@
+-#if defined(IS_FOR_PYTIGRE)
++#if defined(IS_FOR_PYTIGRE) || defined(IS_FOR_JULIA_TIGRE)
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <stdarg.h>
+ #include <string>
+ #include <vector>
+ #include "TIGRE_common.hpp"
++#if defined(IS_FOR_JULIA_TIGRE)
++#include "tigre_julia_runtime.hpp"
++#endif
+ void mexPrintf(const char* format, ...) {
+     PRINT_HERE("");
+     va_list argpointer;
+@@ -15,9 +18,18 @@
+ // Raised to Python as RuntimeError (Cython `except +`). This used to exit(1),
+ // which ended the whole Python process on any CUDA error (#853).
+ void mexErrMsgIdAndTxt(const char* pcTag, const char* pcMsg) {
++#if defined(IS_FOR_JULIA_TIGRE)
++    tigre_julia_throw(pcTag, pcMsg);
++#else
+     throw std::runtime_error(std::string(pcTag) + ": " + pcMsg);
++#endif
+ }
+
++#if defined(IS_FOR_JULIA_TIGRE)
++void mexWarnMsgIdAndTxt(const char* pcTag, const char* pcMsg) {
++    mexPrintf("%s %s\n", pcTag, pcMsg);
++}
++#else
+ // Queued and raised as Python warnings after the call, so Python shows each
+ // one once instead of TIGRE printing it on every call. One queue per extension
+ // module; calls into a module are sequential (they hold the GIL).
+@@ -42,4 +54,5 @@
+ void tigreClearWarnings() {
+     pendingWarnings().clear();
+ }
+-#endif  // IS_FOR_PYTIGRE
++#endif  // IS_FOR_JULIA_TIGRE
++#endif  // IS_FOR_PYTIGRE || IS_FOR_JULIA_TIGRE

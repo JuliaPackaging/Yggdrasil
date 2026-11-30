@@ -1,52 +1,35 @@
 # build_tarballs.jl
 # BinaryBuilder.jl recipe for Tigre_jll (libtigre)
 
-using BinaryBuilder, Pkg
-using Base.BinaryPlatforms: arch
+using BinaryBuilder
+using Base.BinaryPlatforms: arch, libc, os, triplet
 
 include("../../fancy_toys.jl")
 include("../../platforms/cuda.jl")
 
 name = "Tigre"
-version = v"3.1.3"
+version = v"3.3.1"
 
-# Sources: CERN/TIGRE upstream GitSource and bundled Julia shims/overlays
-# Note: GitHub automatic tarball archives are rejected by BinaryBuilderBase due to unstable checksums.
-# GitSource with a pinned commit hash and release tag is the standard, stable source format in Yggdrasil.
 sources = [
     GitSource(
         "https://github.com/CERN/TIGRE.git",
-        "9aad4fe623e8e0dbc5fed32958973e1173185ea0";
+        "9341da7bcc21089a0483d40b8ad103836bd3c318";
         tag = "v$(version)",
     ),
-    DirectorySource("./bundled"),
+    DirectorySource(joinpath(@__DIR__, "bundled")),
 ]
 
 # Bash script executed inside BinaryBuilder sandbox
 script = raw"""
 cd ${WORKSPACE}/srcdir/TIGRE
 
-# 1. Normalize line endings to LF (upstream CERN/TIGRE has mixed CRLF/LF line endings)
+# Upstream mixes CRLF and LF. The Julia bridge patch expects LF.
 find Common/CUDA -type f -exec dos2unix {} +
-
-# 2. Apply patches from bundled/patches
-if [ -d "${WORKSPACE}/srcdir/patches" ]; then
-    for f in ${WORKSPACE}/srcdir/patches/*.patch; do
-        echo "Applying patch ${f}..."
-        atomic_patch -p1 ${f}
-    done
-fi
-
-# 3. Apply overlay files to Common/CUDA
-if [ -d "${WORKSPACE}/srcdir/overlay" ]; then
-    echo "Applying overlays to Common/CUDA..."
-    cp -fv ${WORKSPACE}/srcdir/overlay/TIGRE_common.hpp Common/CUDA/
-    cp -fv ${WORKSPACE}/srcdir/overlay/TIGRE_common.cpp Common/CUDA/
-fi
+atomic_patch -p1 "${WORKSPACE}/srcdir/patches/0001-julia-error-bridge.patch"
 
 COMMON_DIR="Common/CUDA"
 
-# 4. Collect source files
+# Build the C/CUDA core and Julia C ABI without the Python or MATLAB frontends.
 UPSTREAM_SOURCES=(
     "${COMMON_DIR}/projection.cpp"
     "${COMMON_DIR}/TIGRE_common.cpp"
@@ -70,7 +53,7 @@ WRAPPER_SOURCES=(
     "${WORKSPACE}/srcdir/wrapper/src/tigre_julia_shim.cpp"
 )
 
-# 5. Locate CUDA toolkit and nvcc compiler
+
 CUDA_HOME="${prefix}/cuda"
 NVCC="${CUDA_HOME}/bin/nvcc"
 
@@ -88,24 +71,37 @@ LIB_FLAGS=(
     "-lcudart"
 )
 
-mkdir -p "${libdir}"
+mkdir -pv "${libdir}"
+objects=()
+for source in "${UPSTREAM_SOURCES[@]}" "${WRAPPER_SOURCES[@]}"; do
+    object="${WORKSPACE}/$(basename "${source}").o"
+    "${NVCC}" -c -O3 --std=c++14 -Xcompiler=-fPIC -DIS_FOR_JULIA_TIGRE \
+        "${INCLUDE_FLAGS[@]}" "${ARCH_FLAGS[@]}" "${source}" -o "${object}"
+    objects+=("${object}")
+done
 
-# 6. Compile shared library libtigre
-echo "Compiling libtigre..."
-${NVCC} --shared -O3 --std=c++14 \
-    --cudart shared \
-    --expt-relaxed-constexpr \
-    -Xcompiler=-fPIC \
-    -Xlinker=--allow-multiple-definition \
-    -DIS_FOR_JULIA_TIGRE \
-    "${INCLUDE_FLAGS[@]}" \
-    "${ARCH_FLAGS[@]}" \
-    "${UPSTREAM_SOURCES[@]}" \
-    "${WRAPPER_SOURCES[@]}" \
-    "${LIB_FLAGS[@]}" \
-    -o "${libdir}/libtigre.${dlext}"
+# The shared projector helpers have several strong definitions. Keep the ray
+# interpolated definitions for cross-file calls and localize the other copies.
+"${target}-objcopy" --localize-symbol=_Z15checkFreeMemoryRK6GpuIdsPm "${WORKSPACE}/GD_TV.cu.o"
+"${target}-objcopy" --localize-symbol=_Z12freeGeoArrayjP8Geometry \
+    --localize-symbol=_Z15checkFreeMemoryRK6GpuIdsPm "${WORKSPACE}/voxel_backprojection.cu.o"
+# Keep each multiplyArrayScalar launch and its registration in its own object.
+for source in GD_TV.cu tv_proximal.cu; do
+    "${target}-objcopy" --localize-symbol=_Z19multiplyArrayScalarPffm \
+        --localize-symbol=_Z41__device_stub__Z19multiplyArrayScalarPffmPffm "${WORKSPACE}/${source}.o"
+done
+"${target}-objcopy" --localize-symbol=_Z15checkFreeMemoryRK6GpuIdsPm "${WORKSPACE}/tv_proximal.cu.o"
 
-# 7. Install license files
+library="${libdir}/libtigre.${dlext}"
+"${NVCC}" --shared --cudart shared -Xlinker=-z,defs \
+    "-Xlinker=--version-script=${WORKSPACE}/srcdir/libtigre.map" \
+    "${ARCH_FLAGS[@]}" "${objects[@]}" "${LIB_FLAGS[@]}" -o "${library}"
+"${target}-nm" -D --defined-only -P "${library}" > "${WORKSPACE}/libtigre.exports"
+awk '$2 ~ /^[TW]$/ {print $1}' "${WORKSPACE}/libtigre.exports" | sort > "${WORKSPACE}/libtigre.actual"
+awk '$1 ~ /^tigre_julia_/ {sub(/;$/, "", $1); print $1}' \
+    "${WORKSPACE}/srcdir/libtigre.map" | sort > "${WORKSPACE}/libtigre.expected"
+diff -u "${WORKSPACE}/libtigre.expected" "${WORKSPACE}/libtigre.actual"
+
 install_license LICENSE.txt
 install_license "${WORKSPACE}/srcdir/LICENSE"
 """
@@ -115,47 +111,24 @@ products = [
     LibraryProduct("libtigre", :libtigre),
 ]
 
-# Platforms: Start from CUDA-supported platforms and filter as needed
-# TIGRE directly invokes the nvcc compiler without an aarch64 cross-nvcc toolchain
-platforms = CUDA.supported_platforms(; min_version = v"12.0")
-filter!(p -> arch(p) == "x86_64", platforms)
+# Keep the existing CUDA 12/13 coverage: newer SDKs add GPU architectures.
+# This build invokes native nvcc and has been validated only on x86_64 Linux.
+platforms = CUDA.supported_platforms(; min_version = v"12.0", max_version = v"13.5.999")
+filter!(p -> arch(p) == "x86_64" && os(p) == "linux" && libc(p) == "glibc", platforms)
 
-dependencies = [
-    Dependency("CompilerSupportLibraries_jll"; compat = "1.0.5"),
+deps = BinaryBuilder.AbstractDependency[
+    Dependency("CompilerSupportLibraries_jll"; compat = "1.0.5");
+    CUDA.required_dependencies(platforms; static_sdk=false)
 ]
 
+# Options use --option=value so the positional argument is only the triplet list.
+build_args = filter(arg -> startswith(arg, "--"), ARGS)
 for platform in platforms
     should_build_platform(triplet(platform)) || continue
-
-    # Generate GPU architectures according to the selected CUDA version.
-    cuda_archs = CUDA.cuda_gpu_archs(platform)
-    cuda_ver = VersionNumber(platform["cuda"])
-
-    # Yggdrasil's helper starts at sm_75, but TIGRE also supports
-    # Volta (sm_70) with CUDA 12.x. CUDA 13 dropped sm_70 support.
-    if cuda_ver < v"13.0" && !("70" in cuda_archs)
-        pushfirst!(cuda_archs, "70")
-    end
-
-    arch_flags = [
-        "-gencode=arch=compute_$(sm),code=sm_$(sm)"
-        for sm in cuda_archs
-    ]
-
-    # Keep forward-compatible PTX for the newest supported architecture.
-    ptx_arch = maximum(parse.(Int, cuda_archs))
-    push!(arch_flags,
-          "-gencode=arch=compute_$(ptx_arch),code=compute_$(ptx_arch)")
-
-    platform_script = "ARCH_FLAGS=($(join(arch_flags, " ")))\n" * script
-
-    deps = BinaryBuilder.AbstractDependency[
-        dependencies;
-        CUDA.required_dependencies(platform)...
-    ]
+    platform_script = "ARCH_FLAGS=($(CUDA.cuda_gpu_archs_nvcc(platform)))\n" * script
 
     build_tarballs(
-        ARGS,
+        build_args,
         name,
         version,
         sources,
