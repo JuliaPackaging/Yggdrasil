@@ -100,5 +100,5 @@ for (i, build) in enumerate(builds)
     build_tarballs(i == lastindex(builds) ? non_platform_ARGS : non_reg_ARGS,
                    name, ygg_version, build.sources, script,
                    build.platforms, build.products, dependencies;
-                   julia_compat="1.6", augment_platform_block, dont_dlopen=true)
+                   julia_compat="1.10", augment_platform_block, dont_dlopen=true)
 end
