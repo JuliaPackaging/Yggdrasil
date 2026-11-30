@@ -3,7 +3,9 @@ dominates the cost of the initial-data exporters. It does the same multiply-adds
 order as the original (the results are bit-identical), but without Index bookkeeping and heap
 copies of the coefficients, and it caches the values of the 1d basis functions, since the
 exporters evaluate ~20 fields at each point. About 3x faster per point with assertions off.
-The cache is per thread. Not reported upstream yet.
+The cache is per thread.
+Reported as <https://github.com/FUKA-ID/fuka/issues/17>.
+
 
 --- a/src/Ope_1d/summation_1d.cpp
 +++ b/src/Ope_1d/summation_1d.cpp

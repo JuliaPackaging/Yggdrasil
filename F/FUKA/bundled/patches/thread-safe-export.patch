@@ -6,7 +6,7 @@ evaluate points with several threads: FUKA_EXPORT_THREADS=n (default 1, as befor
 - export_utils::parallel_for runs the first point alone (Kadath initialises coefficients and
   tables lazily), then hands out chunks of points to std::threads.
 The results are bit-identical for any number of threads; ThreadSanitizer reports no races.
-Not reported upstream yet.
+Reported as <https://github.com/FUKA-ID/fuka/issues/18>.
 
 --- a/include/memory.hpp
 +++ b/include/memory.hpp
