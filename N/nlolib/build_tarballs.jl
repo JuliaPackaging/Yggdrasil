@@ -4,11 +4,11 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "nlolib"
-version = v"0.1.0"
+version = v"0.2.1"
 
 sources = [
     GitSource("https://github.com/kinsky-main/nlo-rk4ip-code.git",
-              "14054d9ea3a3d3be07f7f9e0af467020360df02f";
+              "297ed0ae465767e4b3cebfe7284bebc827a017c6";
               tag="v$(version)"),
     # Header-only, and Yggdrasil builds VkFFT only for its CUDA, Metal and OpenCL backends.
     GitSource("https://github.com/DTolm/VkFFT.git",
