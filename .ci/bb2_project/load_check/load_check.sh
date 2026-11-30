@@ -4,6 +4,11 @@
 # depot.  With `--oldest-julia-only`, only those whose `julia` compat allows no older Julia.
 #
 #   load_check.sh <jll-depot.tar.gz> [--oldest-julia-only] [<Name>_jll@<version>...]
+#
+# Into the depot, it unpacks the artifacts that this Julia's Pkg installs with the JLLs,
+# from `jll-artifacts/<hash>.tar.gz` next to the depot's tarball.  With
+# `BB2_PACKAGE_STEP` set, those that are not there yet are first downloaded from that
+# Buildkite step.
 set -euo pipefail
 
 SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
@@ -29,6 +34,31 @@ echo "--- Cloning General"
 git clone --quiet --depth=1 https://github.com/JuliaRegistries/General "${DEPOT}/registries/General"
 rm -rf "${DEPOT}/registries/General/.git"
 
+# Besides that depot, only Julia's bundled depot, with its precompiled standard libraries
+BUNDLED_DEPOT="$(julia --startup-file=no -e 'print(abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia"))')"
+export JULIA_DEPOT_PATH="${DEPOT}:${BUNDLED_DEPOT}"
+export JULIA_PKG_SERVER=""
+export JULIA_PKG_GC_AUTO=0
+
+echo "--- Unpacking the artifacts that this Julia installs"
+BUNDLE_DIR="$(dirname "${BUNDLE}")"
+julia --startup-file=no "${SCRIPT_DIR}/load_jlls.jl" --list-artifacts > "${WORK_DIR}/artifacts.txt"
+mapfile -t HASHES < "${WORK_DIR}/artifacts.txt"
+for HASH in "${HASHES[@]}"; do
+    TARBALL="${BUNDLE_DIR}/jll-artifacts/${HASH}.tar.gz"
+    if [[ ! -f "${TARBALL}" && -n "${BB2_PACKAGE_STEP:-}" ]]; then
+        buildkite-agent artifact download "jll-artifacts/${HASH}.tar.gz" "${BUNDLE_DIR}" --step "${BB2_PACKAGE_STEP}" || true
+    fi
+    if [[ -f "${TARBALL}" ]]; then
+        mkdir -p "${DEPOT}/artifacts/${HASH}"
+        tar -xzf "${TARBALL}" -C "${DEPOT}/artifacts/${HASH}"
+        echo "${HASH}"
+    else
+        # Then Pkg fails to install it, and the check of its JLL fails
+        echo "${HASH}: no jll-artifacts/${HASH}.tar.gz" >&2
+    fi
+done
+
 mapfile -t JLLS < "${DEPOT}/jlls.txt"
 for JLL in "${CHECK_JLLS[@]}"; do
     if ! printf '%s\n' "${JLLS[@]}" | grep -xF "${JLL}" > /dev/null; then
@@ -43,11 +73,6 @@ for NAME in $(printf '%s\n' "${JLLS[@]%@*}" | sort -u); do
     mv "${WORK_DIR}/Registry.toml" "${DEPOT}/registries/General/Registry.toml"
 done
 
-# Besides that depot, only Julia's bundled depot, with its precompiled standard libraries
-BUNDLED_DEPOT="$(julia --startup-file=no -e 'print(abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia"))')"
-export JULIA_DEPOT_PATH="${DEPOT}:${BUNDLED_DEPOT}"
-export JULIA_PKG_SERVER=""
-export JULIA_PKG_GC_AUTO=0
 if [[ ${#CHECK_JLLS[@]} -eq 0 ]]; then
     CHECK_JLLS=("${JLLS[@]}")
 fi
