@@ -110,5 +110,6 @@ dependencies = [
 append!(dependencies, platform_dependencies)
 
 # Build the tarballs, and possibly a `build.jl` as well.
+# julia_compat 1.10: MPI.augment_platforms adds MPICH_jll 5, which requires Julia 1.10.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               augment_platform_block, julia_compat="1.6", preferred_gcc_version = v"8.1.0")
+               augment_platform_block, julia_compat="1.10", preferred_gcc_version = v"8.1.0")
