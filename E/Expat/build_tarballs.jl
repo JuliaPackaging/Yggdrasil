@@ -3,12 +3,12 @@
 using BinaryBuilder
 
 name = "Expat"
-version = v"2.9.0"
+version = v"2.11.0"
 
 # Collection of sources required to build Expat
 sources = [
     ArchiveSource("https://github.com/libexpat/libexpat/releases/download/R_$(version.major)_$(version.minor)_$(version.patch)/expat-$(version).tar.xz",
-                  "1e6371862cc31999b368c3b89b49994f0677e1bab5f1b2b85ae3741f5d803051"),
+                  "61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa"),
 ]
 
 # Bash recipe for building across all platforms

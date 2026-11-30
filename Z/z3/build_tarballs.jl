@@ -6,12 +6,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "z3"
-version = v"5.3.2"
+version = v"5.4.1"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://github.com/Z3Prover/z3/releases/download/z3-$(version)/z3_solver-$(version).0.tar.gz",
-                  "91b0028697082c3e48e7fb36dd13d642aee33a74a610c8c90b6d83f82e9f7fcc"),
+                  "f2c745d1623128400c208d875fba741ccd88f061cb89b5661a9f2169eb24b110"),
     DirectorySource("bundled"),
 ]
 

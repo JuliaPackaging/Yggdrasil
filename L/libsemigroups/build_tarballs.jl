@@ -4,12 +4,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libsemigroups"
-version = v"3.6.1"
+version = v"3.6.3"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/libsemigroups/libsemigroups.git",
-              "12bf4c58a79b1ba91da8227c77dff7cad883c38b";
+              "83c382054571e53f997eb8cdf8f90d1d41acdbc6";
               tag="v$(version)"),
 ]
 
