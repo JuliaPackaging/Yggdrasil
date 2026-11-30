@@ -5,7 +5,8 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "FUKA"
 version_string = "2.3"
-version = VersionNumber(version_string)
+# The patch number is ours: 2.3.1 adds the patches fast-summation and thread-safe-export.
+version = v"2.3.1"
 
 sources = [
     GitSource("https://bitbucket.org/fukaws/fuka.git", "f8ee3c7795911e1363358bf155c70f649c100fb5";
@@ -16,6 +17,10 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/fuka
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/shell_factor-not-constexpr.patch
+# Faster evaluation of solutions at points, and with several threads
+# (FUKA_EXPORT_THREADS); see the descriptions at the top of the patches.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/fast-summation.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/thread-safe-export.patch
 # Our CMakeLists.txt (see the comment at its top for why we don't use
 # upstream's build system) and C interface
 cp -rv ${WORKSPACE}/srcdir/files/. .

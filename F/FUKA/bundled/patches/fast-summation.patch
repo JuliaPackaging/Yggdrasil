@@ -1,0 +1,152 @@
+Faster Base_spectral::summation, which evaluates a field at a point (Scalar::val_point) and
+dominates the cost of the initial-data exporters. It does the same multiply-adds in the same
+order as the original (the results are bit-identical), but without Index bookkeeping and heap
+copies of the coefficients, and it caches the values of the 1d basis functions, since the
+exporters evaluate ~20 fields at each point. About 3x faster per point with assertions off.
+The cache is per thread. Not reported upstream yet.
+
+--- a/src/Ope_1d/summation_1d.cpp
++++ b/src/Ope_1d/summation_1d.cpp
+@@ -21,6 +21,10 @@
+ #include "index.hpp"
+ #include "base_spectral.hpp"
+ #include "array.hpp"
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <vector>
+ namespace Kadath {
+ double summation_1d_pasprevu (double, const Array<double>&) {
+ 	cout << "Summation_1d not implemented." << endl ;
+@@ -269,47 +273,89 @@
+         return summation_1d[base](xx, tab) ;
+ }
+ 
+-double Base_spectral::summation (const Point& num, const Array<double>& cf) const {
++// Sums the coefficients cf at the numerical coordinates num, dimension by
++// dimension, without Index bookkeeping or heap copies. cf is stored
++// row-major (last index fastest), and bases_1d[d] has the shape of
++// dimensions d+1..ndim-1 of cf. Each 1d summation is linear in its
++// coefficients, so the values of the basis functions at num(d+1) are
++// computed once per base (by summing unit vectors with summation_1d), and the
++// summation over dimension d becomes a contiguous multiply-add over the
++// remaining ones, in the same order as before (the results are identical).
++// The basis values depend only on (base, n, x); they are kept in a small
++// direct-mapped cache, since callers such as the exporters evaluate many
++// fields at the same point one after the other (with other points, e.g. for
++// the surfaces of adapted domains, in between). Values are copied out of the
++// cache, so an entry evicted later in the same call does no harm.
++namespace {
++struct Phi_entry {
++	int base = -1 ;
++	int n = 0 ;
++	double x = 0 ;
++	std::vector<double> v ;
++} ;
++const int phi_cache_size = 1024 ;
++int phi_slot (int base, int n, double x) {
++	std::uint64_t h ;
++	std::memcpy(&h, &x, sizeof h) ;
++	h ^= (std::uint64_t(base) << 8) ^ std::uint64_t(n) ;
++	h *= 0x9e3779b97f4a7c15ULL ;
++	return int(h >> 54) ;   // 10 bits
++}
++}
+ 
+-	Array<double>* courant = new Array<double>(cf) ;
+-	Dim_array nbr_coefs (cf.get_dimensions()) ;
+-	
+-	// Loop on dimensions (except the last):
+-	for (int d=0 ; d<ndim-1 ; d++) {
+-		int dim_output = ndim-1-d ;
+-		Dim_array nbr_output (dim_output) ;
+-		for (int k=0 ; k<dim_output ; k++)
+-			nbr_output.set(k) = nbr_coefs(k+d+1) ;
+-		Array<double> output (nbr_output) ;
+-		
+-		Index inout (nbr_output) ;
+-		Array<double> tab_1d (cf.get_size(d)) ;
+-		Index incourant (courant->get_dimensions()) ;
+-		
+-		// Loop on the points :
+-		bool loop = true ;
+-		while (loop) {
+-			int base = (*bases_1d[d])(inout) ;
+-			
+-			for (int k=0 ; k<dim_output ; k++)
+-				incourant.set(k+1) = inout(k) ;
+-			for (int k=0 ; k<cf.get_size(d) ; k++) {
+-				incourant.set(0) = k ;
+-				tab_1d.set(k) = (*courant)(incourant) ;
+-			}
+-			output.set(inout) = summation_1d (base, num(d+1), tab_1d) ;
+-			loop = inout.inc() ;
+-			}
+-		delete courant ;
+-		courant = new Array<double> (output) ;
++double Base_spectral::summation (const Point& num, const Array<double>& cf) const {
++	thread_local std::vector<double> buf[2] ;
++	thread_local std::vector<Phi_entry> cache (phi_cache_size) ;
++	thread_local std::vector<double> phil ;
++	const double* ptab[NBR_MAX_BASE] ;
++	const double* in = cf.get_data() ;
++	int mm = cf.get_nbr() ;
++	int cur = 0 ;
++	for (int d=0 ; d<ndim ; d++) {
++		const int n = cf.get_size(d) ;
++		const double x = num(d+1) ;
++		mm /= n ;
++		const Array<int>& bases = *bases_1d[d] ;
++		if (bases.get_nbr() != mm) {
++			cerr << "Base_spectral::summation: unexpected shape of bases_1d" << endl ;
++			abort() ;
++		}
++		const int* bb = bases.get_data() ;
++		for (int b=0 ; b<NBR_MAX_BASE ; b++)
++			ptab[b] = nullptr ;
++		phil.resize(std::size_t(NBR_MAX_BASE)*n) ;
++		for (int m=0 ; m<mm ; m++) {
++			const int b = bb[m] ;
++			if (ptab[b] != nullptr)
++				continue ;
++			Phi_entry& e = cache[phi_slot(b, n, x)] ;
++			if (!(e.base==b && e.n==n && e.x==x)) {
++				e.base = b ;
++				e.n = n ;
++				e.x = x ;
++				e.v.resize(n) ;
++				Array<double> unit (n) ;
++				for (int k=0 ; k<n ; k++) {
++					for (int j=0 ; j<n ; j++)
++						unit.set(j) = (j==k) ? 1. : 0. ;
++					e.v[k] = summation_1d (b, x, unit) ;
++				}
++			}
++			double* p = phil.data() + std::size_t(b)*n ;
++			std::copy(e.v.begin(), e.v.end(), p) ;
++			ptab[b] = p ;
++		}
++		std::vector<double>& out = buf[cur] ;
++		out.assign(mm, 0.) ;
++		double* po = out.data() ;
++		for (int k=0 ; k<n ; k++) {
++			const double* row = in + std::size_t(k)*mm ;
++			for (int m=0 ; m<mm ; m++)
++				po[m] += row[m] * ptab[bb[m]][k] ;
++		}
++		in = po ;
++		cur ^= 1 ;
+ 	}
+-	
+-	// Last base :
+-	assert (courant->get_ndim()==1) ;
+-	assert (bases_1d[ndim-1]->get_ndim()==1) ;
+-	assert (bases_1d[ndim-1]->get_size(0)==1) ;
+-	double res = summation_1d ((*bases_1d[ndim-1])(0), num(ndim), *courant) ;
+-	delete courant ;
+-	
+-	return res ;
+-}}
++	return in[0] ;
++}
++}

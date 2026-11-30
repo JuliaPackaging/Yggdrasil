@@ -1,0 +1,370 @@
+Lets the initial-data exporters (KadathExportBH, ..., used by libfuka and by KadathImporter)
+evaluate points with several threads: FUKA_EXPORT_THREADS=n (default 1, as before).
+- MemoryMapper (include/memory.hpp) keeps its free lists per thread; a new chunk takes a mutex.
+  Without this, concurrent allocations corrupt the pool. Upstream's alternative,
+  DEFAULT_KAD_MEM, makes the solvers much slower.
+- export_utils::parallel_for runs the first point alone (Kadath initialises coefficients and
+  tables lazily), then hands out chunks of points to std::threads.
+The results are bit-identical for any number of threads; ThreadSanitizer reports no races.
+Not reported upstream yet.
+
+--- a/include/memory.hpp
++++ b/include/memory.hpp
+@@ -94,7 +94,6 @@
+ 
+     using mem_map_t = std::vector<ptr_vec_t>;
+     using mem_sizes_t = std::vector<size_t>;
+-    static mem_sizes_t mem_sizes;
+ 
+     #else
+ 
+@@ -105,9 +104,45 @@
+     using ptr_t = std::unique_ptr<void,FreeDeleter>;
+     using ptr_list_t = std::vector<ptr_t>;
+ 
+-    static mem_map_t mem_map;
++    // Each thread keeps its own lists of free chunks, so that threads can
++    // allocate concurrently (e.g. when exporting with several threads). A
++    // chunk freed by another thread than the one that allocated it simply
++    // moves to that thread's lists. Pools are never destroyed: when a thread
++    // ends, its pool is handed to the next new thread. All chunks are owned
++    // by ptr_list (guarded by a mutex), which frees them at exit, as before.
++    struct Pool {
++      mem_map_t mem_map;
++      #ifdef KADATH_VECTORMAP
++      mem_sizes_t mem_sizes;
++      #endif
++      bool owned = false;
++    };
++
+     static ptr_list_t ptr_list;
++    static thread_local Pool* tl_pool;
+ 
++    static Pool& adopt_pool();       // gives this thread a pool (in memory.cpp)
++    static void* new_chunk(size_t sz);
++
++    static Pool& pool() {
++      Pool* p = tl_pool;
++      return p != nullptr ? *p : adopt_pool();
++    }
++
++    static ptr_vec_t& free_list(Pool& p, size_t const sz) {
++      #ifdef KADATH_VECTORMAP
++      auto pos = std::find(std::begin(p.mem_sizes), std::end(p.mem_sizes), sz);
++      if(pos == p.mem_sizes.end()) {
++        p.mem_sizes.push_back(sz);
++        p.mem_map.resize(p.mem_sizes.size());
++        pos = --p.mem_sizes.end();
++      }
++      return p.mem_map[pos - p.mem_sizes.begin()];
++      #else
++      return p.mem_map[sz];
++      #endif
++    }
++
+   public:
+ 
+     #ifndef DEFAULT_KAD_MEM
+@@ -116,35 +151,13 @@
+       if(sz == 0)
+         return nullptr;
+ 
+-      void* raw_mem_ptr;
++      auto& mem = free_list(pool(), sz);
+ 
+-      #ifdef KADATH_VECTORMAP
++      if(mem.empty())
++        return new_chunk(sz);
+ 
+-      auto pos = std::find(std::begin(mem_sizes), std::end(mem_sizes), sz);
+-      if(pos == mem_sizes.end()) {
+-        mem_sizes.push_back(sz);
+-        mem_map.resize(mem_sizes.size());
+-        pos = --mem_sizes.end();
+-      }
+-
+-      size_t index = pos - mem_sizes.begin();
+-      auto& mem = mem_map[index];
+-
+-      #else
+-
+-      auto& mem = mem_map[sz];
+-
+-      #endif
+-
+-      if(mem.empty()) {
+-        ptr_list.emplace_back(std::malloc(sz));
+-        raw_mem_ptr = ptr_list.back().get();
+-      }
+-      else {
+-        raw_mem_ptr = mem.back();
+-        mem.pop_back();
+-      }
+-
++      void* raw_mem_ptr = mem.back();
++      mem.pop_back();
+       return raw_mem_ptr;
+     }
+ 
+@@ -157,14 +170,7 @@
+       if(raw_mem_ptr == nullptr)
+         return;
+ 
+-      #ifdef KADATH_VECTORMAP
+-      auto pos = std::find(std::begin(mem_sizes), std::end(mem_sizes), sz);
+-      size_t index = pos - mem_sizes.begin();
+-
+-      mem_map[index].push_back(raw_mem_ptr);
+-      #else
+-      mem_map[sz].push_back(raw_mem_ptr);
+-      #endif
++      free_list(pool(), sz).push_back(raw_mem_ptr);
+     }
+ 
+     template<typename T>
+--- a/src/Utilities/memory.cpp
++++ b/src/Utilities/memory.cpp
+@@ -19,13 +19,63 @@
+ 
+ #include "memory.hpp"
+ 
++#include <mutex>
++
+ namespace Kadath {
+ 
+-MemoryMapper::mem_map_t MemoryMapper::mem_map;
++#ifndef DEFAULT_KAD_MEM
++
+ MemoryMapper::ptr_list_t MemoryMapper::ptr_list;
++thread_local MemoryMapper::Pool* MemoryMapper::tl_pool = nullptr;
+ 
+-#ifdef KADATH_VECTORMAP
+-MemoryMapper::mem_sizes_t MemoryMapper::mem_sizes;
++namespace {
++
++// Never destroyed, so that memory can still be released during exit.
++std::mutex& pools_mutex() {
++  static std::mutex* m = new std::mutex;
++  return *m;
++}
++
++}
++
++void* MemoryMapper::new_chunk(size_t const sz) {
++  void* raw_mem_ptr = std::malloc(sz);
++  std::lock_guard<std::mutex> lock(pools_mutex());
++  ptr_list.emplace_back(raw_mem_ptr);
++  return raw_mem_ptr;
++}
++
++MemoryMapper::Pool& MemoryMapper::adopt_pool() {
++  static std::vector<Pool*>* pools = new std::vector<Pool*>;
++  Pool* p = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(pools_mutex());
++    for (Pool* q : *pools)
++      if (!q->owned) {
++        p = q;
++        break;
++      }
++    if (p == nullptr) {
++      p = new Pool;
++      pools->push_back(p);
++    }
++    p->owned = true;
++  }
++  tl_pool = p;
++  // Hands the pool back when this thread ends.
++  struct Guard {
++    ~Guard() {
++      if (tl_pool != nullptr) {
++        std::lock_guard<std::mutex> lock(pools_mutex());
++        tl_pool->owned = false;
++      }
++      tl_pool = nullptr;
++    }
++  };
++  thread_local Guard guard;
++  return *p;
++}
++
+ #endif
+ 
+-}
+\ No newline at end of file
++}
+--- a/include/exporter_utilities.hpp
++++ b/include/exporter_utilities.hpp
+@@ -1,4 +1,10 @@
+ #pragma once
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <exception>
++#include <mutex>
++#include <thread>
+ #include <vector>
+ #include "kadath.hpp"
+ #include "point.hpp"
+@@ -9,6 +15,62 @@
+  * Utilities for exporting Kadath initial data to evolution kits such as ETK
+  */
+ namespace export_utils {
++
++/**
++ * Calls f(i) for i = 0, ..., n-1, with the number of threads given by the
++ * environment variable FUKA_EXPORT_THREADS (default 1). f(0) runs first and
++ * alone, so that Kadath's lazy initialisation (coefficients, tables) is done
++ * before other threads start. Requires a Kadath built with per-thread memory
++ * pools (memory.hpp).
++ */
++inline int export_num_threads() {
++  const char* s = std::getenv("FUKA_EXPORT_THREADS");
++  const int n = s ? std::atoi(s) : 1;
++  return n > 0 ? n : 1;
++}
++
++template <typename F>
++void parallel_for(int const n, F&& f) {
++  if (n <= 0)
++    return;
++  f(0);
++  const int nthreads = std::min(export_num_threads(), n - 1);
++  if (nthreads <= 1) {
++    for (int i = 1; i < n; ++i)
++      f(i);
++    return;
++  }
++  // Points inside black holes cost more, so hand out small chunks.
++  const int chunk = 16;
++  std::atomic<int> next{1};
++  std::exception_ptr error;
++  std::mutex error_mutex;
++  auto work = [&]() {
++    try {
++      for (;;) {
++        const int i0 = next.fetch_add(chunk);
++        if (i0 >= n)
++          break;
++        const int i1 = std::min(n, i0 + chunk);
++        for (int i = i0; i < i1; ++i)
++          f(i);
++      }
++    } catch (...) {
++      std::lock_guard<std::mutex> lock(error_mutex);
++      if (!error)
++        error = std::current_exception();
++      next = n;
++    }
++  };
++  std::vector<std::thread> threads;
++  for (int t = 1; t < nthreads; ++t)
++    threads.emplace_back(work);
++  work();
++  for (auto& t : threads)
++    t.join();
++  if (error)
++    std::rethrow_exception(error);
++}
+ 
+ std::vector<int> const R2TensorSymmetricIndices = {0, 1, 2, 4, 5, 8};
+ 
+--- a/src/Utilities/Exporters/export_bh.cpp
++++ b/src/Utilities/Exporters/export_bh.cpp
+@@ -71,7 +71,7 @@
+   for(auto& v : out)
+     v.resize(npoints);
+ 
+-  for (int i = 0; i < npoints; ++i) {
++  export_utils::parallel_for(npoints, [&](int const i) {
+     std::vector<double> quant_vals(NUM_VQUANTS);
+ 
+     // get number of dimensions and construct index
+@@ -154,7 +154,7 @@
+     out[KYY][i] = quant_vals[AYY] * psi4;
+     out[KYZ][i] = quant_vals[AYZ] * psi4;
+     out[KZZ][i] = quant_vals[AZZ] * psi4;
+-  } // for i
++  }); // for i
+ 
+   return out;
+ }
+--- a/src/Utilities/Exporters/export_bbh.cpp
++++ b/src/Utilities/Exporters/export_bbh.cpp
+@@ -79,7 +79,7 @@
+   for(auto& v : out)
+     v.resize(npoints);
+  
+-  for (int i = 0; i < npoints; ++i) {
++  export_utils::parallel_for(npoints, [&](int const i) {
+     std::vector<double> quant_vals(NUM_VQUANTS);
+ 
+     // get number of dimensions and construct index
+@@ -175,7 +175,7 @@
+     out[KYY][i] = quant_vals[AYY] * psi4;
+     out[KYZ][i] = quant_vals[AYZ] * psi4;
+     out[KZZ][i] = quant_vals[AZZ] * psi4;
+-  } // for i
++  }); // for i
+ 
+   return out;
+ }
+--- a/src/Utilities/Exporters/export_bhns.cpp
++++ b/src/Utilities/Exporters/export_bhns.cpp
+@@ -163,7 +163,7 @@
+   for(auto& v : out)
+     v.resize(npoints);
+ 
+-  for (int i = 0; i < npoints; ++i) {
++  export_utils::parallel_for(npoints, [&](int const i) {
+     std::vector<double> quant_vals(NUM_QUANTS);
+ 
+     // get number of dimensions and construct index
+@@ -284,7 +284,7 @@
+     out[VELX][i] = quant_vals[UX];
+     out[VELY][i] = quant_vals[UY];
+     out[VELZ][i] = quant_vals[UZ];
+-  } // for i
++  }); // for i
+ 
+   return out;
+ }
+--- a/src/Utilities/Exporters/export_bns.cpp
++++ b/src/Utilities/Exporters/export_bns.cpp
+@@ -167,7 +167,7 @@
+   for(auto& v : out)
+     v.resize(npoints);
+ 
+-  for (int i = 0; i < npoints; ++i) {
++  export_utils::parallel_for(npoints, [&](int const i) {
+     std::vector<double> quant_vals(NUM_QUANTS);
+ 
+     // get number of dimensions and construct index
+@@ -247,7 +247,7 @@
+     out[VELX][i] = quant_vals[UX];
+     out[VELY][i] = quant_vals[UY];
+     out[VELZ][i] = quant_vals[UZ];
+-  } // for i
++  }); // for i
+ 
+   return out;
+ }
+--- a/src/Utilities/Exporters/export_ns.cpp
++++ b/src/Utilities/Exporters/export_ns.cpp
+@@ -137,7 +137,7 @@
+   for(auto& v : out)
+     v.resize(npoints);
+ 
+-  for (int i = 0; i < npoints; ++i) {
++  export_utils::parallel_for(npoints, [&](int const i) {
+     std::vector<double> quant_vals(NUM_QUANTS);
+ 
+     // get number of dimensions and construct index
+@@ -218,6 +218,6 @@
+     out[VELX][i] = quant_vals[UX];
+     out[VELY][i] = quant_vals[UY];
+     out[VELZ][i] = quant_vals[UZ];
+-  } // for i
++  }); // for i
+   return out;
+ }
