@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "FindMUS"
-version = v"2.10.1"
+version = v"2.11.0"
 
 sources = [
     GitSource(
         "https://github.com/minizinc/FindMUS.git",
-        "5ee1c89028fab9cbc4ae426c06a2f58869a24f60",
+        "03a9608a93b43bb502cc936a6c5fc085d4643352",
     ),
 ]
 
@@ -42,6 +42,7 @@ products = [
 platforms = supported_platforms()
 # Same exclusions as MiniZinc_jll
 filter!(p -> !(os(p) == "freebsd"), platforms)
+filter!(p -> arch(p) != "powerpc64le", platforms)
 filter!(p -> !(arch(p) == "i686" && Sys.iswindows(p)), platforms)
 platforms = expand_cxxstring_abis(platforms)
 
@@ -49,7 +50,7 @@ dependencies = [
     Dependency("CompilerSupportLibraries_jll"),
     # findMUS links MiniZinc_jll's libmzn.a, so this is an exact pin that must
     # move in lockstep with the MiniZinc_jll version.
-    Dependency("MiniZinc_jll"; compat = "=2.10.1"),
+    Dependency("MiniZinc_jll"; compat = "=2.11.0"),
 ]
 
 build_tarballs(
