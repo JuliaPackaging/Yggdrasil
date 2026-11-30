@@ -8,12 +8,13 @@ version = v"2.11.0"
 sources = [
     GitSource(
         "https://github.com/minizinc/FindMUS.git",
-        "03a9608a93b43bb502cc936a6c5fc085d4643352",
+        "03a9608a93b43bb502cc936a6c5fc085d4643352";
+        tag="$(version)",
     ),
 ]
 
 # find_package(libminizinc) resolves against MiniZinc_jll's
-# lib/cmake/libminizinc config (shipped alongside lib/libmzn.a and
+# lib/cmake/libminizinc config (shipped alongside the libmzn library and
 # include/minizinc/).
 #
 # findMUS's own targets include the vendored MiniSat's Options.h, which uses
@@ -48,7 +49,7 @@ platforms = expand_cxxstring_abis(platforms)
 
 dependencies = [
     Dependency("CompilerSupportLibraries_jll"),
-    # findMUS links MiniZinc_jll's libmzn.a, so this is an exact pin that must
+    # findMUS links MiniZinc_jll's libmzn, so this is an exact pin that must
     # move in lockstep with the MiniZinc_jll version.
     Dependency("MiniZinc_jll"; compat = "=2.11.0"),
 ]
