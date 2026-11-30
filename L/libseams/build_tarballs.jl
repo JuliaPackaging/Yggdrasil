@@ -18,6 +18,7 @@ sources = [
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/seams-core-*
+atomic_patch -p1 ${WORKSPACE}/srcdir/seams-overlays/patches/cargo-cross-artifacts.patch
 export CARGO_NET_OFFLINE=true
 export CARGO_BUILD_TARGET="${rust_target}"
 # The C dependencies of Rust crates use the target compiler and archiver.
