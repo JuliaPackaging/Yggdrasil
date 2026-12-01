@@ -16,12 +16,12 @@ gcc_infrastructure_urls(file) = ["https://gcc.gnu.org/pub/gcc/infrastructure/$(f
 # GCC cross and native compilers, the compilers behind `CToolchain(; vendor=:gcc)`.
 # Each build is split into four JLLs:
 # - `GCC_jll`: the compiler itself, for the `CrossPlatform(host => target)`
-# - `libstdcxx_jll`: the target's C++ headers and `libstdc++`
+# - `LibStdCxx_jll`: the target's C++ headers and `libstdc++`
 # - `GCC_support_libraries_jll`: the target's other runtime libraries (`libgcc_s`,
 #   `libgomp`, `libatomic`, `libssp`, `libquadmath`, ...)
 # - `GCC_crt_objects_jll`: the target's `libgcc.a` and `crt*.o` startup objects
 # The three target JLLs are identical for every host, so their artifacts are keyed by the
-# target platform alone.  One more build provides only `libstdcxx_jll`, a MemorySanitizer
+# target platform alone.  One more build provides only `LibStdCxx_jll`, a MemorySanitizer
 # `libstdc++` for `x86_64-linux-gnu-sanitize+memory` (GCC 14 only).
 # Each `GCC@<version>/build_tarballs.jl` builds one GCC version from these pieces.
 
@@ -406,14 +406,14 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
                 LibraryProduct([raw"${target}/${lib64}/libstdc++"], :libstdcxx; dont_dlopen=true),
             ],
             host_spec;
-            jll_name = "libstdcxx",
+            jll_name = "LibStdCxx",
             platform = platform.target,
             audit_config = target_audit_config,
         ),
         ExtractSpec(
             raw"""
             extract ${prefix}/${target}/${lib64}
-            # `libstdc++` goes into `libstdcxx`
+            # `libstdc++` goes into `LibStdCxx`
             rm -f ${extract_dir}/${target}/${lib64}/libstdc++*
             """,
             [
@@ -463,7 +463,7 @@ function libstdcxx_sanitized_extract_specs(build::BuildConfig, platform::Abstrac
                 LibraryProduct(["$(gcc_target)/lib64/libstdc++"], :libstdcxx; dont_dlopen=true),
             ],
             get_default_target_spec(build);
-            jll_name = "libstdcxx",
+            jll_name = "LibStdCxx",
             platform = platform.target,
         ),
     ]
