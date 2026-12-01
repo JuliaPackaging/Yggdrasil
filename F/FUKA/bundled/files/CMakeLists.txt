@@ -10,10 +10,14 @@ project(FUKA C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-# Upstream's release build keeps assertions enabled.
-set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+# Upstream's release build keeps assertions enabled. We don't: the checks in
+# Kadath's array indexing more than double the time to evaluate a solution
+# at a point.
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
 find_package(MPI REQUIRED COMPONENTS C)
+# The exporters use std::thread (patches/thread-safe-export.patch).
+find_package(Threads REQUIRED)
 
 set(LAPACK_LIBRARIES "" CACHE STRING "BLAS and LAPACK libraries")
 
@@ -25,7 +29,7 @@ target_include_directories(kadath PUBLIC
 # Only the MPI C API is used; don't pull in the deprecated C++ bindings.
 target_compile_definitions(kadath PUBLIC MPICH_SKIP_MPICXX OMPI_SKIP_MPICXX)
 target_link_libraries(kadath PUBLIC
-    MPI::MPI_C scalapack32 ${LAPACK_LIBRARIES} fftw3 gsl gslcblas)
+    MPI::MPI_C Threads::Threads scalapack32 ${LAPACK_LIBRARIES} fftw3 gsl gslcblas)
 install(TARGETS kadath
     RUNTIME DESTINATION bin
     LIBRARY DESTINATION lib

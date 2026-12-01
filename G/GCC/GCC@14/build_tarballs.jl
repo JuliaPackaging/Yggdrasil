@@ -45,3 +45,5 @@ build_tarballs(;
     # it would select the MemorySanitizer libstdc++ over the plain one.
     julia_compat = "1.10",
 )
+
+# Build trigger: 1

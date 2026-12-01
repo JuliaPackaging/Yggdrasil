@@ -5,7 +5,8 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "FUKA"
 version_string = "2.3"
-version = VersionNumber(version_string)
+# The patch number is ours: 2.3.1 adds the patches fast-summation and thread-safe-export.
+version = v"2.3.1"
 
 sources = [
     GitSource("https://bitbucket.org/fukaws/fuka.git", "f8ee3c7795911e1363358bf155c70f649c100fb5";
@@ -16,33 +17,23 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/fuka
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/shell_factor-not-constexpr.patch
+# Faster evaluation of solutions at points, and with several threads
+# (FUKA_EXPORT_THREADS); see the descriptions at the top of the patches.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/fast-summation.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/thread-safe-export.patch
 # Our CMakeLists.txt (see the comment at its top for why we don't use
 # upstream's build system) and C interface
 cp -rv ${WORKSPACE}/srcdir/files/. .
 
 export MPITRAMPOLINE_CC=${CC} MPITRAMPOLINE_CXX=${CXX} MPITRAMPOLINE_FC=${FC}
 
-if [[ ${target} == *-mingw* ]]; then
-    LBT=blastrampoline-5
-else
-    LBT=blastrampoline
-fi
-
 cmake_args=(
     -DCMAKE_INSTALL_PREFIX=${prefix}
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN}
     -DCMAKE_BUILD_TYPE=Release
     -DMPI_HOME=${prefix}
-    -DLAPACK_LIBRARIES=${LBT}
+    -DLAPACK_LIBRARIES=blastrampoline
 )
-if [[ ${target} == *-mingw* ]]; then
-    # SCALAPACK32_jll installs only its DLL, in ${libdir}
-    export LDFLAGS="-L${libdir}"
-    cmake_args+=(-DMPI_GUESS_LIBRARY_NAME=MSMPI)
-    if [[ ${target} == x86_64-* ]]; then
-        cmake_args+=(-DMPI_C_LIBRARIES=msmpi64)
-    fi
-fi
 
 cmake -B build "${cmake_args[@]}"
 cmake --build build --parallel ${nproc}
@@ -65,6 +56,8 @@ augment_platform_block = """
 platforms = supported_platforms()
 # include/implementation/flat_hash_map.hpp keeps primes up to 2^63 in a size_t array
 filter!(p -> nbits(p) == 64, platforms)
+# Windows is not supported upstream: FUKA opens its binary files in text mode
+filter!(!Sys.iswindows, platforms)
 platforms = expand_cxxstring_abis(platforms)
 platforms, platform_dependencies = MPI.augment_platforms(platforms)
 
