@@ -5,6 +5,9 @@
 
 #ifdef __cplusplus
 extern "C" {
+#define TIGRE_JULIA_NOEXCEPT noexcept
+#else
+#define TIGRE_JULIA_NOEXCEPT
 #endif
 
 enum TigreJuliaMode {
@@ -130,11 +133,12 @@ int tigre_julia_piccs_tv(
 int tigre_julia_get_gpu_count(void);
 int tigre_julia_get_gpu_name(int device_id, char* name, size_t name_len);
 
-void tigre_julia_clear_last_error(void) noexcept;
-const char* tigre_julia_last_error_message(void) noexcept;
-const char* tigre_julia_last_error_tag(void) noexcept;
+void tigre_julia_clear_last_error(void) TIGRE_JULIA_NOEXCEPT;
+const char* tigre_julia_last_error_message(void) TIGRE_JULIA_NOEXCEPT;
+const char* tigre_julia_last_error_tag(void) TIGRE_JULIA_NOEXCEPT;
 const char* tigre_julia_error_string(int status);
 
+#undef TIGRE_JULIA_NOEXCEPT
 #ifdef __cplusplus
 }
 #endif

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <numeric>
 #include <vector>
 #include <cuda_runtime_api.h>
 
@@ -69,19 +71,30 @@ bool geometry_has_nulls(const TigreJuliaGeometry& geo) {
            geo.dYaw == nullptr || geo.COR == nullptr;
 }
 
-GpuIds make_gpu_ids(const int* gpu_ids, int gpu_count) {
-    GpuIds ids;
-    if (gpu_count > 0 && gpu_ids != nullptr) {
-        ids.SetIds(gpu_count, const_cast<int*>(gpu_ids));
-    } else {
-        const int device_count = GetGpuCount();
-        std::vector<int> all_ids(static_cast<size_t>(std::max(device_count, 0)));
-        for (int i = 0; i < device_count; ++i) {
-            all_ids[static_cast<size_t>(i)] = i;
+void select_gpu_ids(GpuIds& ids, const int* gpu_ids, int gpu_count) {
+    std::vector<int> all_ids;
+    if (gpu_count <= 0 || gpu_ids == nullptr) {
+        int device_count = 0;
+        const cudaError_t status = cudaGetDeviceCount(&device_count);
+        if (status != cudaSuccess) {
+            throw std::runtime_error(cudaGetErrorString(status));
         }
-        ids.SetIds(device_count, all_ids.data());
+        if (device_count == 0) {
+            throw std::runtime_error("no CUDA devices available");
+        }
+        if (device_count < 0) {
+            throw std::runtime_error("invalid CUDA device count");
+        }
+        all_ids.resize(static_cast<size_t>(device_count));
+        std::iota(all_ids.begin(), all_ids.end(), 0);
+        gpu_ids = all_ids.data();
+        gpu_count = device_count;
     }
-    return ids;
+
+    ids.SetIds(gpu_count, const_cast<int*>(gpu_ids));
+    if (ids.GetLength() != gpu_count) {
+        throw std::runtime_error("could not store CUDA device IDs");
+    }
 }
 
 template <typename Function>
@@ -104,6 +117,31 @@ int wrap_call(const char* tag, Function&& fn) {
 
 bool valid_volume_dims(int nVoxelX, int nVoxelY, int nVoxelZ) {
     return nVoxelX > 0 && nVoxelY > 0 && nVoxelZ > 0;
+}
+
+const char* projection_size_error(const TigreJuliaGeometry& geo, int nangles, size_t& pixels) {
+    if (!valid_volume_dims(geo.nVoxelX, geo.nVoxelY, geo.nVoxelZ)) {
+        return "voxel dimensions must be positive";
+    }
+    if (geo.nDetecU <= 0 || geo.nDetecV <= 0) {
+        return "detector dimensions must be positive";
+    }
+
+    // Cap the byte extent at the smaller of the size and pointer difference limits.
+    constexpr size_t max_elements =
+        std::min(std::numeric_limits<size_t>::max(),
+                 static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max())) / sizeof(float);
+    const size_t width = static_cast<size_t>(geo.nDetecU);
+    const size_t height = static_cast<size_t>(geo.nDetecV);
+    if (width > max_elements / height) {
+        return "projection size exceeds addressable range";
+    }
+
+    pixels = width * height;
+    if (pixels > max_elements / static_cast<size_t>(nangles)) {
+        return "projection size exceeds addressable range";
+    }
+    return nullptr;
 }
 
 void fill_image_size(long (&image_size)[3], int nVoxelX, int nVoxelY, int nVoxelZ) {
@@ -129,12 +167,17 @@ extern "C" int tigre_julia_ax(
         return TIGRE_JULIA_STATUS_INVALID_ARGUMENT;
     }
 
+    size_t pixels_per_projection = 0;
+    if (const char* error = projection_size_error(*geometry, nangles, pixels_per_projection)) {
+        tigre_julia_set_last_error("tigre_julia_ax", error);
+        return TIGRE_JULIA_STATUS_INVALID_ARGUMENT;
+    }
+
     return wrap_call("tigre_julia_ax", [&]() {
         Geometry native_geo = convert_geometry(*geometry);
-        GpuIds ids = make_gpu_ids(gpu_ids, gpu_count);
+        GpuIds ids;
+        select_gpu_ids(ids, gpu_ids, gpu_count);
         std::vector<float*> result_ptrs(static_cast<size_t>(nangles));
-        const size_t pixels_per_projection =
-            static_cast<size_t>(geometry->nDetecU) * static_cast<size_t>(geometry->nDetecV);
         for (int i = 0; i < nangles; ++i) {
             result_ptrs[static_cast<size_t>(i)] =
                 projections_out + static_cast<size_t>(i) * pixels_per_projection;
@@ -175,9 +218,16 @@ extern "C" int tigre_julia_atb(
         return TIGRE_JULIA_STATUS_INVALID_ARGUMENT;
     }
 
+    size_t pixels_per_projection = 0;
+    if (const char* error = projection_size_error(*geometry, nangles, pixels_per_projection)) {
+        tigre_julia_set_last_error("tigre_julia_atb", error);
+        return TIGRE_JULIA_STATUS_INVALID_ARGUMENT;
+    }
+
     return wrap_call("tigre_julia_atb", [&]() {
         Geometry native_geo = convert_geometry(*geometry);
-        GpuIds ids = make_gpu_ids(gpu_ids, gpu_count);
+        GpuIds ids;
+        select_gpu_ids(ids, gpu_ids, gpu_count);
 
         if (geometry->mode == TIGRE_JULIA_MODE_PARALLEL) {
             voxel_backprojection_parallel(
@@ -214,7 +264,8 @@ extern "C" int tigre_julia_min_tv(
     return wrap_call("tigre_julia_min_tv", [&]() {
         long image_size[3];
         fill_image_size(image_size, nVoxelX, nVoxelY, nVoxelZ);
-        GpuIds ids = make_gpu_ids(gpu_ids, gpu_count);
+        GpuIds ids;
+        select_gpu_ids(ids, gpu_ids, gpu_count);
         pocs_tv(const_cast<float*>(volume), volume_out, alpha, image_size, maxiter, ids);
     });
 }
@@ -238,7 +289,8 @@ extern "C" int tigre_julia_awmin_tv(
     return wrap_call("tigre_julia_awmin_tv", [&]() {
         long image_size[3];
         fill_image_size(image_size, nVoxelX, nVoxelY, nVoxelZ);
-        GpuIds ids = make_gpu_ids(gpu_ids, gpu_count);
+        GpuIds ids;
+        select_gpu_ids(ids, gpu_ids, gpu_count);
         aw_pocs_tv(const_cast<float*>(volume), volume_out, alpha, image_size, maxiter, delta, ids);
     });
 }
@@ -263,7 +315,8 @@ extern "C" int tigre_julia_tvdenoise(
     return wrap_call("tigre_julia_tvdenoise", [&]() {
         long image_size[3];
         fill_image_size(image_size, nVoxelX, nVoxelY, nVoxelZ);
-        GpuIds ids = make_gpu_ids(gpu_ids, gpu_count);
+        GpuIds ids;
+        select_gpu_ids(ids, gpu_ids, gpu_count);
         tvdenoising(const_cast<float*>(volume), volume_out, lambda, spacing_xyz, image_size, maxiter, ids);
     });
 }
@@ -289,7 +342,8 @@ extern "C" int tigre_julia_piccs_tv(
     return wrap_call("tigre_julia_piccs_tv", [&]() {
         long image_size[3];
         fill_image_size(image_size, nVoxelX, nVoxelY, nVoxelZ);
-        GpuIds ids = make_gpu_ids(gpu_ids, gpu_count);
+        GpuIds ids;
+        select_gpu_ids(ids, gpu_ids, gpu_count);
         piccs_tv(volume, prior, volume_out, alpha, ratio, image_size, maxiter, ids);
     });
 }

@@ -40,11 +40,15 @@ thread_local ErrorText g_last_error_tag;
 }  // namespace
 
 TigreJuliaError::TigreJuliaError(const char* tag, const char* message)
-    : std::runtime_error(message == nullptr ? "unknown TIGRE error" : message),
-      m_tag(tag == nullptr ? "" : tag) {}
+    : std::runtime_error(message == nullptr ? "unknown TIGRE error" : message) {
+    // Own the tag without introducing a std::string ABI dependency.
+    if (tag != nullptr && *tag != '\0') {
+        m_tag.assign(tag, tag + std::strlen(tag) + 1);
+    }
+}
 
 const char* TigreJuliaError::tag() const noexcept {
-    return m_tag;
+    return m_tag.empty() ? "" : m_tag.data();
 }
 
 void tigre_julia_set_last_error(const char* tag, const char* message) noexcept {

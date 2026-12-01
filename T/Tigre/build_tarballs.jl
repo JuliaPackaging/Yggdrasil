@@ -116,6 +116,8 @@ products = [
 platforms = CUDA.supported_platforms(; min_version = v"12.0", max_version = v"13.5.999")
 filter!(p -> arch(p) == "x86_64" && os(p) == "linux" && libc(p) == "glibc", platforms)
 
+# Link cudart dynamically. CUDA_SDK_jll already supplies libcudadevrt for
+# nvcc's implicit device link, so CUDA_SDK_static_jll is unnecessary.
 deps = BinaryBuilder.AbstractDependency[
     Dependency("CompilerSupportLibraries_jll"; compat = "1.0.5");
     CUDA.required_dependencies(platforms; static_sdk=false)
@@ -140,6 +142,8 @@ for platform in platforms
         julia_compat = "1.10",
         augment_platform_block = CUDA.augment,
         dont_dlopen = true,
+        # BinaryBuilder's default GCC 4.8.5 makes nvcc ignore --std=c++14.
+        # GCC 10 is verified with both CUDA 12 and CUDA 13.
         preferred_gcc_version = v"10",
     )
 end

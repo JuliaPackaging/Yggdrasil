@@ -2,6 +2,7 @@
 #define TIGRE_JULIA_RUNTIME_HPP
 
 #include <stdexcept>
+#include <vector>
 
 class TigreJuliaError : public std::runtime_error {
 public:
@@ -9,7 +10,7 @@ public:
     const char* tag() const noexcept;
 
 private:
-    const char* m_tag;
+    std::vector<char> m_tag;
 };
 
 void tigre_julia_set_last_error(const char* tag, const char* message) noexcept;

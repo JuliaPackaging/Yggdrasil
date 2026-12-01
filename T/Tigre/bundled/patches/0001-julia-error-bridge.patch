@@ -1,5 +1,7 @@
 Julia error bridge against CERN/TIGRE v3.3.1 (9341da7bcc21089a0483d40b8ad103836bd3c318).
-Adapted from the Builder4Tigre overlay sourced from Tigre.jl da939625f5934c181c1b68f8f03c9922b64f7f71.
+Downstream Julia error handling adapted from the Tigre.jl overlay:
+https://github.com/hashimoto-koh/Tigre.jl/tree/da939625f5934c181c1b68f8f03c9922b64f7f71/deps/wrapper/overlay
+Upstream CERN/TIGRE issue or PR for this adaptation: none known.
 
 --- a/Common/CUDA/TIGRE_common.hpp
 +++ b/Common/CUDA/TIGRE_common.hpp
