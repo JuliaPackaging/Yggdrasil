@@ -156,6 +156,7 @@ platforms = filter(p -> libc(p) ≠ "musl", platforms)
 mpi_platforms, mpi_dependencies = MPI.augment_platforms(platforms)
 # Don't build for MPItrampoline, to reduce the number of builds
 filter!(p -> p["mpi"] ≠ "mpitrampoline", mpi_platforms)
+filter!(d -> d.pkg.name ≠ "MPItrampoline_jll", mpi_dependencies)
 
 # CUDA platforms (x86_64 only; nvcc is not a cross compiler).
 # - AMReX requires CUDA 12.2 or later.
@@ -170,6 +171,7 @@ filter!(p -> libgfortran_version(p).major ≥ 5, cuda_platforms)
 cudampi_platforms, cudampi_dependencies = MPI.augment_platforms(cuda_platforms)
 # Limit the number of CUDA builds
 filter!(p -> p["mpi"] in ("mpiabi", "mpich"), cudampi_platforms)
+filter!(d -> d.pkg.name ≠ "MPItrampoline_jll", cudampi_dependencies)
 
 # Build only for GPUs with good Float64 performance (A100, H100/H200, B200);
 # the other GPUs run Float64 at 1/32 or less of their Float32 speed.
@@ -210,6 +212,8 @@ append!(dependencies, CUDA.required_dependencies(all_platforms))
 # - GCC 8.1.0 suffers from an ICE, so we use GCC 9 instead
 # - AMReX requires GCC 11
 # - We need GCC 14 so that gfortran understands `MACOSX_DEPLOYMENT_TARGET=14.0`
+# - Elsewhere we use GCC 13: GCC 14's code needs `__cxa_call_terminate`
+#   (CXXABI_1.3.15), which the libstdc++ that Julia 1.10 ships doesn't have
 for platform in all_platforms
     should_build_platform(triplet(platform)) || continue
     is_cuda = get(tags(platform), "cuda", "none") != "none"
@@ -226,7 +230,7 @@ for platform in all_platforms
                    julia_compat="1.10",
                    lazy_artifacts=true,
                    lock_microarchitecture=false,
-                   preferred_gcc_version=v"14",
+                   preferred_gcc_version=Sys.isapple(platform) ? v"14" : v"13",
                    # The build host may lack the CUDA driver that the CUDA builds link
                    dont_dlopen=is_cuda)
 end
