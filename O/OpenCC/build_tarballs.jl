@@ -3,7 +3,7 @@ using BinaryBuilder
 include(joinpath("..", "..", "platforms", "macos_sdks.jl"))
 
 name = "OpenCC"
-version = "1.4.2"
+version = v"1.4.2"
 
 sources = [
     GitSource("https://github.com/BYVoid/OpenCC.git",
