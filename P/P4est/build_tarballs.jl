@@ -106,9 +106,16 @@ products = [
 dependencies = [
     Dependency(PackageSpec(name="Jansson_jll", uuid="83cbd138-b029-500a-bd82-26ec0fbaa0df"); compat="2.14.1"),
     Dependency(PackageSpec(name="Zlib_jll", uuid="83775a58-1f1d-513f-b197-d71354ab007a")),
+    # MPICH requires Hwloc, which requires XML2. XML2_jll 2.15.5 and later (built with BinaryBuilder2)
+    # reference musl 1.2 time64 symbols (`__stat_time64` etc.) on 32-bit musl, which our musl sysroot
+    # lacks, so configure's test link through mpicc fails. Build against the previous XML2 instead,
+    # as H/HDF5 does.
+    BuildDependency(PackageSpec(; name="XML2_jll", version=v"2.15.4+0");
+                    platforms=filter(p -> Sys.islinux(p) && libc(p) == "musl" && nbits(p) == 32, platforms)),
 ]
 append!(dependencies, platform_dependencies)
 
 # Build the tarballs, and possibly a `build.jl` as well.
+# julia_compat 1.10: MPI.augment_platforms adds MPICH_jll 5, which requires Julia 1.10.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               augment_platform_block, julia_compat="1.6", preferred_gcc_version = v"8.1.0")
+               augment_platform_block, julia_compat="1.10", preferred_gcc_version = v"8.1.0")
