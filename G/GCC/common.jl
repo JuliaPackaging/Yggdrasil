@@ -224,6 +224,15 @@ rm -f ${prefix}/${target}/lib*/*.la
 rm -rf ${prefix}/share/man
 
 install_license ${WORKSPACE}/srcdir/gcc-*/COPYING*
+
+# The in-tree prerequisites are linked into the compiler; install their notices too,
+# prefixed with the project name since several of them are called `COPYING*`
+for proj in mpfr mpc isl gmp; do
+    for f in ${WORKSPACE}/srcdir/gcc-*/${proj}/{COPYING,COPYRIGHT,LICENSE}*; do
+        [[ -f "${f}" ]] || continue
+        install -Dvm 644 "${f}" "${prefix}/share/licenses/${SRC_NAME}/${proj}-$(basename "${f}")"
+    done
+done
 """
 
 """
