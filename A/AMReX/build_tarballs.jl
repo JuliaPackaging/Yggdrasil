@@ -230,7 +230,10 @@ for platform in all_platforms
                    julia_compat="1.10",
                    lazy_artifacts=true,
                    lock_microarchitecture=false,
-                   # macOS: GCC 14 for gfortran (C/C++ use Clang); elsewhere GCC 13 for Julia 1.10
+                   # gfortran 13 rejects `MACOSX_DEPLOYMENT_TARGET=14.0`, but code
+                   # built with GCC 14 needs `__cxa_call_terminate` (CXXABI_1.3.15),
+                   # which Julia 1.10's libstdc++ lacks. On macOS, C++ uses Clang
+                   # and libc++, so only gfortran depends on this choice there.
                    preferred_gcc_version=Sys.isapple(platform) ? v"14" : v"13",
                    # The build host may lack the CUDA driver that the CUDA builds link
                    dont_dlopen=is_cuda)
