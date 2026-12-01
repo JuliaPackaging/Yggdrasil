@@ -8,6 +8,7 @@ version = v"1.4.2"
 sources = [
     GitSource("https://github.com/BYVoid/OpenCC.git",
               "025f371dc76b598d77384fbdab90c937471844d8"),  # tag: ver.1.4.2
+    DirectorySource("./bundled"),
 ]
 
 script = raw"""
