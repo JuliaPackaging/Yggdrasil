@@ -13,7 +13,7 @@ delete!(Pkg.Types.get_last_stdlibs(v"1.12.0"), openssl)
 delete!(Pkg.Types.get_last_stdlibs(v"1.13.0"), openssl  )
 
 name = "XRootD_cxxwrap"
-version = v"0.3.1"  # Rebuild against libjulia_jll 1.14.0-DEV (new small type tags)
+version = v"0.3.2"  # Rebuild against libjulia_jll 1.14.0-DEV (new small type tags)
 
 # Collection of sources required to build XRootD_julia
 sources = [
