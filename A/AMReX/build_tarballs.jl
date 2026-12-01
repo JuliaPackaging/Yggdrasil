@@ -194,7 +194,7 @@ end
 hdf5_platforms = filter(!Sys.iswindows, all_platforms)
 
 # Dependencies that must be installed before this package can be built
-dependencies = BinaryBuilder.AbstractDependency[
+dependencies = [
     HostBuildDependency(PackageSpec(; name="CMake_jll")),
     # For OpenMP we use libomp from `LLVMOpenMP_jll` where we use LLVM as compiler (BSD
     # systems), and libgomp from `CompilerSupportLibraries_jll` everywhere else.
@@ -230,6 +230,7 @@ for platform in all_platforms
                    julia_compat="1.10",
                    lazy_artifacts=true,
                    lock_microarchitecture=false,
+                   # macOS: GCC 14 for gfortran (C/C++ use Clang); elsewhere GCC 13 for Julia 1.10
                    preferred_gcc_version=Sys.isapple(platform) ? v"14" : v"13",
                    # The build host may lack the CUDA driver that the CUDA builds link
                    dont_dlopen=is_cuda)
