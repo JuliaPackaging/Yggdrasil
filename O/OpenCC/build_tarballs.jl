@@ -13,6 +13,9 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/OpenCC
 
+# Cross-compilation support
+atomic_patch -p1 "${WORKSPACE}/srcdir/patches/pr1501.patch"
+
 # Build host tools
 mkdir -p host/build
 cmake -S . -B host/build \
@@ -26,8 +29,8 @@ mkdir build
 cmake -S . -B build \
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
     -DCMAKE_INSTALL_PREFIX=${prefix} \
-    -DOPENCC_DICT_EXECUTABLE=./host/usr/bin/opencc_dict \
-    -DOPENCC_CLI_EXECUTABLE=./host/usr/bin/opencc \
+    -DOPENCC_DICT_EXECUTABLE=./host/bin/opencc_dict \
+    -DOPENCC_CLI_EXECUTABLE=./host/bin/opencc \
     -DOPENCC_CAN_RUN_TARGET_TOOLS=False
 cmake --build build --target install
 """
@@ -38,6 +41,8 @@ platforms = filter(p -> cxxstring_abi(p) != "cxx03", expand_cxxstring_abis(suppo
 
 products = [
     ExecutableProduct("opencc", :opencc),
+    ExecutableProduct("opencc_dict", :opencc_dict),
+    ExecutableProduct("opencc_phrase_extract", :opencc_phrase_extract),
     LibraryProduct("libopencc", :libopencc),
 ]
 
