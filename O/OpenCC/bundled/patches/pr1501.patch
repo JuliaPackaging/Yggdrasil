@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b75ce9cf3..4d590a29b 100644
+index ae5573ca..91b073a3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -49,6 +49,105 @@ option(BUILD_SHARED_LIBS "Build opencc as shared library" ${_OPENCC_DEFAULT_BUIL
@@ -108,18 +108,7 @@ index b75ce9cf3..4d590a29b 100644
  # Top-level macOS builds enable the Jieba plugin by default so package
  # managers that build with default options (e.g. Homebrew) ship it. Other
  # platforms and subproject builds (FetchContent / add_subdirectory) keep it
-@@ -375,7 +474,9 @@ else()
-   endif()
- endif()
- 
--if(USE_SYSTEM_TCLAP)
-+if(USE_SYSTEM_TCLAP AND OPENCC_BUILD_TOOLS)
-+  # TCLAP is only used by the command line tools in src/tools, so a
-+  # library-only build (OPENCC_BUILD_TOOLS=OFF) does not need it at all.
-   # Locate the system TCLAP headers. TCLAP >= 1.4 installs a CMake package
-   # (TCLAPConfig.cmake, target TCLAP::TCLAP); TCLAP 1.2.x only ships a
-   # pkg-config file. Fall back to a plain header search so that a bare header
-@@ -482,13 +583,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/doc/CMakeLists.txt")
+@@ -370,13 +469,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/doc/CMakeLists.txt")
  elseif(BUILD_DOCUMENTATION)
    message(FATAL_ERROR "BUILD_DOCUMENTATION requires the doc source directory.")
  endif()
@@ -143,7 +132,7 @@ index b75ce9cf3..4d590a29b 100644
    message(FATAL_ERROR "ENABLE_GTEST requires the test source directory.")
 diff --git a/cmake/OpenCCRunnability.cmake b/cmake/OpenCCRunnability.cmake
 new file mode 100644
-index 000000000..99ad2c75c
+index 00000000..99ad2c75
 --- /dev/null
 +++ b/cmake/OpenCCRunnability.cmake
 @@ -0,0 +1,111 @@
@@ -259,7 +248,7 @@ index 000000000..99ad2c75c
 +  set(OPENCC_CAN_RUN_TARGET_TOOLS TRUE)
 +endif()
 diff --git a/data/CMakeLists.txt b/data/CMakeLists.txt
-index 682b7930b..b445a370b 100644
+index 5807ac10..ed3a2ef0 100644
 --- a/data/CMakeLists.txt
 +++ b/data/CMakeLists.txt
 @@ -4,8 +4,52 @@ endif()
@@ -317,7 +306,7 @@ index 682b7930b..b445a370b 100644
  set(DICT_REVERSE_BIN "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/reverse.py")
  set(DICT_EXTRACT_TOFU_RISK_BIN "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/extract_tofu_risk.py")
  set(DICT_GENERATE_ST_PHRASES_BIN "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_st_phrases_from_regional_phrases.py")
-@@ -102,11 +146,12 @@ set(
+@@ -98,11 +142,12 @@ set(
  )
  set(
    DICT_STPhrases_GeneratedFromRegionalPhrases_GENERATING_COMMAND
@@ -331,8 +320,8 @@ index 682b7930b..b445a370b 100644
      --config ${CMAKE_CURRENT_SOURCE_DIR}/config/t2s.json
      --dict-dir ${DICT_GENERATED_DIR}
  )
-@@ -156,19 +201,6 @@ set(
-   ${DICT_REVERSE_BIN} ${DICT_SealVariantsRev_GENERATING_INPUT} SealVariantsRev.txt
+@@ -134,19 +179,6 @@ set(
+   ${DICT_REVERSE_BIN} ${DICT_JPShinjitaiCharactersRev_GENERATING_INPUT} JPShinjitaiCharactersRev.txt
  )
  
 -add_custom_target(
@@ -351,7 +340,7 @@ index 682b7930b..b445a370b 100644
  foreach(DICT ${DICTS_GENERATED})
    add_custom_command(
      OUTPUT
-@@ -181,6 +213,7 @@ foreach(DICT ${DICTS_GENERATED})
+@@ -159,6 +191,7 @@ foreach(DICT ${DICTS_GENERATED})
        ${DICT_WIN32_DEPENDS}
        ${OPENCC_BIN}
        ${DICT_${DICT}_GENERATING_INPUT}
@@ -359,7 +348,7 @@ index 682b7930b..b445a370b 100644
    )
    set_directory_properties(
      PROPERTIES
-@@ -216,7 +249,7 @@ foreach(DICT ${DICTS})
+@@ -194,7 +227,7 @@ foreach(DICT ${DICTS})
      COMMENT
        "Building ${DICT}.ocd2"
      COMMAND
@@ -368,7 +357,7 @@ index 682b7930b..b445a370b 100644
          --input ${DICT_${DICT}_INPUT}
          --output ${DICT}.ocd2
          --from text
-@@ -225,6 +258,7 @@ foreach(DICT ${DICTS})
+@@ -203,6 +236,7 @@ foreach(DICT ${DICTS})
        ${DICT_WIN32_DEPENDS}
        ${OPENCC_DICT_BIN}
        ${DICT_${DICT}_INPUT}
@@ -376,7 +365,7 @@ index 682b7930b..b445a370b 100644
    )
  
    if(OPENCC_ENABLE_INSTALL AND OPENCC_DICT_FORMAT STREQUAL "ocd2")
-@@ -260,7 +294,7 @@ if(OPENCC_DICT_FORMAT STREQUAL "ocd")
+@@ -238,7 +272,7 @@ if(OPENCC_DICT_FORMAT STREQUAL "ocd")
        COMMENT
          "Building ${DICT}.ocd"
        COMMAND
@@ -385,7 +374,7 @@ index 682b7930b..b445a370b 100644
            --input ${DICT_${DICT}_INPUT}
            --output ${DICT}.ocd
            --from text
-@@ -269,6 +303,7 @@ if(OPENCC_DICT_FORMAT STREQUAL "ocd")
+@@ -247,6 +281,7 @@ if(OPENCC_DICT_FORMAT STREQUAL "ocd")
          ${DICT_WIN32_DEPENDS}
          ${OPENCC_DICT_BIN}
          ${DICT_${DICT}_INPUT}
@@ -394,7 +383,7 @@ index 682b7930b..b445a370b 100644
  
      if(OPENCC_ENABLE_INSTALL)
 diff --git a/data/scripts/generate_st_phrases_from_regional_phrases.py b/data/scripts/generate_st_phrases_from_regional_phrases.py
-index 24b0a0e5c..2ec31fb50 100644
+index 24b0a0e5..2ec31fb5 100644
 --- a/data/scripts/generate_st_phrases_from_regional_phrases.py
 +++ b/data/scripts/generate_st_phrases_from_regional_phrases.py
 @@ -17,7 +17,13 @@ def parse_args():
@@ -425,7 +414,7 @@ index 24b0a0e5c..2ec31fb50 100644
              "-c",
              config,
              "--path",
-@@ -106,7 +112,7 @@ def convert_keys_node(node_binding, config, dict_dir, keys):
+@@ -106,7 +112,7 @@ process.stdin.on('end', () => {
  def main():
      args = parse_args()
      if args.opencc:
@@ -435,7 +424,7 @@ index 24b0a0e5c..2ec31fb50 100644
          args.node_binding = clean_path_arg(args.node_binding)
      args.config = clean_path_arg(args.config)
 diff --git a/plugins/jieba/CMakeLists.txt b/plugins/jieba/CMakeLists.txt
-index aa5371bed..87d2d2591 100644
+index aa5371be..87d2d259 100644
 --- a/plugins/jieba/CMakeLists.txt
 +++ b/plugins/jieba/CMakeLists.txt
 @@ -102,53 +102,119 @@ target_compile_definitions(opencc_jieba PRIVATE OPENCC_PLUGIN_BUILD)
@@ -689,7 +678,7 @@ index aa5371bed..87d2d2591 100644
    install(
      FILES
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 7a7afc033..7fe6ba2cd 100644
+index 0cf4f3f8..ec167061 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -263,4 +263,19 @@ endif()
@@ -714,7 +703,7 @@ index 7a7afc033..7fe6ba2cd 100644
 +  endif()
 +endif()
 diff --git a/src/tools/CMakeLists.txt b/src/tools/CMakeLists.txt
-index b51d353f2..011fdc306 100644
+index b51d353f..011fdc30 100644
 --- a/src/tools/CMakeLists.txt
 +++ b/src/tools/CMakeLists.txt
 @@ -63,5 +63,8 @@ if(OPENCC_ENABLE_INSTALL)
