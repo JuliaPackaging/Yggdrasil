@@ -56,7 +56,7 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    BuildDependency(PackageSpec(; name="libjulia_jll", version="1.11.4")),
+    BuildDependency(PackageSpec(; name="libjulia_jll", version="1.11.6")),
     Dependency("libcxxwrap_julia_jll"; compat="0.14.14"),
     Dependency("XRootD_jll"; compat = "~5.9.1"),
 ]
