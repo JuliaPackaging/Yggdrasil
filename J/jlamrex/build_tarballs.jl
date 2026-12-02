@@ -55,7 +55,9 @@ if [[ "${bb_full_target}" == *-cuda+[0-9]* ]]; then
     )
 else
     CMAKE_EXTRA_FLAGS+=(-DJLAMREX_USE_AMREX_CONFIG=OFF)
-    if [[ "${target}" == *-mingw* ]]; then
+    if [[ "${bb_full_target}" == *-mpi+mpiabi* ]]; then
+        CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmpi_abi")
+    elif [[ "${target}" == *-mingw* ]]; then
         CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmsmpi")
     else
         CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmpi")
