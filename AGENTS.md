@@ -37,7 +37,7 @@ Anyone can open a pull request, and agents read what it contains. These rules pr
 ### Updating a recipe
 
 1. Find the new release: the commit its tag points to, for a `GitSource` ([Sources](#sources)), or the release asset and its SHA256, for an `ArchiveSource`.
-2. Read the release notes for build system changes, new or dropped dependencies and ABI breaks ([`reviewing-prs`](.agents/skills/reviewing-prs/SKILL.md#products) says what to compare). Drop patches upstream has merged.
+2. Read the release notes for build system changes, new or dropped dependencies and ABI breaks ([`reviewing-prs`](.agents/skills/reviewing-prs/SKILL.md#products) says what to compare). Drop patches whose fixes are included in the selected release.
 3. Update `version` and the source, then the script, dependencies and compat bounds as the release needs.
 4. Build and test it ([`testing-jll`](.agents/skills/testing-jll/SKILL.md)), fixing failures by the rules below and the [Skills](#skills) that match.
 5. Check the PR against [`reviewing-prs`](.agents/skills/reviewing-prs/SKILL.md), then open it ([Commit Messages](#commit-messages), [Pull Requests](#pull-requests)).
