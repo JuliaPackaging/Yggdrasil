@@ -7,7 +7,7 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "CUDA_Compiler"
-version = v"0.6.6"
+version = v"0.6.8"
 
 const toolkit_versions = [CUDA.cuda_full_versions; CUDA.cuda_prerelease_versions]
 const compiler_versions = filter(v -> v >= v"11.4" || Base.thisminor(v) == v"10.2", toolkit_versions)
@@ -46,6 +46,15 @@ install_license LICENSE.cccl
 mkdir -p ${includedir}
 cp -r cuda_cudart/include/* *cccl/include/* ${includedir}
 
+# the runtime headers include the compiler-support headers in `crt/`, which compilers other
+# than NVRTC (e.g. Clang, as used by CCCL's C library) need too. they come with nvcc before
+# CUDA 13, and as a separate component since.
+if [[ -d cuda_crt ]]; then
+    cp -r cuda_crt/include/crt ${includedir}
+else
+    cp -r cuda_nvcc/include/crt ${includedir}
+fi
+
 # binaries
 mkdir -p ${bindir} ${libdir} ${prefix}/lib ${prefix}/share
 if [[ ${target} == *-linux-gnu ]]; then
@@ -59,6 +68,9 @@ if [[ ${target} == *-linux-gnu ]]; then
     else
         mv libnvvm/nvvm ${prefix}
     fi
+    # cicc is nvcc's front-end: libnvvm, NVRTC and nvlink's LTO mode don't use it
+    rm ${prefix}/nvvm/bin/cicc
+    rmdir ${prefix}/nvvm/bin
 
     mv cuda_nvrtc/lib/libnvrtc.so* ${libdir}
     mv cuda_nvrtc/lib/libnvrtc-builtins.so* ${libdir}
@@ -98,7 +110,11 @@ elif [[ ${target} == x86_64-w64-mingw32 ]]; then
     else
         mv libnvvm/nvvm ${prefix}
     fi
+    # unlike on Linux, nvvm/bin also holds the libnvvm DLL
+    rm ${prefix}/nvvm/bin/cicc.exe
 
+    # NVRTC 12.5 to 13.0 comes with an alternative DLL that nothing loads
+    rm -f cuda_nvrtc/bin/nvrtc64_*.alt.dll
     mv cuda_nvrtc/bin/nvrtc64_* ${bindir}
     mv cuda_nvrtc/bin/nvrtc-builtins64_* ${bindir}
 
@@ -211,6 +227,7 @@ for version in compiler_versions
         push!(components, "libnvjitlink")
     end
     if version >= v"13"
+        push!(components, "cuda_crt")
         push!(components, "libnvvm")
     end
     if version >= v"13.1"

@@ -1,10 +1,19 @@
 # Exports the JLLs registered in a local BinaryBuilder2 universe, which deployed nothing,
-# into a depot from which any Julia from v1.3 on installs them next to `General`:
+# into a directory `out_dir` that holds
 #
-#   registries/<registry>/   the universe's registry of the JLLs, without git history
-#   packages/<Name>/<slug>/  each registered JLL version, where Pkg looks for it
-#   artifacts/<hash>/        the artifacts of each JLL version, for every platform
-#   jlls.txt                 `Name_jll@version` of each JLL version, in registration order
+#   jll-depot/                        a depot from which any Julia from v1.3 on installs
+#                                     the JLLs next to `General`, but without artifacts:
+#     registries/<registry>/            the universe's registry of the JLLs, without git history
+#     packages/<Name>/<slug>/           each registered JLL version, where Pkg looks for it
+#     jlls.txt                          `Name_jll@version` of each JLL version, in
+#                                       registration order
+#   jll-artifacts/<hash>.tar.gz       the contents of each artifact of each JLL version
+#                                     that a load-check agent may install (see
+#                                     `loadable_artifact()`)
+#
+# The load check unpacks into the depot only the artifacts that the Pkg of its Julia
+# selects, so that it neither downloads nor unpacks the artifacts of other platforms, e.g.
+# those of a compiler for each of its targets.
 #
 # Registering a new version of a JLL replaces the git history of its repository in the
 # universe, so `export_jll_versions!()` must run after each registration; it adds the JLL
@@ -25,12 +34,23 @@ function registry_dirs(universe_depot::String)
     end
 end
 
+# Whether a load-check agent (x86_64 Linux, glibc; see `LOAD_CHECK_PLATFORM` in
+# `scheduler.jl`) may install the artifact of this `Artifacts.toml` entry: a non-lazy one
+# (Pkg does not install lazy ones, such as the build logs) that is platform-independent
+# or whose base platform has the agent's architecture, OS and libc.
+function loadable_artifact(entry::Dict)
+    get(entry, "lazy", false) && return false
+    haskey(entry, "os") || return true
+    return get(entry, "arch", nothing) == "x86_64" && entry["os"] == "linux" &&
+           get(entry, "libc", "glibc") == "glibc"
+end
+
 function artifact_tree_hashes(artifacts_toml::String)
     hashes = Set{String}()
     isfile(artifacts_toml) || return hashes
     for (_, entries) in TOML.parsefile(artifacts_toml)
         for entry in (entries isa AbstractVector ? entries : [entries])
-            push!(hashes, entry["git-tree-sha1"])
+            loadable_artifact(entry) && push!(hashes, entry["git-tree-sha1"])
         end
     end
     return hashes
@@ -44,7 +64,17 @@ function find_artifact(universe_depot::String, hash::String)
     error("artifact $(hash) is not in the universe")
 end
 
-function export_jll_versions!(universe_depot::String, out_depot::String)
+# `pigz` compresses on every core, into the same format as `gzip`
+const GZIP = Sys.which("pigz") === nothing ? `gzip` : `pigz`
+
+# Packs the contents of the artifact directory `dir` into the gzipped tarball `tarball`,
+# keeping its hard links (e.g. a compiler's driver under several names)
+function pack_artifact(dir::String, tarball::String)
+    run(pipeline(`tar -cf - -C $(dir) .`, GZIP, tarball))
+end
+
+function export_jll_versions!(universe_depot::String, out_dir::String)
+    out_depot = joinpath(out_dir, "jll-depot")
     for registry in registry_dirs(universe_depot)
         for (uuid, entry) in TOML.parsefile(joinpath(registry, "Registry.toml"))["packages"]
             name = entry["name"]
@@ -63,10 +93,10 @@ function export_jll_versions!(universe_depot::String, out_depot::String)
                 run(pipeline(`git -C $(repo) archive --format=tar $(tree_hash)`, `tar -x -C $(dest)`))
 
                 hashes = artifact_tree_hashes(joinpath(dest, "Artifacts.toml"))
-                mkpath(joinpath(out_depot, "artifacts"))
+                mkpath(joinpath(out_dir, "jll-artifacts"))
                 for hash in hashes
-                    artifact = joinpath(out_depot, "artifacts", hash)
-                    isdir(artifact) || cp(find_artifact(universe_depot, hash), artifact; follow_symlinks=false)
+                    tarball = joinpath(out_dir, "jll-artifacts", "$(hash).tar.gz")
+                    isfile(tarball) || pack_artifact(find_artifact(universe_depot, hash), tarball)
                 end
                 open(io -> println(io, "$(name)@$(version)"), joinpath(out_depot, "jlls.txt"), "a")
                 @info("Exported $(name) v$(version)", artifacts=length(hashes))
@@ -75,9 +105,9 @@ function export_jll_versions!(universe_depot::String, out_depot::String)
     end
 end
 
-function export_registries!(universe_depot::String, out_depot::String)
+function export_registries!(universe_depot::String, out_dir::String)
     for registry in registry_dirs(universe_depot)
-        dest = joinpath(out_depot, "registries", basename(registry))
+        dest = joinpath(out_dir, "jll-depot", "registries", basename(registry))
         rm(dest; force=true, recursive=true)
         mkpath(dirname(dest))
         cp(registry, dest)

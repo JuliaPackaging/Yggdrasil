@@ -91,6 +91,7 @@ agent() = Dict(
 # Reserving the peak kept jobs queued on agents with hundreds of GiB free.
 const LARGE_MEMORY_PROJECTS = [
     "A/AMDGPU_LLVM_Backend",
+    "C/CUDA/CUDA_Tile",
     "C/cupynumeric",
     "E/Enzyme",
     "L/LLVM",
@@ -101,6 +102,7 @@ const LARGE_MEMORY_PROJECTS = [
     "O/ONNXRuntime/ONNXRuntime_CUDA",
     "O/OpenCV/OpenCV",
     "O/OpenCV/OpenCV_CUDA",
+    "V/VTK",
 ]
 
 is_large_memory(project) =
@@ -243,12 +245,15 @@ end
 
 step_key(rs::BB1RegisterStep) = "register-$(safe_name(rs.project))"
 
-# A BinaryBuilder2 package is registered by a single step, even when several projects
-# build it (e.g. `G/Glibc/Glibc@2.17` and `Glibc@2.19` both build `Glibc`).  That step
-# registers one version per project, in order, so they stack into one registry PR.
+# A BinaryBuilder2 package is registered by a single step, which also registers the other
+# packages of the projects that build it, and the versions of those packages that other
+# projects build (see `bb2_registration_groups()` in `generator.jl`).  E.g. one step
+# registers both versions of `Glibc` (from `G/Glibc/Glibc@2.17` and `Glibc@2.19`), and one
+# registers both JLLs of `L/LLVM/ClangBootstrap@17`.
 struct BB2RegisterStep <: AbstractRegisterStep
+    # The names of the packages this step registers, joined with `+`
     name::String
-    # Projects to register, in ascending order of the version they build
+    # Projects to register, in dependency order and ascending order of the version they build
     projects::Vector{String}
 
     # Build steps, and the step keys of other registrations
@@ -309,9 +314,10 @@ function render(rs::AbstractRegisterStep)
 end
 
 # Registers the BinaryBuilder2 packages that a build builds (`projects`, in dependency
-# order) into a local universe without deploying them, and uploads their JLLs, with their
-# artifacts and a registry for them, as the depot `jll-depot.tar.gz`.  On pull requests,
-# this runs the pull request's code, but without any secrets.
+# order) into a local universe without deploying them, and uploads their JLLs, with a
+# registry for them, as the depot `jll-depot.tar.gz`, and each of their artifacts that a
+# load-check agent may install as `jll-artifacts/<hash>.tar.gz`.  On pull requests, this
+# runs the pull request's code, but without any secrets.
 struct BB2PackageStep <: AbstractStep
     projects::Vector{String}
     dependencies::Vector{AbstractStep}
@@ -328,12 +334,13 @@ function render(ps::BB2PackageStep)
         :timeout_in_minutes => 90,
         :commands => [".ci/bb2_project/load_check/package_jlls.sh $(join(ps.projects, " "))"],
         :env => env(),
-        :artifacts => ["jll-depot.tar.gz"],
+        :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
     )
 end
 
-# Installs JLLs from the depot that `package_key` uploaded on Julia `julia_version`, next
-# to a fresh `General`, and loads them and their products: those of `jlls`
+# Installs JLLs from the depot that `package_key` uploaded on Julia `julia_version`, with
+# those of its artifacts that this Julia selects, next to a fresh `General`, and loads them
+# and their products: those of `jlls`
 # (`<Name>_jll@<version>`) that, with `oldest_only`, have a `julia` compat that allows no
 # older Julia (see `oldest_julia()`), otherwise all of them.
 struct BB2LoadCheckStep <: AbstractStep
@@ -358,7 +365,7 @@ function render(ls::BB2LoadCheckStep)
             "buildkite-agent artifact download jll-depot.tar.gz . --step $(ls.package_key)",
             ".ci/bb2_project/load_check/load_check.sh jll-depot.tar.gz$(ls.oldest_only ? " --oldest-julia-only" : "") $(join(ls.jlls, " "))",
         ],
-        :env => env(),
+        :env => merge(env(), Dict("BB2_PACKAGE_STEP" => ls.package_key)),
     )
 end
 
