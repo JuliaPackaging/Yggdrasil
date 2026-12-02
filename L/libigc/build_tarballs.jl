@@ -86,6 +86,11 @@ function get_script(; debug::Bool)
         # Lower 64-bit llvm.ctpop, which InstCombine creates from (x & (x - 1)) == 0
         # https://github.com/intel/intel-graphics-compiler/issues/487
         atomic_patch -p0 patches/ctpop-i64.patch
+        # Round bfloat16 arithmetic results to nearest, not toward zero
+        # https://github.com/JuliaGPU/oneAPI.jl/issues/783
+        atomic_patch -p0 patches/bf-dst-rounding.patch
+        # Don't apply float source modifiers to the bits of a bfloat16 value
+        atomic_patch -p0 patches/bf-to-f-src-modifier.patch
         # https://reviews.llvm.org/D64388
         sed -i '/add_subdirectory/i add_definitions(-D__STDC_FORMAT_MACROS)' intel-graphics-compiler/external/llvm/llvm.cmake
 
