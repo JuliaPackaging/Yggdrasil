@@ -1,20 +1,11 @@
-# BinaryBuilder recipe for nirs4all_formats_capi_jll, the C ABI of nirs4all-formats.
-#
-# Copy this directory to N/nirs4all_formats_capi/ in a fork of
-# https://github.com/JuliaPackaging/Yggdrasil and open a pull request; the
-# Yggdrasil CI builds every platform and registers the JLL in General. For a new
-# release, update `version` and the commit hash of the matching v<version> tag.
-# See docs/bindings/julia.md in nirs4all-formats.
-
 using BinaryBuilder, Pkg
 
 name = "nirs4all_formats_capi"
-version = v"0.3.1"
+version = v"0.4.0"
 
 sources = [
-    # Commit of the v0.3.1 tag of https://github.com/GBeurier/nirs4all-formats.
     GitSource("https://github.com/GBeurier/nirs4all-formats.git",
-              "89f191396772c71379e7ad788f29f30472369498"),
+              "4c8cbea8a74291d863d7cf1230327c0e1459da6b"; tag="v$(version)"),
 ]
 
 script = raw"""
@@ -30,7 +21,13 @@ else
     install -Dvm 755 "target/${rust_target}/release/libnirs4all_formats_capi.${dlext}" "${libdir}/libnirs4all_formats_capi.${dlext}"
 fi
 install -Dvm 644 crates/nirs4all-formats-capi/include/nirs4all_formats.h "${includedir}/nirs4all_formats.h"
-install_license LICENSE LICENSING.md LICENSES/CeCILL-2.1.txt LICENSES/AGPL-3.0-or-later.txt
+install_license LICENSE LICENSING.md THIRD_PARTY_NOTICES.md LICENSES/CeCILL-2.1.txt LICENSES/AGPL-3.0-or-later.txt
+for reader in hdf5-reader netcdf-reader; do
+    for license in LICENSE-APACHE LICENSE-MIT; do
+        cp "vendor/${reader}/${license}" "${reader}-${license}"
+        install_license "${reader}-${license}"
+    done
+done
 """
 
 platforms = supported_platforms()
