@@ -3,7 +3,8 @@
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
 
-# Provides `YGGDRASIL_DIR`, `julia_versions`, `libjulia_platforms`, and `macos_sdks.jl`
+# Provides `YGGDRASIL_DIR`, `julia_versions`, `libjulia_platforms`, `fancy_toys.jl`,
+# and `macos_sdks.jl`
 include("../../L/libjulia/common.jl")
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
@@ -37,10 +38,31 @@ if [[ "${target}" == *-apple-darwin* ]]; then
     )
 fi
 
-if [[ "${target}" == *-mingw* ]]; then
-    CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmsmpi")
+if [[ "${bb_full_target}" == *-cuda+[0-9]* ]]; then
+    # nvcc's temporary files overflow the sandbox's /tmp
+    export TMPDIR=${WORKSPACE}/tmpdir
+    mkdir -p ${TMPDIR}
+
+    # Match A/AMReX CUDA build setup: link shared CUDA runtime from CUDA_Runtime_jll
+    # and use AMReXConfig.cmake so AMReX_CUDA / AMReX_GPU_RDC=OFF flags propagate cleanly.
+    CMAKE_EXTRA_FLAGS+=(
+        -DJLAMREX_USE_AMREX_CONFIG=ON
+        -DCMAKE_CUDA_COMPILER=${prefix}/cuda/bin/nvcc
+        -DCMAKE_CUDA_HOST_COMPILER=${CXX}
+        -DCMAKE_CUDA_FLAGS="-L${prefix}/cuda/lib --cudart=shared"
+        -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}"
+        -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined"
+        -DCMAKE_SHARED_LINKER_FLAGS="-L${prefix}/cuda/lib -Wl,--allow-shlib-undefined"
+        -DCUDAToolkit_ROOT=${prefix}/cuda
+    )
 else
-    CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmpi")
+    CMAKE_EXTRA_FLAGS+=(-DJLAMREX_USE_AMREX_CONFIG=OFF)
+    if [[ "${target}" == *-mingw* ]]; then
+        CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmsmpi")
+    else
+        CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmpi")
+    fi
 fi
 
 cmake -B build \
@@ -49,7 +71,6 @@ cmake -B build \
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
     -DCMAKE_BUILD_TYPE=Release \
     -DJulia_PREFIX=${prefix} \
-    -DJLAMREX_USE_AMREX_CONFIG=OFF \
     "${CMAKE_EXTRA_FLAGS[@]}"
 
 cmake --build build --parallel ${nproc}
@@ -60,35 +81,55 @@ install_license LICENSE
 
 sources, script = require_macos_sdk("14.0", sources, script; deployment_target = "14.0")
 
-# 1. Expand across supported Julia minor versions and C++ string ABIs (as in `J/jlqml`).
-platforms = vcat(libjulia_platforms.(julia_versions)...)
-platforms = expand_cxxstring_abis(platforms)
-
-# Align platform filters with `A/AMReX` and `libcxxwrap_julia_jll`.
-filter!(p -> !Sys.iswindows(p), platforms)
-filter!(p -> !Sys.isfreebsd(p), platforms)
-filter!(p -> libc(p) != "musl", platforms)
-filter!(p -> nbits(p) == 64, platforms)
-filter!(p -> arch(p) != "riscv64", platforms)
-filter!(p -> cxxstring_abi(p) != "cxx03", platforms)
-
-# 2. Expand across MPI implementations and tag CPU builds with `cuda=none`
-#    where CUDA builds could exist, matching `A/AMReX`.
 augment_platform_block = CUDA.augment_with(MPI.augment, "augment_mpi!")
 
-platforms, platform_dependencies = MPI.augment_platforms(platforms)
-filter!(p -> p["mpi"] != "mpitrampoline", platforms)
-filter!(d -> d.pkg.name != "MPItrampoline_jll", platform_dependencies)
+products = [
+    LibraryProduct("libjlamrex", :libjlamrex),
+]
 
-for platform in platforms
+# 1. CPU platforms: expand across supported Julia minor versions and cxx11 ABI
+#    (matching `A/AMReX` and `libcxxwrap_julia_jll`).
+cpu_platforms = vcat(libjulia_platforms.(julia_versions)...)
+cpu_platforms = expand_cxxstring_abis(cpu_platforms)
+filter!(p -> !Sys.iswindows(p), cpu_platforms)
+filter!(p -> !Sys.isfreebsd(p), cpu_platforms)
+filter!(p -> libc(p) != "musl", cpu_platforms)
+filter!(p -> nbits(p) == 64, cpu_platforms)
+filter!(p -> arch(p) != "riscv64", cpu_platforms)
+filter!(p -> cxxstring_abi(p) != "cxx03", cpu_platforms)
+
+# Tag CPU builds with `cuda=none` where CUDA builds could exist (matching `A/AMReX`).
+for platform in cpu_platforms
     if CUDA.is_supported(platform) && !haskey(platform, "cuda")
         platform["cuda"] = "none"
     end
 end
 
-products = [
-    LibraryProduct("libjlamrex", :libjlamrex),
-]
+# 2. CUDA platforms (x86_64-linux-gnu, CUDA 13.2, matching `A/AMReX`).
+cuda_base = CUDA.supported_platforms(; min_version = v"13.2", max_version = v"13.2.999")
+filter!(p -> arch(p) == "x86_64", cuda_base)
+cuda_platforms = Platform[]
+for jv in julia_versions, p in cuda_base
+    cp = deepcopy(p)
+    cp["julia_version"] = string(jv)
+    push!(cuda_platforms, cp)
+end
+cuda_platforms = expand_cxxstring_abis(cuda_platforms)
+filter!(p -> cxxstring_abi(p) != "cxx03", cuda_platforms)
+
+# Match `A/AMReX`'s FP64 GPU architectures (A100, H100/H200, B200 + PTX for sm_80).
+const fp64_gpu_archs = ["80", "90", "100"]
+function amrex_cuda_archs(platform)
+    archs = filter(in(fp64_gpu_archs), CUDA.cuda_gpu_archs(platform))
+    return join(["$(arch)-real" for arch in archs], ";") * ";$(first(archs))-virtual"
+end
+
+# 3. Expand across MPI implementations matching `A/AMReX` (no MPItrampoline;
+#    CUDA builds limited to mpiabi and mpich).
+all_platforms, mpi_dependencies = MPI.augment_platforms([cpu_platforms; cuda_platforms])
+filter!(p -> p["mpi"] != "mpitrampoline", all_platforms)
+filter!(p -> !(get(tags(p), "cuda", "none") != "none" && !(p["mpi"] in ("mpiabi", "mpich"))), all_platforms)
+filter!(d -> d.pkg.name != "MPItrampoline_jll", mpi_dependencies)
 
 dependencies = [
     HostBuildDependency("CMake_jll"),
@@ -98,26 +139,33 @@ dependencies = [
     Dependency("HDF5_jll"; compat = "2.3.0"),
     Dependency(
         PackageSpec(; name = "CompilerSupportLibraries_jll", uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae");
-        platforms = filter(!Sys.isbsd, platforms),
+        platforms = filter(!Sys.isbsd, all_platforms),
     ),
     Dependency(
         PackageSpec(; name = "LLVMOpenMP_jll", uuid = "1d63c593-3942-5779-bab2-d838dc0a180e");
-        platforms = filter(Sys.isbsd, platforms),
+        platforms = filter(Sys.isbsd, all_platforms),
     ),
 ]
-append!(dependencies, platform_dependencies)
+append!(dependencies, mpi_dependencies)
+append!(dependencies, CUDA.required_dependencies(all_platforms))
 
 # AMReX 26.x requires GCC >= 11; GCC 13 avoids GCC 14's CXXABI_1.3.15 requirement.
-build_tarballs(
-    ARGS,
-    name,
-    version,
-    sources,
-    script,
-    platforms,
-    products,
-    dependencies;
-    augment_platform_block,
-    julia_compat = libjulia_julia_compat(julia_versions),
-    preferred_gcc_version = v"13",
-)
+for platform in all_platforms
+    should_build_platform(triplet(platform)) || continue
+    is_cuda = get(tags(platform), "cuda", "none") != "none"
+    _script = is_cuda ? "CUDA_ARCHS=\"$(amrex_cuda_archs(platform))\"\n" * script : script
+    build_tarballs(
+        ARGS,
+        name,
+        version,
+        sources,
+        _script,
+        [platform],
+        products,
+        dependencies;
+        augment_platform_block,
+        julia_compat = libjulia_julia_compat(julia_versions),
+        preferred_gcc_version = v"13",
+        dont_dlopen = is_cuda,
+    )
+end
