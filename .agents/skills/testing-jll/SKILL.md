@@ -7,7 +7,7 @@ description: How to test every Yggdrasil recipe before merging. Use before mergi
 
 Build the recipe for each of Linux, macOS and Windows that it supports, and test the JLL on your own machine with the binaries built for its native platform, e.g. `aarch64-apple-darwin` on Apple silicon, not `x86_64-apple-darwin` under Rosetta.
 
-On an x86_64 host (x86_64 macOS needs Docker), build one platform of each of these OSes, your machine's among them, and deploy a local JLL, here on x86_64 Linux:
+Build one platform of each of these OSes, your machine's among them, and deploy a local JLL (on macOS this needs Docker; see [Prerequisites](../../../AGENTS.md#prerequisites)):
 
 ```bash
 cd X/PackageName
@@ -18,7 +18,7 @@ This puts tarballs in `products/` and writes a local JLL package to `~/.julia/de
 
 This is for your own recipes; someone else's PR is tested only as [Security](../../../AGENTS.md#security) allows.
 
-On other hosts (see [Prerequisites](../../../AGENTS.md#prerequisites)), push the branch and wait for the Buildkite jobs. Download your host platform's tarball from its job's Artifacts tab into the recipe's `products/` directory, then write the local JLL from it without building, here on arm64 macOS:
+To test without building locally, push the branch and wait for the Buildkite jobs. Download your host platform's tarball from its job's Artifacts tab into the recipe's `products/` directory, then write the local JLL from it without building, here on arm64 macOS:
 
 ```bash
 julia --project build_tarballs.jl --skip-build --deploy=local aarch64-apple-darwin

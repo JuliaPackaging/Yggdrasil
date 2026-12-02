@@ -6,7 +6,7 @@ This guide helps AI agents generate correct `build_tarballs.jl` recipes for Bina
 
 - **Julia**: Use the version named by `julia_version` at the top of the repo-root `Manifest.toml`, which is what CI runs.
 - **Project**: Use the repo-root Project.toml.
-- **Build host**: The build images (rootfs and compiler shards) are x86_64 Linux binaries, so builds need an x86_64 host. On other hosts, such as arm64 macOS, they don't work or run very slowly under emulation; let CI build instead.
+- **Build host**: The build images (rootfs and compiler shards) are x86_64 Linux binaries. BinaryBuilder runs them directly on x86_64 Linux, and in Docker on macOS, Apple silicon included.
 - **Platforms**: `supported_platforms()` returns every target: Linux (glibc and musl), Windows, macOS and FreeBSD, on several architectures.
 
 ## Security
