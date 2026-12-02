@@ -1,27 +1,19 @@
 # Note that this script can accept some limited command-line arguments, run
 # `julia build_tarballs.jl --help` to see a usage message.
-using BinaryBuilder, Pkg
+using BinaryBuilder
 
 const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
-# The headless VST3 host from AudioPlugins.jl (https://github.com/SciML/AudioPlugins.jl):
-# one C++ translation unit, `csrc/vst3_host.cpp`, exposing an extern "C" ABI
-# of scalar doubles for hosting VST3 audio plugins. Built against the SDK from
-# vst3sdk_jll (a build dependency only: the SDK's static libraries are linked
-# in, so the result is self-contained and exports only the C surface). The
-# companion of CLAPHost and LV2Host; the version tracks the AudioPlugins.jl
-# release whose `csrc/` is built.
-#
-# 1.3.0 is a minor bump: it adds the live-session ABI (`ap_live_*` symbols,
-# `csrc/clap_live.h` and `csrc/live_device.h`) alongside `vst3_host.h`; the
-# existing `vst3_host_*` ABI is unchanged.
+# Headless VST3 host and native live-session engine from AudioPlugins.jl
+# (https://github.com/SciML/AudioPlugins.jl), exposing scalar-double singleton
+# and instance hosting plus the `ap_live_*` ABI against static libraries from vst3sdk_jll.
 name = "VST3Host"
-version = v"1.3.0"
+version = v"1.8.2"
 
 sources = [
     GitSource("https://github.com/SciML/AudioPlugins.jl.git",
-              "c7a6aee21c0fe6673ffb92df3a8599f9ee99648c"),  # SciML/AudioPlugins.jl main (PR 89, native live sessions)
+              "bea381ef2584fc6e31d04cf16b63e18ff1d769df"; tag="v$(version)"),
 ]
 
 script = raw"""
@@ -32,7 +24,7 @@ SDK=${includedir}/vst3sdk
 SDKLIB=${prefix}/lib/vst3sdk
 LIVE_LIBS="-pthread -lm"
 if [[ "${target}" == *-mingw* ]]; then
-    LIVE_LIBS="${LIVE_LIBS} -lavrt -lole32 -luuid -luser32 -lwinmm"
+    LIVE_LIBS="${LIVE_LIBS} -lole32 -luuid -luser32 -lwinmm"
 elif [[ "${target}" == *-apple-* ]]; then
     # __builtin_available needs ___isPlatformVersionAtLeast from compiler-rt
     LIVE_LIBS="${LIVE_LIBS} -framework CoreFoundation -framework CoreAudio -framework AudioToolbox -L${libdir}/darwin -lclang_rt.osx"
@@ -40,7 +32,7 @@ else
     LIVE_LIBS="${LIVE_LIBS} -ldl"
 fi
 
-mkdir -p "${libdir}"
+mkdir -pv "${libdir}" "${includedir}"
 
 HOSTING=${SDK}/public.sdk/source/vst/hosting
 if [[ "${target}" == *-mingw* ]]; then
@@ -55,6 +47,8 @@ else
     EXTRA_LIBS="-ldl -lpthread"
 fi
 
+# Upstream csrc/CMakeLists.txt builds only the combined audioplugins_live test
+# library, so compile libvst3_host directly with CC/CXX.
 ${CC} -std=gnu11 -O2 -fPIC -fvisibility=hidden -DAP_LIVE_WITH_DEVICE \
     -c csrc/clap_live.c -o clap_live.o
 ${CC} -std=gnu11 -O2 -fPIC -fvisibility=hidden -DAP_LIVE_WITH_DEVICE \
@@ -64,9 +58,9 @@ ${CXX} -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -fvisibility-inlines-hid
     -o "${libdir}/libvst3_host.${dlext}" \
     csrc/vst3_host.cpp csrc/vst3_live.cpp clap_live.o live_device.o ${HOSTING}/plugprovider.cpp ${MODULE} \
     -L"${SDKLIB}" -lsdk_hosting -lsdk_common -lsdk -lbase -lpluginterfaces ${EXTRA_LIBS} ${LIVE_LIBS}
-install -Dm644 csrc/vst3_host.h "${includedir}/vst3_host.h"
-install -Dm644 csrc/clap_live.h "${includedir}/clap_live.h"
-install -Dm644 csrc/live_device.h "${includedir}/live_device.h"
+install -Dvm 644 csrc/vst3_host.h "${includedir}/vst3_host.h"
+install -Dvm 644 csrc/clap_live.h "${includedir}/clap_live.h"
+install -Dvm 644 csrc/live_device.h "${includedir}/live_device.h"
 """
 
 # Same SDK and deployment target as vst3sdk: the hosting sources use
@@ -74,7 +68,9 @@ install -Dm644 csrc/live_device.h "${includedir}/live_device.h"
 # current SDKs no longer ship.
 sources, script = require_macos_sdk("11.3", sources, script; deployment_target="10.15")
 
-platforms = filter(p -> Sys.islinux(p) || Sys.isapple(p) || Sys.iswindows(p), supported_platforms())
+platforms = supported_platforms()
+# vst3sdk_jll does not support FreeBSD (VST3 SDK has no module_freebsd implementation).
+filter!(!Sys.isfreebsd, platforms)
 platforms = expand_cxxstring_abis(platforms)
 
 products = [
@@ -83,10 +79,11 @@ products = [
 
 dependencies = [
     BuildDependency("vst3sdk_jll"),
-    # The host links libstdc++ and libgcc_s.
-    Dependency(PackageSpec(name="CompilerSupportLibraries_jll", uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")),
+    # The host links libstdc++ and libgcc_s; 1.0.5 is what Julia 1.10.0 ships.
+    Dependency("CompilerSupportLibraries_jll"; compat="1.0.5"),
     BuildDependency("LLVMCompilerRT_jll"; platforms = filter(Sys.isapple, platforms)),
 ]
 
+# C++17 with std::filesystem in vst3_host.cpp and vst3sdk_jll: GCC 9 or newer.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
                julia_compat="1.10", preferred_gcc_version=v"9")

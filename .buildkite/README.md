@@ -57,9 +57,11 @@ in the trusted registration job.
 * **BinaryBuilder2 projects**, on PRs and `master` alike, are additionally
   load-checked: a step of the build's own pipeline, which has no secrets,
   registers all their packages into a throwaway local universe, deploying
-  nothing, and passes the resulting JLLs, with their artifacts and a registry
-  for them, as the depot `jll-depot.tar.gz` to the next steps.  These install
-  each JLL from that depot and load it (see `.ci/bb2_project/load_check/`) on
+  nothing, and passes the resulting JLLs, with a registry for them, as the
+  depot `jll-depot.tar.gz` to the next steps, and each of their artifacts that
+  these may install as `jll-artifacts/<hash>.tar.gz`.  These download only the
+  artifacts that their Julia's Pkg selects, install each JLL from that depot
+  and load it (see `.ci/bb2_project/load_check/`) on
   the oldest Julia version that its `julia` compat allows (at least v1.3) and
   on the latest Julia release.  On `master`, the registration doesn't wait for
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
