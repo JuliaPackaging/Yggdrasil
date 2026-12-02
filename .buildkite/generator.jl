@@ -159,7 +159,7 @@ function bb2_build_steps!(group_steps, projects)
         end
     end
 
-    bb2_load_check_steps!(group_steps, groups, build_steps)
+    IS_PR && bb2_load_check_steps!(group_steps, groups, build_steps)
     SHOULD_REGISTER || return
 
     # `register_package.jl` registers every package that a project's `build_tarballs.jl`
@@ -241,22 +241,27 @@ function registration_order(packagings)
     return order
 end
 
-# On every build, pull requests and `master` alike, all packages are also registered,
-# without deploying them, into a local universe, whose JLLs, with their artifacts and its
-# registry, become a depot uploaded as an artifact.  Then the JLLs are installed from that
-# depot and loaded.  These steps form the group "Package Tests", which doesn't hold up the
-# registration on `master`.  Only the JLLs with an artifact that the load-check agents can
-# load are checked (see `loadable_on_load_check_agent()` in `scheduler.jl`); if there are
-# none, e.g. for a Windows-only build, there are no such steps.
+# On pull requests, the JLLs with an artifact that the load-check agents can load (see
+# `loadable_on_load_check_agent()` in `scheduler.jl`) are also registered, without
+# deploying them, into a local universe, whose JLLs, with their artifacts and its registry,
+# become a depot uploaded as an artifact.  Then the JLLs are installed from that depot and
+# loaded.  These steps form the group "Package Tests".  The JLLs are registered with the
+# artifacts of the builds that the agents can load alone, selected by their hashes, so the
+# load check waits only for those builds; if there are none, e.g. for a Windows-only build,
+# there are no such steps.
 function bb2_load_check_steps!(group_steps, groups, build_steps)
     packagings = [(group_name, p) for (group_name, group) in groups for p in group["packagings"]]
     checked = filter(((_, p),) -> p["load_check"], packagings)
     isempty(checked) && return
 
-    # Every package is registered, as the checked JLLs may depend on the others
+    checked_projects = Set(project for (project, _) in checked)
+    loadable_hashes = Set(b["build_hash"] for (_, group) in groups for b in group["builds"] if b["load_check"])
+    loadable_builds = [bs for builds in values(build_steps) for bs in builds if bs.build_hash ∈ loadable_hashes]
     ps = BB2PackageStep(
-        registration_order(packagings),
-        [bs for builds in values(build_steps) for bs in builds],
+        filter(∈(checked_projects), registration_order(packagings)),
+        loadable_builds,
+        [bs.build_hash for bs in loadable_builds],
+        [p["package_hash"] for (_, p) in checked],
     )
     steps = [render(ps)]
 

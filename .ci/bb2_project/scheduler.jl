@@ -67,20 +67,27 @@ end
 # Next, iterate over `PackageResult` objects; each `PackageResult` will become a registration job,
 # and the `BuildConfig`'s from each `PackageResult` will become a build job.  Note that we
 # deduplicate `BuildConfig`'s because it's possible for a single build to be packaged into multiple
-# separate JLLs.
+# separate JLLs.  A build is `load_check`ed if any of its packaged extractions is loadable on
+# the load-check agents (an `AnyPlatform` extraction is packaged from only one of the builds
+# that extract it); the load check packages the `load_check`ed packages from those builds
+# alone, selected by their `build_hash` and `package_hash` (see `package_jlls.sh`).
 
 groups = Dict()
 get_group(name) = get!(groups, name, Dict("builds" => [], "packagings" => []))
 
 for (_, package_result) in meta.packagings
     package_deps = get_dep_names(package_result)
+    extractions = collect_extractions(package_result)
     for build_result in collect_builds(package_result)
         group = get_group(project_path(build_result))
         build_hash = spec_hash(build_result.config)
+        load_check = any(er -> er.config.build === build_result && loadable_on_load_check_agent(er.config.platform), extractions)
         idx = findfirst(b -> b["build_hash"] == build_hash, group["builds"])
         if idx !== nothing
             # This build was already scheduled by another of its JLLs
-            union!(group["builds"][idx]["dependencies"], package_deps)
+            build = group["builds"][idx]
+            union!(build["dependencies"], package_deps)
+            build["load_check"] |= load_check
             continue
         end
         push!(group["builds"], Dict(
@@ -88,6 +95,7 @@ for (_, package_result) in meta.packagings
             "script" => build_result.config.build_script_path,
             "build_hash" => build_hash,
             "platform" => platform_label(build_result.config),
+            "load_check" => load_check,
             "dependencies" => copy(package_deps),
         ))
     end
@@ -95,8 +103,9 @@ for (_, package_result) in meta.packagings
     push!(group["packagings"], Dict(
         "name" => package_result.config.name,
         "version" => string(package_result.config.version),
+        "package_hash" => spec_hash(package_result.config),
         "julia_compat" => package_result.config.julia_compat,
-        "load_check" => any(er -> loadable_on_load_check_agent(er.config.platform), collect_extractions(package_result)),
+        "load_check" => any(er -> loadable_on_load_check_agent(er.config.platform), extractions),
         "dependencies" => package_deps,
     ))
 end
