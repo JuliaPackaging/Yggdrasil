@@ -161,6 +161,7 @@ for platform in all_platforms
         products,
         dependencies;
         augment_platform_block,
+        lazy_artifacts = true,
         julia_compat = libjulia_julia_compat(julia_versions),
         preferred_gcc_version = v"13",
         dont_dlopen = is_cuda,
