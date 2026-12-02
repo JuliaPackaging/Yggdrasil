@@ -11,7 +11,8 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "AMReX"
 version_string = "26.12"
-version = VersionNumber(version_string)
+# version = VersionNumber(version_string)
+version = v"26.12.1"            # Bump version to remove Fortran support
 
 # Collection of sources required to complete build
 sources = [
@@ -82,8 +83,7 @@ if [[ "${bb_full_target}" == *-cuda+[0-9]* ]]; then
     # - nvcc searches `lib64`, the CUDA SDK uses `lib`.
     # - The CUDA libraries require newer glibc symbols than we link against;
     #   this matters for the executables CMake builds while configuring.
-    # - The library is linked by gfortran, which needs to find
-    #   `libcudadevrt` and `libcudart`.
+    # - The linker needs to find `libcudadevrt` and `libcudart`.
     # - Relocatable device code does not work across shared library boundaries.
     # - Link the shared CUDA runtime that CUDA_Runtime_jll provides. nvcc
     #   defaults to the static runtime, also when CMake checks the compiler.
@@ -105,14 +105,13 @@ fi
 
 export MPITRAMPOLINE_CC=${CC}
 export MPITRAMPOLINE_CXX=${CXX}
-export MPITRAMPOLINE_FC=${FC}
 
 cmake \
     -B build \
     -DCMAKE_INSTALL_PREFIX=${prefix} \
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-    -DAMReX_FORTRAN=ON \
+    -DAMReX_FORTRAN=OFF \
     -DAMReX_MPI=ON \
     -DAMReX_OMP=ON \
     -DAMReX_PARTICLES=ON \
@@ -145,10 +144,6 @@ products = [
 # platforms are passed in on the command line
 platforms = supported_platforms()
 platforms = expand_cxxstring_abis(platforms)
-platforms = expand_gfortran_versions(platforms)
-
-# AMReX requires C++17 and thus requires at least libgfortran5
-platforms = filter(p -> libgfortran_version(p).major ≥ 5, platforms)
 
 # We cannot build with musl since AMReX requires the `fegetexcept` GNU API
 platforms = filter(p -> libc(p) ≠ "musl", platforms)
@@ -166,8 +161,6 @@ filter!(d -> d.pkg.name ≠ "MPItrampoline_jll", mpi_dependencies)
 cuda_platforms = CUDA.supported_platforms(; min_version=v"13.2", max_version=v"13.2.999")
 filter!(p -> arch(p) == "x86_64", cuda_platforms)
 cuda_platforms = expand_cxxstring_abis(cuda_platforms)
-cuda_platforms = expand_gfortran_versions(cuda_platforms)
-filter!(p -> libgfortran_version(p).major ≥ 5, cuda_platforms)
 cudampi_platforms, cudampi_dependencies = MPI.augment_platforms(cuda_platforms)
 # Limit the number of CUDA builds
 filter!(p -> p["mpi"] in ("mpiabi", "mpich"), cudampi_platforms)
@@ -211,9 +204,10 @@ append!(dependencies, CUDA.required_dependencies(all_platforms))
 # - AMReX requires C++17, and at least GCC 8 to provide the <filesystem> header
 # - GCC 8.1.0 suffers from an ICE, so we use GCC 9 instead
 # - AMReX requires GCC 11
-# - We need GCC 14 so that gfortran understands `MACOSX_DEPLOYMENT_TARGET=14.0`
-# - Elsewhere we use GCC 13: GCC 14's code needs `__cxa_call_terminate`
+# - We use GCC 13: GCC 14's code needs `__cxa_call_terminate`
 #   (CXXABI_1.3.15), which the libstdc++ that Julia 1.10 ships doesn't have
+# - On macOS we use GCC 14, which the libdispatch-based macOS linker requires
+#   (C++ uses Clang and libc++ there)
 for platform in all_platforms
     should_build_platform(triplet(platform)) || continue
     is_cuda = get(tags(platform), "cuda", "none") != "none"
@@ -230,10 +224,11 @@ for platform in all_platforms
                    julia_compat="1.10",
                    lazy_artifacts=true,
                    lock_microarchitecture=false,
-                   # gfortran 13 rejects `MACOSX_DEPLOYMENT_TARGET=14.0`, but code
-                   # built with GCC 14 needs `__cxa_call_terminate` (CXXABI_1.3.15),
-                   # which Julia 1.10's libstdc++ lacks. On macOS, C++ uses Clang
-                   # and libc++, so only gfortran depends on this choice there.
+                   # Code built with GCC 14 needs `__cxa_call_terminate`
+                   # (CXXABI_1.3.15), which Julia 1.10's libstdc++ lacks. On macOS,
+                   # C++ uses Clang and libc++, so the GCC version doesn't affect
+                   # the generated code there; we use GCC 14 since the macOS linker
+                   # setup (libdispatch, see the build script) requires it.
                    preferred_gcc_version=Sys.isapple(platform) ? v"14" : v"13",
                    # The build host may lack the CUDA driver that the CUDA builds link
                    dont_dlopen=is_cuda)
