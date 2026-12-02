@@ -14,8 +14,8 @@ sources = [
     GitSource("https://github.com/cimgui/cimgui.git",
               "5d7cc7e12de9a868bbecc00ce2ed74e58d266f1c"),
 
-    # Bundled CMakeLists.txt that links against CImGuiPack_jll's exported
-    # cimgui::cimgui target rather than rebuilding imgui sources locally
+    # Bundled CMakeLists.txt that links against CImGuiPack_jll's libcimgui
+    # rather than rebuilding imgui sources locally
     DirectorySource("./bundled"),
 ]
 
@@ -24,11 +24,8 @@ script = raw"""
 cd $WORKSPACE/srcdir
 git -C cimCTE submodule update --init --recursive --depth 1
 
-cd $WORKSPACE/srcdir
-
 # Regenerate cimCTE with comments
 cd cimCTE/generator
-sed -i "s|g++ \"\$TARGETS\"|${HOSTCC} \"\$TARGETS\"|" generator.sh
 bash ./generator.sh -t comments
 cd $WORKSPACE/srcdir
 
@@ -43,7 +40,9 @@ make install
 # Copy generator files
 install -Dvm 644 ../cimCTE/generator/output/*.json -t ${prefix}/share/cimCTE
 
-install_license ../cimCTE/ImGuiColorTextEdit/LICENSE
+install_license ../cimCTE/ImGuiColorTextEdit/LICENSE \
+                ../cimCTE/ImGuiColorTextEdit/example/dejavu.lic \
+                ../cimCTE/ImGuiColorTextEdit/example/notosans.lic
 """
 
 # Match CImGuiPack's platform filter
@@ -68,6 +67,6 @@ dependencies = [
     HostBuildDependency("LuaJIT_jll"),
 ]
 
-# Build the tarballs, and possibly a `build.jl` as well.
+# GCC 7 for C++17
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
                julia_compat="1.10", preferred_gcc_version=v"7")
