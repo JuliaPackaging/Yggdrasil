@@ -41,8 +41,14 @@ You don't need one to contribute. If you use one:
 
 - Point it to [AGENTS.md](AGENTS.md) if it doesn't read that file automatically. AGENTS.md sends the agent to the topic guides in [`.agents/skills/`](.agents/skills) that match the recipe.
 - The optional [`bb-sandbox` MCP server](.agents/mcp-bb-sandbox/README.md) gives the agent an interactive build sandbox; [`.mcp.json`](.mcp.json) registers it for agents that read that file.
-- Read the [Security](AGENTS.md#security) section of AGENTS.md first. `julia build_tarballs.jl` runs the whole recipe as Julia code on your machine, outside the sandbox, so build only recipes you trust, and run an agent that handles other people's pull requests somewhere that holds none of your credentials.
+- Read the [Security](AGENTS.md#security) section of AGENTS.md first. `julia build_tarballs.jl` runs the whole recipe as Julia code on your machine, outside the sandbox, so build only recipes you trust.
 - A pull request is held to the same rules and review whoever wrote it, so check your agent's work before you open one.
+
+AGENTS.md's rules guide an agent but can't stop one that has been misled, so limit what it can reach. An agent running as your user can usually read anything you can, stored credentials included, so putting a token in its environment doesn't contain it.
+
+- Run an agent that handles other people's pull requests in a VM, container or separate user account that holds none of your credentials. Your SSH keys push wherever you can, and the token `gh auth login` stores has at least the `repo` and `gist` scopes: it can merge any pull request you can and create gists.
+- Give it, as `GH_TOKEN`, a fine-grained token limited to the repositories and permissions its task needs. Reviewing needs Pull requests: Read and write on `JuliaPackaging/Yggdrasil`; leave out Contents: write, which pushing and merging need.
+- Keep its approval prompts on for shell commands and network access.
 
 ## Using the generated JLL packages
 
