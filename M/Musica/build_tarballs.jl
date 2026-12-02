@@ -29,12 +29,12 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "Musica"
-version = v"0.17.1"
+version = v"0.19.0"
 
 # Collection of sources required to build Musica
 sources = [
     GitSource("https://github.com/NCAR/musica.git",
-              "1e2de376005dc4faac74364c586f5ea3a517a2f9")
+              "964d3d95d3103ec076d068394f5475c675bda24d")
 ]
 
 # Bash recipe for building across all platforms
