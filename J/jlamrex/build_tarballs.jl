@@ -12,9 +12,6 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 name = "jlamrex"
 version = v"0.1.0"
 
-# Match AMReX.jl's minimum Julia version (`julia = "1.11"`).
-julia_versions = filter(>=(v"1.11"), julia_versions)
-
 sources = [
     GitSource(
         "https://github.com/henry2004y/jlamrex.git",
