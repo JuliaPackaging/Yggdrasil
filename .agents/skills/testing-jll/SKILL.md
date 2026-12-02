@@ -14,11 +14,11 @@ cd X/PackageName
 julia --project build_tarballs.jl --verbose --deploy=local x86_64-linux-gnu,aarch64-apple-darwin,x86_64-w64-mingw32
 ```
 
-This puts tarballs in `products/` and writes a local JLL package to `~/.julia/dev/PackageName_jll/`. The trailing comma-separated triplets build only those platforms; omit them to build all of them. Use it for local testing only, never narrow `platforms` in the recipe to match. While iterating on a failing build, add `--debug` to drop into the sandbox shell on failure.
+This puts tarballs in `products/` and writes a local JLL package to `~/.julia/dev/PackageName_jll/`. The trailing comma-separated triplets replace the recipe's platforms; omit them to build all of them. Give each with the tags the recipe's platforms carry, as in the tarball names, e.g. `x86_64-linux-gnu-cxx11` or `aarch64-apple-darwin-libgfortran5`. Building for macOS needs Apple's SDK license accepted once: set `BINARYBUILDER_AUTOMATIC_APPLE=true`, or the build stops with an error. Use it for local testing only, never narrow `platforms` in the recipe to match. While iterating on a failing build, add `--debug` to drop into the sandbox shell on failure.
 
 This is for your own recipes; someone else's PR is tested only as [Security](../../../AGENTS.md#security) allows.
 
-To test without building locally, push the branch and wait for the Buildkite jobs. Download your host platform's tarball from its job's Artifacts tab into the recipe's `products/` directory, then write the local JLL from it without building, here on arm64 macOS:
+To test without building locally, open a draft PR and wait for the Buildkite jobs. Download your host platform's tarball from its job's Artifacts tab into an empty `products/` directory in the recipe, then write the local JLL from it without building, here on arm64 macOS:
 
 ```bash
 julia --project build_tarballs.jl --skip-build --deploy=local aarch64-apple-darwin
@@ -31,10 +31,11 @@ using Pkg
 Pkg.activate(; temp=true)
 Pkg.develop(path=expanduser("~/.julia/dev/PackageName_jll"))
 using PackageName_jll
+@assert PackageName_jll.is_available()  # false when no artifact matches this machine
 run(`$(PackageName_jll.executable_name()) --version`)
 ```
 
-Repeat this with the lowest Julia version that `julia_compat` admits, the `julia` entry under `[compat]` in the JLL's `Project.toml`, e.g. `julia +1.6` with juliaup. General's AutoMerge imports the JLL on that version and blocks registration if the import fails. A common cause is a dependency bound whose releases all require a newer Julia or a newer stdlib JLL than that version ships. Then raise `julia_compat` to the oldest Julia on which the JLL loads. juliaup's Julia 1.6 on arm64 macOS is an x86_64 build, so deploy the `x86_64-apple-darwin` tarball for it.
+Repeat this with the lowest Julia version that `julia_compat` admits, the `julia` entry under `[compat]` in the JLL's `Project.toml`, e.g. `julia +1.6` with juliaup. General's AutoMerge imports the JLL on that version and blocks registration if the import fails. A common cause is a dependency bound whose releases all require a newer Julia or a newer stdlib JLL than that version ships. Then raise `julia_compat` to the oldest Julia on which the JLL loads. juliaup's Julia 1.6 on arm64 macOS is an x86_64 build, so add `x86_64-apple-darwin` to the triplets you deploy for it.
 
 Check that:
 

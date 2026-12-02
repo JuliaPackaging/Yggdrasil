@@ -15,4 +15,4 @@ julia --project=.agents/mcp-bb-sandbox -e 'using Pkg; Pkg.instantiate()'
 julia --project -e 'using Pkg; Pkg.instantiate()'
 ```
 
-`sandbox_start` takes an absolute `build_tarballs_path`, so a server started in the main checkout can build a recipe in any worktree. The recipe then runs against the main checkout's root project, so keep that checkout's `master` up to date with `git pull`. To use the worktree's own project instead, start the agent from the worktree.
+`sandbox_start` accepts an absolute `build_tarballs_path`, so a server started in the main checkout can build a recipe in any worktree. The recipe then runs against the main checkout's root project, so keep that checkout's `master` up to date with `git pull`, and instantiate its root project again after a pull that changes the manifest. To use the worktree's own project instead, start the agent from the worktree.
