@@ -125,11 +125,11 @@ atomic_patch -p1 $WORKSPACE/srcdir/patches/resort_blocks_after_loopsimplify.patc
 # invalid `Aligned 0`. Julia emits such accesses in dead code that unboxes a
 # union value (JuliaGPU/OpenCL.jl#631).
 atomic_patch -p1 $WORKSPACE/srcdir/patches/clamp_access_alignment.patch
-# Fix for https://github.com/llvm/llvm-project/issues/245799 (not yet submitted
-# upstream): mark merge instructions as terminators, so that MachineCSE no longer
-# hoists instructions between an OpLoopMerge or OpSelectionMerge and its branch,
-# which spirv-val rejects. Since LLVM 23, OpenCL loops with unroll hints get an
-# OpLoopMerge; Julia's bounds-checked loops get one from IRCE
+# Backport of https://github.com/llvm/llvm-project/pull/248222 ("[SPIRV] Keep
+# merge instructions adjacent to their branches"; open upstream): MachineCSE
+# hoisted instructions between an OpLoopMerge and its branch, which spirv-val
+# rejects. Since LLVM 23, OpenCL loops with unroll hints get an OpLoopMerge, such
+# as the post-loops IRCE splits off Julia's bounds-checked loops
 # (JuliaGPU/GPUArrays.jl#871).
 atomic_patch -p1 $WORKSPACE/srcdir/patches/merge_terminators.patch
 
