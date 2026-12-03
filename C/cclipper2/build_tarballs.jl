@@ -3,11 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "cclipper2"
-version = v"0.1.0"
+version = v"0.2.0"
 
 # The wrapper is hosted in Clipper.jl
 sources = [
-    GitSource("https://github.com/JuliaGeometry/Clipper.jl.git", "70dbd8c78ada6af5cc27f8aae8c3562e2bcc0475"),
+    GitSource("https://github.com/JuliaGeometry/Clipper.jl.git", "73ae1f3d3edd4b5714bdf8531f2dab9b0c3bfe26";
+tag="cclipper2_$(version)"),
 ]
 
 # Bash recipe for building across all platforms
@@ -15,7 +16,8 @@ script = raw"""
 cd ${WORKSPACE}/srcdir/Clipper.jl/deps/cwrapper
 install -Dvm 644 cclipper2.h "${includedir}/cclipper2.h"
 
-${CXX} -std=c++17 -O2 -fPIC -shared -DUSINGZ -DCLIPPER2_HI_PRECISION \
+# Cflags should match Clipper2_jll's Clipper2Z.pc
+${CXX} -std=c++17 -O2 -fPIC -shared -DUSINGZ -DCLIPPER2_HI_PRECISION -ffp-contract=off \
     -fvisibility=hidden -fvisibility-inlines-hidden \
     -I${includedir} \
     -o "${libdir}/libcclipper2.${dlext}" \
@@ -36,7 +38,7 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("Clipper2_jll"; compat="=2.0.1"),
+    Dependency("Clipper2_jll"; compat="=3.0.0"),
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
