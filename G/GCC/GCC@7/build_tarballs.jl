@@ -23,7 +23,7 @@ sources = [
     ArchiveSource(gnu_urls("gmp/gmp-6.2.1.tar.xz"),
                   "fd4829912cddd12f84181c3451cc752be224643e87fac497b69edddadc49b4f2";
                   target="gcc-$(version)"),
-    DirectorySource("./bundled"; target="bundled"),
+    DirectorySource("./bundled"; target="bundled", follow_symlinks=true),
 ]
 
 # GCC 7 is written in C++98 and is built here by GCC 14, which defaults to C++17 (where
