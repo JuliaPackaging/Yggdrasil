@@ -51,7 +51,7 @@ Anyone can open a pull request, and agents read what it contains. These rules pr
 
 ## Skills
 
-Topic guidance lives in `.agents/skills/`, one `SKILL.md` per topic in the Agent Skills format. Claude Code doesn't read `.agents/skills/`, so each skill has a symlink in `.claude/skills/`: add one with every new skill. Before working on a recipe, read every skill whose condition below matches it; each is as binding as this guide.
+Topic guidance lives in `.agents/skills/`, one `SKILL.md` per topic in the Agent Skills format. Claude Code doesn't read `.agents/skills/`, so `.claude/skills` links to it. Before working on a recipe, read every skill whose condition below matches it; each is as binding as this guide.
 
 - [`mpi-recipes`](.agents/skills/mpi-recipes/SKILL.md): the recipe depends on an MPI implementation or on a JLL with MPI variants, includes `platforms/mpi.jl` or calls `MPI.augment_platforms`, links libmpi, msmpi or mpif, or uses the `mpi` platform tag
 - [`cuda-recipes`](.agents/skills/cuda-recipes/SKILL.md): the recipe uses nvcc, includes `platforms/cuda.jl` or `C/CUDA/common.jl`, depends on `CUDA_SDK_jll`, `CUDA_Runtime_jll`, `CUDA_Compiler_jll` or `CUDA_Driver_jll`, or uses the `cuda` platform tag
