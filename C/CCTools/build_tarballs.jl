@@ -25,6 +25,12 @@ install_license ./COPYING
 # The uname wrapper confuses the build
 rm -f $(which uname)
 
+# On macOS, take `__cxa_demangle` from libc++, which re-exports libc++abi, rather than
+# linking `otool` against libc++abi directly, as Apple's own tools do
+if [[ "${host}" == *-apple-* ]]; then
+    export ac_cv_lib_cppabi___cxa_demangle=no
+fi
+
 ./configure --prefix=${prefix} \
             --build=${build} \
             --host=${host} \
@@ -35,9 +41,12 @@ make -j${nproc}
 make -j${nproc} install
 """
 
+# BinaryBuilder2 runs on these hosts.  On Apple silicon Macs, its auditor runs
+# `install_name_tool` on the Mac itself, outside the Linux VM that builds run in.
 host_platforms = [
     Platform("x86_64", "linux"),
     Platform("aarch64", "linux"),
+    Platform("aarch64", "macos"),
 ]
 mac_platforms = filter(Sys.isapple, supported_platforms())
 platforms = [CrossPlatform(host => target) for host in host_platforms, target in mac_platforms][:]
