@@ -13,7 +13,7 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "cufinufft"
 version = v"2.6.0"
-commit_hash = "9b97edcb9cc48d9f1461f23c8b086c3ffa546ca0" # 2.6.0-rc1
+commit_hash = "dba30cc661af060250d1720f79e7828f0489976a" # 2.6.0
 preferred_gcc_version = v"13" # Will not build otherwise
 julia_compat = "1.9" # = FINUFFT.jl compat
 

@@ -9,7 +9,7 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "finufft"
 version = v"2.6.0"
-commit_hash = "9b97edcb9cc48d9f1461f23c8b086c3ffa546ca0" # 2.6.0-rc1
+commit_hash = "dba30cc661af060250d1720f79e7828f0489976a" # 2.6.0
 # GCC >= 13 is recommended for FINUFFT, performance depends on
 # compiler and how well it vectorizes code.
 preferred_gcc_version = v"13"
