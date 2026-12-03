@@ -4,7 +4,7 @@ diff -ruN a/src/meson.build b/src/meson.build
 @@ -188,12 +188,14 @@
    _yds_build_rpath = _yds_build_rpath + ':' + chemfiles_libdir
  endif
- 
+
 +_rust_local_map = files('yoda-rust.map')
  ydslib = library('yodaLib',
    ydslib_sources,
@@ -34,7 +34,7 @@ diff -ruN a/subprojects/linkcell/src/knn_region.c b/subprojects/linkcell/src/knn
 @@ -567,8 +567,8 @@
  #endif
  }
- 
+
 -/* 1 started, 0 the place could not be applied, -1
 - * `pthread_attr_setstacksize` returned EINVAL, -2 some other start
 +/* 1 started, -1 `pthread_attr_setstacksize` returned EINVAL,

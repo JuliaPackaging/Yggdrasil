@@ -3,16 +3,16 @@
 # `julia build_tarballs.jl --help` to see a usage message.
 using BinaryBuilder, Pkg
 
-const YGGDRASIL_DIR = "../.."
+const YGGDRASIL_DIR = joinpath(@__DIR__, "..", "..")
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libseams"
-version = v"2.15.0"
+version = v"2.16.0"
 
 # The source archive carries the patched dependencies and Cargo vendor trees.
 sources = [
     ArchiveSource("https://github.com/d-SEAMS/seams-core/releases/download/v$(version)/seams-core-$(version).tar.gz",
-                  "43a97f0fa938b2e11dd7efb32a5abfcdacdf0779c8ee7cd8ff5a154b27f995ca"),
+                  "aa5ee2979d933d9cee78e2ad35593a9f223f4e57890ead22615cdec6e8ba68b4"),
     DirectorySource(joinpath(@__DIR__, "bundled"); target = "seams-overlays"),
 ]
 
@@ -92,6 +92,7 @@ platforms = supported_platforms(; exclude = p -> nbits(p) == 32 || Sys.iswindows
 platforms = expand_cxxstring_abis(platforms)
 
 products = [
+    LibraryProduct("liblinkcell_eh", :liblinkcell_eh),
     LibraryProduct("libyodaLib", :libyodaLib),
     LibraryProduct("libseams", :libseams),
     LibraryProduct("libseams_lang", :libseams_lang),

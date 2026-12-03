@@ -1,7 +1,7 @@
 --- a/subprojects/minimage/meson.build
 +++ b/subprojects/minimage/meson.build
 @@ -33,16 +33,20 @@
- 
+
  # Native Rust and C objects use the consumer's linker and libc.
  rustc_prog = find_program('rustc', required: true)
 -_rust_host = ''
