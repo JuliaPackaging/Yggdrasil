@@ -19,10 +19,15 @@ script = raw"""
     cd $WORKSPACE/srcdir/libdmg-hfsplus
     atomic_patch -p1 ../patches/0001-Fix-32-bit-overflow-in-block-to-byte-conversions-for.patch
 
+    # -DCMAKE_C_STANDARD=99: upstream commit 78d1b63 (after 0.5) added C99 for-loop
+    # declarations in hfs/hfslib.c, and upstream CMake sets no standard. GCC 4.8's
+    # default gnu90 rejects them ("'for' loop initial declarations are only allowed
+    # in C99 mode").
     cmake -B build \
         -DCMAKE_INSTALL_PREFIX=${prefix} \
         -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_STANDARD=99 \
         -DCMAKE_C_FLAGS="-D_FILE_OFFSET_BITS=64" \
         -DZLIB_INCLUDE_DIR=${includedir} \
         -DZLIB_LIBRARY="${libdir}/libz.${dlext}" \
