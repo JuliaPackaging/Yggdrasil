@@ -34,7 +34,7 @@ version = v"0.19.0"
 # Collection of sources required to build Musica
 sources = [
     GitSource("https://github.com/NCAR/musica.git",
-              "964d3d95d3103ec076d068394f5475c675bda24d")
+              "964d3d95d3103ec076d068394f5475c675bda24d"; tag="v$(version)")
 ]
 
 # Bash recipe for building across all platforms
