@@ -12,6 +12,7 @@ sources = [
     # v1.47.3
     GitSource("https://github.com/tytso/e2fsprogs.git",
               "da631e117dcf8797bfda0f48bdaa05ac0fbcf7af"),
+    DirectorySource("./bundled"),
 ]
 
 script = raw"""
@@ -22,6 +23,8 @@ install -Dvm 755 sandbox_init ${bindir}/sandbox_init
 install_license ${WORKSPACE}/srcdir/Sandbox.jl/LICENSE.md
 
 cd ${WORKSPACE}/srcdir/e2fsprogs
+# upstream e186308220, after 1.47.4: libblkid doesn't build against musl on 32-bit targets
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/e2fsprogs-musl-syscall.patch
 # its build tools run on the build machine
 export BUILD_CC=${HOSTCC}
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} --disable-nls \
