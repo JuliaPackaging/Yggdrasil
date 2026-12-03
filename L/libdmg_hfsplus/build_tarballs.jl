@@ -3,11 +3,14 @@
 using BinaryBuilder, Pkg
 
 name = "libdmg_hfsplus"
-version = v"0.5.1"
+# This JLL version is a snapshot of an untagged commit after 0.5,
+# plus a fix for 32-bit overflow on volumes >= 4 GiB proposed upstream in
+# https://github.com/mozilla/libdmg-hfsplus/pull/24
+version = v"0.5.1" 
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/mozilla/libdmg-hfsplus.git", "ec239599c1f234a4e01ae3fe51214d0c77e5baa3"),
+    GitSource("https://github.com/mozilla/libdmg-hfsplus.git", "e18579b391950589b9ed16ee630c54ce4319bb29"),
     DirectorySource("./bundled")
 ]
 
@@ -20,7 +23,7 @@ script = raw"""
         -DCMAKE_INSTALL_PREFIX=${prefix} \
         -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_STANDARD=99 \
+        -DCMAKE_C_FLAGS="-D_FILE_OFFSET_BITS=64" \
         -DZLIB_INCLUDE_DIR=${includedir} \
         -DZLIB_LIBRARY="${libdir}/libz.${dlext}" \
         -DBZIP2_INCLUDE_DIR=${includedir}  \
@@ -54,10 +57,10 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency(PackageSpec(name="LZFSE_jll")),
-    Dependency(PackageSpec(name="Zlib_jll", uuid="83775a58-1f1d-513f-b197-d71354ab007a")),
+    Dependency(PackageSpec(name="LZFSE_jll"); compat="1.0.0"),
+    Dependency(PackageSpec(name="Zlib_jll", uuid="83775a58-1f1d-513f-b197-d71354ab007a"); compat="1.2.12"),
     Dependency(PackageSpec(name="Bzip2_jll", uuid="6e34b625-4abd-537c-b88f-471c36dfa7a0"); compat="1.0.9"),
-    Dependency(PackageSpec(name="XZ_jll", uuid="ffd25f8a-64ca-5728-b0f7-c24cf3aae800")),
+    Dependency(PackageSpec(name="XZ_jll", uuid="ffd25f8a-64ca-5728-b0f7-c24cf3aae800"); compat="5.4.3"),
     Dependency(PackageSpec(name="OpenSSL_jll", uuid="458c3c95-2e84-50aa-8efc-19380b2a3a95"); compat="3.0.16")
 ]
 

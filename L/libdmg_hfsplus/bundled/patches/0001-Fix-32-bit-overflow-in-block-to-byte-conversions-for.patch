@@ -1,8 +1,8 @@
 From 0bac693ef009f8a17aef46937b31e8185e2032d0 Mon Sep 17 00:00:00 2001
 From: Janis Erdmanis <janis@janiserdmanis.org>
 Date: Sun, 27 Sep 2026 09:38:57 +0000
-Subject: [PATCH 1/2] Fix 32-bit overflow in block-to-byte conversions for
- volumes >= 4 GiB
+Subject: [PATCH] Fix 32-bit overflow in block-to-byte conversions for volumes
+ >= 4 GiB
 
 Allocation block numbers, block counts and the block size are all 32-bit
 fields, and several places multiplied them together in 32 bits. For
@@ -22,6 +22,8 @@ volumes of 4 GiB and larger the product wraps:
 Add hfsBlocksToBytes(), which forms the product in 64 bits, and use it
 for these conversions. buildDmg now refuses volumes whose sector count
 does not fit the 32-bit partition map fields instead of truncating them.
+
+Upstream: https://github.com/mozilla/libdmg-hfsplus/pull/24
 ---
  dmg/dmglib.c           | 22 +++++++++++++++++-----
  hfs/hfslib.c           |  4 +++-
