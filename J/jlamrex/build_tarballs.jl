@@ -131,7 +131,8 @@ filter!(p -> !(get(tags(p), "cuda", "none") != "none" && !(p["mpi"] in ("mpiabi"
 filter!(d -> d.pkg.name != "MPItrampoline_jll", mpi_dependencies)
 
 dependencies = [
-    HostBuildDependency("CMake_jll"),
+    # jlamrex / AMReXConfig.cmake require CMake >= 3.21.7 (and >= 3.25 for CUDA archs)
+    HostBuildDependency(PackageSpec(; name = "CMake_jll", version = v"3.31.9")),
     BuildDependency(PackageSpec(; name = "libjulia_jll", version = "1.11.6")),
     Dependency("libcxxwrap_julia_jll"; compat = "0.14.14"),
     Dependency("AMReX_jll"; compat = "26.12"),
