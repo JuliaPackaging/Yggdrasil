@@ -21,6 +21,8 @@ cmake ${TAPIDIR}/src/llvm \
     -DLLVM_ENABLE_PROJECTS="tapi;clang" \
     -DLLVM_INCLUDE_TESTS=OFF \
     -DLLVM_INCLUDE_BENCHMARKS=OFF \
+    -DLLVM_ENABLE_TERMINFO=OFF \
+    -DLLVM_ENABLE_LIBXML2=OFF \
     -DCMAKE_BUILD_TYPE=RELEASE \
     -DCMAKE_INSTALL_PREFIX=${prefix} \
     -DLLVM_TABLEGEN=${host_prefix}/bin/llvm-tblgen \
@@ -28,9 +30,11 @@ cmake ${TAPIDIR}/src/llvm \
 ninja install-libtapi install-tapi-headers
 """
 
+# The hosts that CCTools runs on
 platforms = [
     Platform("x86_64", "linux"),
     Platform("aarch64", "linux"),
+    Platform("aarch64", "macos"),
 ]
 
 products = [
