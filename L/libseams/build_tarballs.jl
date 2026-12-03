@@ -7,17 +7,18 @@ const YGGDRASIL_DIR = joinpath(@__DIR__, "..", "..")
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libseams"
-version = v"2.16.0"
+version = v"2.16.1"
 
 # The source archive carries the patched dependencies and Cargo vendor trees.
 sources = [
     ArchiveSource("https://github.com/d-SEAMS/seams-core/releases/download/v$(version)/seams-core-$(version).tar.gz",
-                  "aa5ee2979d933d9cee78e2ad35593a9f223f4e57890ead22615cdec6e8ba68b4"),
+                  "12e9013522a728687a4eb0043e2cb83c40e01042b351c99bd1380b1664d5d005"),
     DirectorySource(joinpath(@__DIR__, "bundled"); target = "seams-overlays"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/seams-core-*
+cp -R subprojects/packagefiles/backward-cpp/. subprojects/backward-cpp-1.6/
 atomic_patch -p1 ${WORKSPACE}/srcdir/seams-overlays/patches/cargo-cross-artifacts.patch
 export CARGO_NET_OFFLINE=true
 export CARGO_BUILD_TARGET="${rust_target}"
