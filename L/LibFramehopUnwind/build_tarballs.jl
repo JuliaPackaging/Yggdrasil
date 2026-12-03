@@ -3,13 +3,13 @@
 using BinaryBuilder
 
 name = "LibFramehopUnwind"
-version = v"0.1.5"
+version = v"0.1.6"
 
 # Collection of sources required to complete build.
-# Tag v0.1.5.
+# Tag v0.1.6.
 sources = [
     GitSource("https://github.com/gbaraldi/framehopunwind.git",
-              "ff6c3b14cf65e18ef962c95004a507e995178c62"),
+              "b63365fdcb1b8439fdd1166b87e5e1893bda8a10"),
 ]
 
 # Bash recipe for building across all platforms
@@ -39,8 +39,6 @@ install -Dvm 0644 "${RELDIR}/libframehopunwind.a" "${prefix}/lib/libframehopunwi
 install -Dvm 0644 include/framehopunwind.h "${includedir}/framehopunwind.h"
 
 install_license LICENSE-MIT LICENSE-APACHE
-install -Dvm 0644 vendor/framehop/LICENSE-MIT "${prefix}/share/licenses/LibFramehopUnwind/framehop/LICENSE-MIT"
-install -Dvm 0644 vendor/framehop/LICENSE-APACHE "${prefix}/share/licenses/LibFramehopUnwind/framehop/LICENSE-APACHE"
 """
 
 # These are the platforms we will build for by default, unless further
