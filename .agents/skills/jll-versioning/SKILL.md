@@ -19,11 +19,11 @@ Use this when:
 - A rebuild must get a new JLL version rather than a new build number, e.g. because a compat bound changed (see [Dependencies](../../../AGENTS.md#dependencies)) or a dependency moved to a new ABI-breaking release.
 - Upstream does not use semantic versioning, e.g. map upstream `20U4` to `ygg_version = v"2.0.400"`.
 
-Every new `ygg_version` must exceed all registered versions of the JLL, and downstream compat bounds refer to `ygg_version`, not to upstream. Bumping the patch (`1.6.0` → `1.6.1`) collides with upstream's next patch release: when upstream releases `1.6.1`, the JLL needs `ygg_version = v"1.6.2"`. Drop `ygg_version` once `version` is larger than every registered JLL version again. Recipes that rebuild often reserve room instead:
+Every new `ygg_version` must exceed all registered versions of the JLL, which `jll/<initial>/<Name>_jll/Versions.toml` in [General](https://github.com/JuliaRegistries/General) lists, and downstream compat bounds refer to `ygg_version`, not to upstream. Bumping the patch (`1.6.0` → `1.6.1`) collides with upstream's next patch release: when upstream releases `1.6.1`, the JLL needs `ygg_version = v"1.6.2"`. Drop `ygg_version` once `version` is larger than every registered JLL version again. Recipes that often need a new JLL version without a new upstream release reserve room instead:
 
 ```julia
 version = v"2.2.3"
-offset = 1  # bump for rebuilds, reset on a new upstream release
+offset = 1  # bump when a rebuild needs a new JLL version; reset on a new upstream release
 ygg_version = VersionNumber(version.major, version.minor, 100 * version.patch + offset)
 ```
 

@@ -80,7 +80,7 @@ Not all software must be compiled for the full combinatorial explosion of (platf
 Mounting/Using the RootFS
 =========================
 
-The RootFS and compiler shards, as they are referred to, are hosted on Amazon S3 buckets and available in both `.tar.gz` archives as well as `.squashfs` files.  When downloaded, they should be extracted/mounted in a configuration similar to the following:
+The RootFS and compiler shards, as they are referred to, are hosted as release assets of this repository on GitHub, as both `.tar.gz` archives and `.squashfs` files.  When downloaded, they should be extracted/mounted in a configuration similar to the following:
 
 * `RootFS` shard mounted at `/` (contains Alpine base image, general native tools such as `bash`, `cmake`, etc....)
 * `BaseCompilerShard` mounted at `/opt/${target}` (contains kernel headers, target libc, CMake toolchain definitions, etc...)
