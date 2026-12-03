@@ -1,5 +1,6 @@
 Choose the linker flags for the target, not for the build host, which differ when
 cross-compiling.
+https://github.com/libkrun/libkrun/pull/1057
 
 --- a/src/libkrun/build.rs
 +++ b/src/libkrun/build.rs

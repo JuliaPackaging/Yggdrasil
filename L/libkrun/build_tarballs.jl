@@ -18,6 +18,7 @@ script = raw"""
 cd ${WORKSPACE}/srcdir/libkrun
 atomic_patch -p1 ../patches/build-rs-target-os.patch
 atomic_patch -p1 ../patches/tsi-dgram-connected.patch
+atomic_patch -p1 ../patches/macos-no-posix-acl.patch
 
 features=(--features blk,net)
 if [[ "${target}" == *-apple-darwin* ]]; then
