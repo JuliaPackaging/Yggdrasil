@@ -3,25 +3,17 @@
 using BinaryBuilder, Pkg
 
 name = "Clipper2"
-version = v"2.0.1"
+version = v"3.0.0"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/AngusJohnson/Clipper2.git", "21ebba05db8894f0c7217ad35ea518080f324946"),
-    DirectorySource("./bundled")
+    GitSource("https://github.com/PolyClipping/Clipper2.git", "1cc6b0b8de7dde29e1a2562b10591cbc3af6c9b0"; tag="Clipper2_$(version)"),
 ]
 
 # Bash recipe for building across all platforms
-# CLIPPER2_HI_PRECISION: without it Clipper2 truncates intersection coordinates toward
-# zero; rounding avoids cases where entire paths are dropped with minimal performance
-# impact. The define is public on the CMake targets: code compiled against these headers
-# must define it too.
+# Code compiled against these headers must define CLIPPER2_HI_PRECISION too
 script = raw"""
-cd $WORKSPACE/srcdir
-for f in ${WORKSPACE}/srcdir/patches/*.patch; do
-    atomic_patch -p1 ${f}
-done
-cd Clipper2/CPP/
+cd $WORKSPACE/srcdir/Clipper2/CPP/
 mkdir build
 cd build/
 cmake -DCMAKE_INSTALL_PREFIX=$prefix \
