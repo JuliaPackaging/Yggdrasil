@@ -183,8 +183,7 @@ target_dependencies = [
 build_spec_generator = (host, platform) -> BinaryBuilder2.default_build_spec_generator(;
     target_toolchains = [CToolchain(), CMakeToolchain()],
     host_toolchains = [CToolchain(), CMakeToolchain(), HostToolsToolchain()],
-    target_dependencies,
-    target_build_time_dependencies = Sys.iswindows(platform) ? [JLLSource("dlfcn_win32_jll"; version=v"1.4.3")] : [],
+    target_dependencies = Sys.iswindows(platform) ? vcat(target_dependencies, [JLLSource("dlfcn_win32_jll"; version=v"1.4.3")]) : target_dependencies,
     host_dependencies = [],
     cross_compiler = isa(platform, CrossPlatform),
 )(host, platform)
