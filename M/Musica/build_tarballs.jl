@@ -126,7 +126,7 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    BuildDependency("libjulia_jll"),
+    BuildDependency(PackageSpec(;name="libjulia_jll", version="1.11.6")),
     Dependency("libcxxwrap_julia_jll"; compat="~0.14.12"),
     HostBuildDependency(PackageSpec(name="CMake_jll", version="3.31.9")),
     HostBuildDependency(PackageSpec(name="Ninja_jll", uuid="76642167-d241-5cee-8c94-7a494e8cb7b7")),
