@@ -1,14 +1,14 @@
 using BinaryBuilder2
 
 name = "UserNSSandbox"
-version = v"2026.12.3"
+version = v"2026.12.4"
 
 # Sandbox.jl's user namespace launcher from `deps/`, and what the macOS helper
 # (SandboxVM_jll) runs in its Linux VM: the VM's init, and a static mke2fs that formats
 # the persist image
 sources = [
     GitSource("https://github.com/JuliaContainerization/Sandbox.jl.git",
-              "756c4cf2f40fa83a2a2536489149c6f313559524"),
+              "56e1146ab061724a3a9627607b6545435a341689"),
     # v1.47.3
     GitSource("https://github.com/tytso/e2fsprogs.git",
               "da631e117dcf8797bfda0f48bdaa05ac0fbcf7af"),
