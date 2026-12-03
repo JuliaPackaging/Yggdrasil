@@ -8,7 +8,7 @@ version = v"2026.12.4"
 # the persist image
 sources = [
     GitSource("https://github.com/JuliaContainerization/Sandbox.jl.git",
-              "56e1146ab061724a3a9627607b6545435a341689"),
+              "1867ee88fe927cae1c82e84c258b2998344428bf"),
     # v1.47.3
     GitSource("https://github.com/tytso/e2fsprogs.git",
               "da631e117dcf8797bfda0f48bdaa05ac0fbcf7af"),
