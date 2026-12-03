@@ -184,7 +184,7 @@ Clang defaults to its newest version. Set `preferred_llvm_version` likewise: onl
 Products must not force CPU features (`-march`, `-mcpu`) unless they select code for the running processor at runtime, and must not use `-ffast-math` or `-funsafe-math-optimizations`. Strip them from the build files:
 
 ```bash
-sed -i -e 's/-march=[^ ")]*//g' -e 's/-mcpu=[^ ")]*//g' -e 's/-ffast-math//g' -e 's/-funsafe-math-optimizations//g' ${files}
+sed -i -e 's/-march=[[:alnum:]_.+-]*//g' -e 's/-mcpu=[[:alnum:]_.+-]*//g' -e 's/-ffast-math//g' -e 's/-funsafe-math-optimizations//g' ${files}
 ```
 
 ## Versions and Rebuilds
@@ -284,7 +284,7 @@ Pass the target toolchain and build with `${nproc}` jobs; otherwise use upstream
 - **CMake**: `cmake -B build -DCMAKE_INSTALL_PREFIX=${prefix} -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} -DCMAKE_BUILD_TYPE=Release`
 - **Meson**: `meson setup build --cross-file="${MESON_TARGET_TOOLCHAIN}" --buildtype=release`; Meson's default build type is `debug`.
 - **Go**: add `compilers=[:c, :go]`, then `go build -o ${bindir}/executable${exeext}`.
-- **Rust**: add `compilers=[:c, :rust]`, then `cargo build --release --locked` and `install -Dvm 755 target/${rust_target}/release/executable${exeext} -t ${bindir}`; read [`rust-recipes`](.agents/skills/rust-recipes/SKILL.md).
+- **Rust**: add `compilers=[:c, :rust]`, then `cargo build --release` (with `--locked` when upstream commits `Cargo.lock`) and `install -Dvm 755 target/${rust_target}/release/executable${exeext} -t ${bindir}`; read [`rust-recipes`](.agents/skills/rust-recipes/SKILL.md).
 
 ### Optional Arguments to `build_tarballs`
 
