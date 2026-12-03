@@ -4,9 +4,10 @@
 # registry for them, into a depot, `jll-depot.tar.gz`, and the artifacts that a load-check
 # agent may install into `jll-artifacts/<hash>.tar.gz` (see `export_depot.jl`), for
 # `load_check.sh`.  On Buildkite, the build products are first downloaded from the build
-# steps.
+# steps.  `--build-hashes` and `--package-hashes` select the packages to register and the
+# builds to register them with (see `register_package.jl`).
 #
-#   package_jlls.sh <project>...
+#   package_jlls.sh [--build-hashes=<list>] [--package-hashes=<list>] <project>...
 set -euo pipefail
 
 SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
@@ -24,6 +25,7 @@ cd "${YGGDRASIL_BASE}"
 if [[ -n "${BUILDKITE:-}" ]]; then
     echo "--- Downloading the build products"
     for PROJ in "$@"; do
+        [[ "${PROJ}" == --* ]] && continue
         buildkite-agent artifact download "${PROJ}/products/*" "${YGGDRASIL_BASE}"
     done
 fi

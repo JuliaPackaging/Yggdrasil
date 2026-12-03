@@ -313,14 +313,17 @@ function render(rs::AbstractRegisterStep)
     return out
 end
 
-# Registers the BinaryBuilder2 packages that a build builds (`projects`, in dependency
-# order) into a local universe without deploying them, and uploads their JLLs, with a
-# registry for them, as the depot `jll-depot.tar.gz`, and each of their artifacts that a
-# load-check agent may install as `jll-artifacts/<hash>.tar.gz`.  On pull requests, this
-# runs the pull request's code, but without any secrets.
+# Registers the BinaryBuilder2 packages of `projects` (in dependency order) that
+# `package_hashes` selects, with the artifacts of the builds that `build_hashes` selects,
+# into a local universe without deploying them, and uploads their JLLs, with a registry for
+# them, as the depot `jll-depot.tar.gz`, and each of their artifacts that a load-check agent
+# may install as `jll-artifacts/<hash>.tar.gz`.  It waits for the steps of those builds,
+# `dependencies`.  This runs the pull request's code, but without any secrets.
 struct BB2PackageStep <: AbstractStep
     projects::Vector{String}
     dependencies::Vector{AbstractStep}
+    build_hashes::Vector{String}
+    package_hashes::Vector{String}
 end
 step_key(::BB2PackageStep) = "package-bb2-jlls"
 
@@ -332,7 +335,12 @@ function render(ps::BB2PackageStep)
         :agents => agent(),
         :plugins => plugins(BB2_JULIA_VERSION),
         :timeout_in_minutes => 90,
-        :commands => [".ci/bb2_project/load_check/package_jlls.sh $(join(ps.projects, " "))"],
+        :commands => [join([
+            ".ci/bb2_project/load_check/package_jlls.sh",
+            "--build-hashes=$(join(ps.build_hashes, ","))",
+            "--package-hashes=$(join(ps.package_hashes, ","))",
+            ps.projects...,
+        ], " ")],
         :env => env(),
         :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
     )

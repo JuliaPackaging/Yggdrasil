@@ -5,20 +5,29 @@ using BinaryBuilder2: import_archives
 # so their versions stack on top of each other in the JLL repository, and each version gets
 # its own registry pull request, based on the pull request of the version before it.
 #
+# `--build-hashes=<list>` and `--package-hashes=<list>` in `ARGS` select builds and packages
+# as they do for a `build_tarballs.jl`: the selected packages are registered with the
+# artifacts of the selected builds alone, and the others are skipped.
+#
 # With `BB2_EXPORT_DIR` set (for the load check), nothing is deployed or registered anywhere:
 # the projects are registered into a throwaway local universe, and each JLL version that
 # it registers is exported, with the universe's registry, to a depot and its artifacts to
 # tarballs, in that directory (see `load_check/export_depot.jl`).
 const EXPORT_DIR = get(ENV, "BB2_EXPORT_DIR", nothing)
 EXPORT_DIR === nothing || include(joinpath(@__DIR__, "load_check", "export_depot.jl"))
+hash_list(flag) = [MultiHash(h) for arg in ARGS if startswith(arg, "$(flag)=")
+                   for h in split(arg[length(flag)+2:end], ","; keepempty=false)]
+projects = filter(arg -> !startswith(arg, "--"), ARGS)
 meta = BuildMeta(;
     universe_name=EXPORT_DIR === nothing ? get(ENV, "BB2_UNIVERSE", nothing) : nothing,
     deploy_org=EXPORT_DIR === nothing ? "JuliaBinaryWrappers" : nothing,
     register=EXPORT_DIR === nothing ? "JuliaRegistries/General" : false,
+    build_hash_list=hash_list("--build-hashes"),
+    package_hash_list=hash_list("--package-hashes"),
     verbose=true,
 )
 
-for project in ARGS
+for project in projects
     # Import the archives built for this project, then run its `build_tarballs.jl`, which
     # finds everything in the build cache and so only packages and registers.
     import_archives(meta.build_cache, joinpath(project, "products"))
