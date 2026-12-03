@@ -9,8 +9,9 @@ version = v"2026.12.3"
 sources = [
     GitSource("https://github.com/JuliaContainerization/Sandbox.jl.git",
               "756c4cf2f40fa83a2a2536489149c6f313559524"),
-    ArchiveSource("https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.3/e2fsprogs-1.47.3.tar.xz",
-                  "857e6ef800feaa2bb4578fbc810214be5d3c88b072ea53c5384733a965737329"),
+    # v1.47.3
+    GitSource("https://github.com/tytso/e2fsprogs.git",
+              "da631e117dcf8797bfda0f48bdaa05ac0fbcf7af"),
 ]
 
 script = raw"""
@@ -20,7 +21,7 @@ install -Dvm 755 userns_sandbox ${bindir}/sandbox
 install -Dvm 755 sandbox_init ${bindir}/sandbox_init
 install_license ${WORKSPACE}/srcdir/Sandbox.jl/LICENSE.md
 
-cd ${WORKSPACE}/srcdir/e2fsprogs-*
+cd ${WORKSPACE}/srcdir/e2fsprogs
 # its build tools run on the build machine
 export BUILD_CC=${HOSTCC}
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} --disable-nls \
