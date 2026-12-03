@@ -65,7 +65,7 @@ function get_script(; debug::Bool)
         CMAKE_FLAGS+=(-DDISABLE_LIBVA:Bool=true)
 
         # additional hardware support
-        CMAKE_FLAGS+=(-DNEO_ENABLE_i915_PRELIM_DETECTION=TRUE)
+        CMAKE_FLAGS+=(-DNEO_ENABLE_I915_PRELIM_DETECTION=TRUE)
 
         # libigc installs libraries and pkgconfig rules in lib64, so look for them there.
         # FIXME: shouldn't BinaryBuilder do this?

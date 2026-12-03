@@ -1,28 +1,17 @@
 ---
 name: fortran-recipes
-description: Rules for Yggdrasil recipes that compile Fortran or link libgfortran or libgomp. Use when a build_tarballs.jl uses ${FC} or gfortran, calls expand_gfortran_versions, filters on libgfortran_version, or depends on CompilerSupportLibraries_jll.
+description: Rules for Yggdrasil recipes that compile Fortran or link libgfortran. Use when a build_tarballs.jl uses ${FC} or gfortran, calls expand_gfortran_versions, filters on libgfortran_version, or depends on CompilerSupportLibraries_jll.
 ---
 
 # Fortran packages
 
-Anything linking libgfortran needs `platforms = expand_gfortran_versions(platforms)` and `Dependency("CompilerSupportLibraries_jll")`, which ships libgfortran to users.
+Anything linking libgfortran needs `platforms = expand_gfortran_versions(platforms)` and `Dependency("CompilerSupportLibraries_jll"; compat="X.Y.Z")`, which ships libgfortran to users; [below](#compilersupportlibraries_jll-compat) says how to choose the bound.
 
 ## GCC version
 
-`expand_gfortran_versions` adds one variant per libgfortran ABI, and each ABI fixes the GCC series that builds it:
+`expand_gfortran_versions` tags each platform with libgfortran 5, which GCC 8 and later build. BinaryBuilder picks, from the GCC versions that build a variant's libgfortran, the one closest to `preferred_gcc_version`, so these variants build with GCC 8 or later, C and C++ code included, whatever `preferred_gcc_version` says.
 
-| libgfortran | GCC |
-|---|---|
-| 3 | 4.8 to 6 |
-| 4 | 7 |
-| 5 | 8 and later |
-
-`preferred_gcc_version` selects the closest GCC within a variant's series, so `preferred_gcc_version=v"10"` still builds the libgfortran 3 variants with GCC 6 and the libgfortran 4 variants with GCC 7, without warning. The same GCC also compiles the recipe's C and C++ code, so code in any language that needs a newer compiler fails only on those variants. Drop them after expanding, saying what fails:
-
-```julia
-platforms = expand_gfortran_versions(supported_platforms())
-filter!(p -> libgfortran_version(p) >= v"5", platforms)
-```
+Some recipes pass `old_abis=true`, which also adds libgfortran 3 (GCC 4.8 to 6) and libgfortran 4 (GCC 7) variants. Those build with GCC 6 or 7 even when `preferred_gcc_version` is newer, without warning, so code in any language that needs a newer compiler fails only on them.
 
 ## Argument mismatch
 
@@ -30,7 +19,7 @@ gfortran 10 and later reject calls that pass different argument types to the sam
 
 ```bash
 if (( $(${FC} -dumpversion | cut -d. -f1) >= 10 )); then
-    FFLAGS="${FFLAGS} -fallow-argument-mismatch"
+    export FFLAGS="${FFLAGS} -fallow-argument-mismatch"
 fi
 ```
 

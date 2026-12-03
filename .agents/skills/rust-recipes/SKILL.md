@@ -26,7 +26,7 @@ build_tarballs(...; compilers=[:c, :rust])
 
 ## Shared libraries
 
-- **Crate type**: when the crate does not declare `crate-type = ["cdylib"]`, build one with `cargo rustc --release --lib --crate-type=cdylib`.
+- **Crate type**: when the crate does not declare `crate-type = ["cdylib"]`, build one with `cargo rustc --release --lib --crate-type=cdylib`. Install it with `install -Dvm 755 target/${rust_target}/release/*foo.${dlext} -t ${libdir}`, which matches `libfoo.so`, `libfoo.dylib` and `foo.dll`.
 - **musl**: Rust's musl targets link the C runtime statically, which rules out a cdylib (`cannot produce cdylib … as the target … does not support these crate types`). Link it dynamically there:
 
     ```bash

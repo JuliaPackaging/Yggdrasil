@@ -42,7 +42,7 @@ PR-level findings go in the review body.
   gh pr comment <N> -R JuliaPackaging/Yggdrasil -b "This PR has been open for over a year with no activity for six months, so I've marked it as a draft. Rebase it on master and mark it ready for review to continue."
   ```
 
-  To find them all, with the dates one year and six months ago: `gh pr list -R JuliaPackaging/Yggdrasil --state open --search "draft:false created:<YYYY-MM-DD updated:<YYYY-MM-DD"`.
+  To find them all, with the dates one year and six months ago: `gh pr list -R JuliaPackaging/Yggdrasil --state open --limit 200 --search "draft:false created:<YYYY-MM-DD updated:<YYYY-MM-DD"`.
 - **Version updates**: a PR that changes only `version` and the sources (URL, hash, `tag=`), whose new release keeps the ABI it should (see [`products`](#products)), and that has no [Security](#security) finding, gets the `merge me` label, so maintainers can merge it once CI passes: `gh pr edit <N> -R JuliaPackaging/Yggdrasil --add-label "merge me"`.
 - **New recipes**: a PR that adds a recipe for a package Yggdrasil doesn't build yet gets the `new recipe` label: `gh pr edit <N> -R JuliaPackaging/Yggdrasil --add-label "new recipe"`.
 - **Scope**: one recipe and one version per PR, since several versions in one PR conflict in the registry. No edits to other recipes, the `.ci/` manifests, or non-recipe files ([Pull Requests](../../../AGENTS.md#pull-requests)).
@@ -54,12 +54,13 @@ PR-level findings go in the review body.
 
 ## Posting the review
 
-Fetch the PR head to read files with the line numbers comments need, its CI status, and the comments already posted, which you don't repeat:
+Fetch the diff and the PR head to read files with the line numbers comments need, its CI status, and the comments already posted, which you don't repeat:
 
 ```bash
+gh pr diff <N> -R JuliaPackaging/Yggdrasil
 git fetch origin pull/<N>/head && git show FETCH_HEAD:X/Foo/build_tarballs.jl | cat -n
 gh pr checks <N> -R JuliaPackaging/Yggdrasil
-gh api repos/JuliaPackaging/Yggdrasil/pulls/<N>/comments --jq '.[] | "\(.user.login) \(.path):\(.line) \(.body)"'
+gh api --paginate repos/JuliaPackaging/Yggdrasil/pulls/<N>/comments --jq '.[] | "\(.user.login) \(.path):\(.line // .original_line) \(.body)"'
 ```
 
 Post all findings as one review:
@@ -81,7 +82,7 @@ jq -n --arg sha "$(gh pr view <N> -R JuliaPackaging/Yggdrasil --json headRefOid 
 - `line` is the line number in the PR's version of the file, and must be inside the diff. Put a finding about something missing on the nearest line, e.g. a missing `tag=` on the `GitSource` line. Findings about unchanged code or the whole PR go in `body`.
 - Use a `suggestion` block when the fix is mechanical. A multi-line suggestion needs `start_line`, or it replaces only `line`; an empty one deletes the lines.
 - Ask why about anything unexplained instead of guessing a reason.
-- Use `COMMENT`: `REQUEST_CHANGES` blocks merging, auto-merge included, until that reviewer approves or the review is dismissed.
+- Use `COMMENT`.
 - Start a partial review with "Not a complete review".
 - A review or comment drafted by an agent says so in its body, e.g. "This review was drafted by an AI agent."
 

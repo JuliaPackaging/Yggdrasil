@@ -20,7 +20,7 @@ sources = [
     ArchiveSource(gnu_urls("gmp/gmp-6.2.1.tar.xz"),
                   "fd4829912cddd12f84181c3451cc752be224643e87fac497b69edddadc49b4f2";
                   target="gcc-$(version)"),
-    DirectorySource("./bundled"; target="bundled"),
+    DirectorySource("./bundled"; target="bundled", follow_symlinks=true),
 ]
 
 script = gcc_script()
@@ -45,3 +45,5 @@ build_tarballs(;
     # it would select the MemorySanitizer libstdc++ over the plain one.
     julia_compat = "1.10",
 )
+
+# Build trigger: 1

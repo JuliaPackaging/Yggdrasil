@@ -32,7 +32,7 @@ Recipe rules:
 - **Direct driver linking:** use `LibraryProduct(...; dont_dlopen=true)` so the JLL imports without a driver. The `build_tarballs` option only skips build-time loading.
 - **CPU builds in the same JLL:** add the CPU platforms through `CUDA.cpu_platforms`, which tags them `cuda=none`. Branch the script on `${bb_full_target}` (`*-cuda+[0-9]*` for CUDA builds).
 - **MPI:** `augment_platform_block=CUDA.augment_with(MPI.augment, "augment_mpi!")`, which sets the CUDA tag last, as the fallback requires.
-- **Architectures:** pass an explicit CMake list. `CUDA.cuda_gpu_archs(platform)` helps, but its table has no updates after CUDA 12.9. Omit `-real` on at least the newest architecture: its PTX is what runs on newer GPUs.
+- **Architectures:** pass `CUDA.cuda_gpu_archs_cmake(platform)` as `CMAKE_CUDA_ARCHITECTURES`, or `CUDA.cuda_gpu_archs_nvcc(platform)` to nvcc: machine code for every architecture the toolkit supports, and PTX for the newest, which is what runs on newer GPUs. For a hand-written list, omit `-real` on at least the newest architecture.
 - **aarch64:** copy the example's x86_64 host-tool swap and cross-compiler setup. CUDA 13+ also needs the separate `libnvvm` archive. Remove the modified `${prefix}/cuda` before packaging.
 - **Compiler:** CUDA 13's CCCL requires C++17. If upstream leaves the standard unset, GCC 11+ provides that default. This is not a blanket CUDA 13 requirement.
 - **Vendor sources:** use `get_sources` from `C/CUDA/common.jl`, not hand-written archive URLs and hashes.

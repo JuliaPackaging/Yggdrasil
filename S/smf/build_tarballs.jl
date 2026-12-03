@@ -4,20 +4,15 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "smf"
-version = v"0.2.1"
+version = v"0.2.3"
 
 sources = [
-    GitSource("https://github.com/danlil240/opt_solver.git",
-              "8ffa88d29b6ef82cd613ca3c2486e113f98da895"; tag="v$(version)"),
+    GitSource("https://github.com/danlil240/smf-solver.git",
+              "e45b7e23bad73ca2fbdffa01e89fa5cd18ba1b79"; tag="v$(version)"),
 ]
 
 script = raw"""
-cd $WORKSPACE/srcdir/opt_solver
-
-if [[ ${target} == *-freebsd* ]]; then
-    # FreeBSD has no MAP_NORESERVE, which on Linux only skips reserving swap
-    export CXXFLAGS="-DMAP_NORESERVE=0"
-fi
+cd $WORKSPACE/srcdir/smf-solver
 
 # Let BinaryBuilder's compiler wrappers select the target microarchitecture
 # (do not force x86-64-v3 on generic x86_64 platforms).
