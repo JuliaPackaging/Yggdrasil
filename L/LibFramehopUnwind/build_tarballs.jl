@@ -6,10 +6,9 @@ name = "LibFramehopUnwind"
 version = v"0.1.6"
 
 # Collection of sources required to complete build.
-# Tag v0.1.6.
 sources = [
     GitSource("https://github.com/gbaraldi/framehopunwind.git",
-              "b63365fdcb1b8439fdd1166b87e5e1893bda8a10"),
+              "b63365fdcb1b8439fdd1166b87e5e1893bda8a10"; tag="v$(version)"),
 ]
 
 # Bash recipe for building across all platforms
