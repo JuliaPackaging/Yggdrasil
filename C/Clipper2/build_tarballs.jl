@@ -7,7 +7,7 @@ version = v"3.0.0"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/PolyClipping/Clipper2.git", "1cc6b0b8de7dde29e1a2562b10591cbc3af6c9b0"),
+    GitSource("https://github.com/PolyClipping/Clipper2.git", "1cc6b0b8de7dde29e1a2562b10591cbc3af6c9b0"; tag="Clipper2_$(version)"),
 ]
 
 # Bash recipe for building across all platforms
