@@ -28,6 +28,8 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/respect-cross-compile-osx-arch.patc
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/mingw-cross-compile.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmaple-openmp-find-package.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmaple-disable-lto.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmaple-optional-testing.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmaple-no-forced-avx.patch
 
 # Strip forced -march/-mcpu flags from upstream CMakeLists
 find . -name CMakeLists.txt -exec sed -i -e 's/-march=[[:alnum:]_.+-]*//g' -e 's/-mcpu=[[:alnum:]_.+-]*//g' {} +
@@ -44,7 +46,8 @@ cmake -B build \
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
     -DCMAKE_INSTALL_PREFIX=${prefix} \
     -DEIGEN3_INCLUDE_DIR=${includedir}/eigen3 \
-    -DZLIB_LIBRARY=${ZLIB_LIB}
+    -DZLIB_LIBRARY=${ZLIB_LIB} \
+    -DBUILD_TESTING=OFF
 
 # Build only iqtree3; skips uninstalled decentTree and standalone cmaple binaries
 cmake --build build --target iqtree3 --parallel ${nproc}

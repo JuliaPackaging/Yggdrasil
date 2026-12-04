@@ -1,0 +1,41 @@
+Gate GoogleTest download and unit tests behind BUILD_TESTING in cmaple.
+
+cmaple unconditionally downloads GoogleTest via FetchContent at configure
+time and adds its unittest subdirectory, even when embedded in iqtree3
+with tests never run. Guarding both behind CMake's standard BUILD_TESTING
+option lets packagers pass -DBUILD_TESTING=OFF for offline builds.
+Not yet submitted upstream.
+
+--- a/cmaple/CMakeLists.txt
++++ b/cmaple/CMakeLists.txt
+@@ -280,16 +280,19 @@ endif(ZLIB_FOUND)
+ ##################################################################
+ # fetch GoogleTest framework when CMake runs
+ ##################################################################
++option(BUILD_TESTING "Build cmaple unit tests" ON)
++if (BUILD_TESTING)
+ SET(BUILD_GMOCK OFF CACHE BOOL "Disable compilation of googlemock" FORCE)
+ SET(INSTALL_GTEST OFF CACHE BOOL "Disable installation of googletest" FORCE)
+ 
+ include(FetchContent)
+ FetchContent_Declare(
+   googletest
+   URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip
+ )
+ # For Windows: Prevent overriding the parent project's compiler/linker settings
+ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+ FetchContent_MakeAvailable(googletest)
++endif()
+ 
+ ##################################################################
+@@ -309,7 +312,9 @@ add_subdirectory(model)
+ add_subdirectory(alignment)
+ add_subdirectory(tree)
+ add_subdirectory(maple)
+-add_subdirectory(unittest)
++if (BUILD_TESTING)
++    add_subdirectory(unittest)
++endif()
+ 
+ 
+ ##################################################################

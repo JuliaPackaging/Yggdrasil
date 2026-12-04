@@ -1,0 +1,21 @@
+Drop unguarded x86 AVX/SSE4 compile options in cmaple.
+
+cmaple passes -msse3..-mavx unconditionally on x86 targets without
+runtime CPU dispatch (unlike iqtree3's dispatched AVX/FMA kernels),
+breaking portability on pre-AVX CPUs and mismatching the non-AVX vector
+ABI used by iqtree3/main when including cmaple/utils/matrix.h.
+cmaple already uses SIMDe, which targets baseline x86_64 SSE2 cleanly.
+Not yet submitted upstream.
+
+--- a/cmaple/CMakeLists.txt
++++ b/cmaple/CMakeLists.txt
+@@ -216,8 +216,6 @@ endif()
+ ## enable 'SSE/AVX' on x86-64, 'neon' on arm to achive faster computations (mainly the Matrix::dotProduct())
+ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+-  if(${CMAKE_SYSTEM_PROCESSOR} MATCHES "x86")
+-    add_compile_options(-msse -msse2 -msse3 -mssse3 -msse4 -msse4.1 -msse4.2 -mavx) # needed for simde instructions
+-  elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "arm" OR ${CMAKE_SYSTEM_PROCESSOR} MATCHES "aarch")
++  if (${CMAKE_SYSTEM_PROCESSOR} MATCHES "arm" OR ${CMAKE_SYSTEM_PROCESSOR} MATCHES "aarch")
+     # NHANLT: Because the option "-neon" is not found,
+     # I changed it to "-march=native"
+     #add_compile_options(-neon)
