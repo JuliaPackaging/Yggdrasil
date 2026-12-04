@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "Wayland"
-version = v"1.24.0"
+version = v"1.26.0"
 
 # Collection of sources required to build Wayland
 sources = [
     ArchiveSource("https://gitlab.freedesktop.org/wayland/wayland/-/releases/$(version)/downloads/wayland-$(version).tar.xz",
-                  "82892487a01ad67b334eca83b54317a7c86a03a89cfadacfef5211f11a5d0536"),
+                  "64176eaa46e4969903e286f8e5ef8331affc17fdf03ac9b58381d2b23162b7a3"),
 ]
 
 # Bash recipe for building across all platforms
