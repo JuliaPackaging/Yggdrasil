@@ -19,35 +19,44 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/iqtree3
 
-rm -rf lsd2 cmaple
-mv ../lsd2 lsd2
-mv ../cmaple cmaple
+rm -rfv lsd2 cmaple
+mv -v ../lsd2 lsd2
+mv -v ../cmaple cmaple
 
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/openmp-find-package.patch
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmaple-openmp-find-package.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/respect-cross-compile-osx-arch.patch
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmaple-disable-lto.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/mingw-cross-compile.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmaple-openmp-find-package.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmaple-disable-lto.patch
 
-# BB rejects forced -march/-mcpu; iqtree3 hardcodes them in three
-# CMakeLists. Stop class avoids eating the closing `)`.
-find . -name CMakeLists.txt -exec sed -i 's/-march[^ "()]*//g; s/-mcpu[^ "()]*//g' {} +
+# Strip forced -march/-mcpu flags from upstream CMakeLists
+find . -name CMakeLists.txt -exec sed -i -e 's/-march=[[:alnum:]_.+-]*//g' -e 's/-mcpu=[[:alnum:]_.+-]*//g' {} +
 
-mkdir -p build && cd build
+# Force dynamic Zlib_jll; upstream prepends .a to CMAKE_FIND_LIBRARY_SUFFIXES on macOS/Windows
+if [[ ${target} == *-mingw* ]]; then
+    ZLIB_LIB=${prefix}/lib/libz.dll.a
+else
+    ZLIB_LIB=${libdir}/libz.${dlext}
+fi
 
-cmake .. \
+cmake -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
     -DCMAKE_INSTALL_PREFIX=${prefix} \
-    -DEIGEN3_INCLUDE_DIR=${includedir}/eigen3
+    -DEIGEN3_INCLUDE_DIR=${includedir}/eigen3 \
+    -DZLIB_LIBRARY=${ZLIB_LIB}
 
-make -j${nproc}
-make install
+# Build only iqtree3; skips uninstalled decentTree and standalone cmaple binaries
+cmake --build build --target iqtree3 --parallel ${nproc}
+cmake --install build
 
-# A copy of iqtree3.exe for double-clicking in Explorer
-if [[ ${target} == *mingw* ]]; then
+# Drop Explorer double-click duplicate of iqtree3.exe
+if [[ ${target} == *-mingw* ]]; then
     rm -v ${bindir}/iqtree3-click.exe
 fi
+
+# Drop example files upstream installs into the prefix root
+rm -v ${prefix}/models.nex ${prefix}/example.phy ${prefix}/example.nex ${prefix}/example.cf
 
 install_license LICENSE vectorclass/license.txt
 for dir in cmaple lsd2 terraphast yaml-cpp; do
@@ -55,14 +64,12 @@ for dir in cmaple lsd2 terraphast yaml-cpp; do
 done
 """
 
-# Upstream iqtree3 errors on 32-bit (CMakeLists.txt:480, "32-bit
-# compilation is not supported") and hardcodes -msse3/-mavx/-mfma on any
-# non-ARM target (CMakeLists.txt:670/687/710) - so ppc64le and riscv64
-# fail in the vectorclass and PLL submodules.
 platforms = supported_platforms()
+# Upstream CMakeLists.txt rejects 32-bit builds
 filter!(p -> nbits(p) == 64, platforms)
+# Upstream hardcodes -msse3/-mavx/-mfma on non-ARM targets, breaking ppc64le/riscv64
 filter!(p -> arch(p) in ("x86_64", "aarch64"), platforms)
-# Zlib_jll stdlib on Julia 1.10-1.12 (1.2.13+1, 1.3.1+0) has no aarch64-freebsd binary.
+# Zlib_jll 1.2.13 (Julia 1.10 stdlib) has no aarch64-freebsd artifact
 filter!(p -> !(arch(p) == "aarch64" && Sys.isfreebsd(p)), platforms)
 platforms = expand_cxxstring_abis(platforms)
 
@@ -76,8 +83,10 @@ dependencies = [
     BuildDependency("boost_jll"),
     Dependency("Zlib_jll"; compat="1.2.13"),
     Dependency("CompilerSupportLibraries_jll"; compat="1.0.5", platforms=filter(!Sys.isbsd, platforms)),
-    Dependency("LLVMOpenMP_jll"; compat="18.1.8", platforms=filter(Sys.isbsd, platforms)),
+    # Clang emits __kmpc_dispatch_deinit, which libomp provides from 19 on
+    Dependency("LLVMOpenMP_jll"; compat="19.1.7 - 23", platforms=filter(Sys.isbsd, platforms)),
 ]
 
+# Upstream CMakeLists.txt enforces GCC >= 9
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
                julia_compat="1.10", preferred_gcc_version=v"9")
