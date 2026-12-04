@@ -1,12 +1,12 @@
 using BinaryBuilder
 
 name = "Soup3"
-version = v"3.2.1"
+version = v"3.7.3"
 
 # Collection of sources required to build Soup
 sources = [
     ArchiveSource("https://download.gnome.org/sources/libsoup/$(version.major).$(version.minor)/libsoup-$(version).tar.xz",
-        "b1eb3d2c3be49fbbd051a71f6532c9626bcecea69783190690cd7e4dfdf28f29"),
+        "4e6a67fb8ff1376577afc24a26c842a347b0034eabf71ef13d0382b1c5bc05e7"),
 ]
 
 # Bash recipe for building across all platforms
