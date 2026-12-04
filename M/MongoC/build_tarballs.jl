@@ -3,13 +3,13 @@
 using BinaryBuilder, Pkg
 
 name = "MongoC"
-version = v"1.30.8"
+version = v"1.30.13"
 
 # Collection of sources required to complete build
 sources = [
     GitSource(
         "https://github.com/mongodb/mongo-c-driver.git",
-        "57dba9c04991e38124022e0f16c50b87bd9b29a1";
+        "9503fa8f290879fa1946dfbf6b002579685701f6";
     )
 ]
 
