@@ -29,9 +29,10 @@ apk add coreutils
 # whose pyproject.toml trips up the sandbox's old pip
 pip install jinja2 "markupsafe<3"
 
+# Prefer the replacement glibc for startup objects and indirect links, not the shard's lib64.
 meson --cross-file=${MESON_TARGET_TOOLCHAIN} build \
     -Dmode=release \
-    -Dc_link_args="-B${sysroot}/lib/" \
+    -Dc_link_args="['-B${sysroot}/lib/', '-Wl,-rpath-link,${sysroot}/lib']" \
     -Dresolve=false -Dnss-resolve=disabled \
     -Dmachined=false -Dnss-mymachines=disabled \
     -Dnss-myhostname=false -Dnss-systemd=false \
