@@ -64,6 +64,9 @@ cmakeopts=(
     -DADIOS2_INSTALL_GENERATE_CONFIG=OFF
     -DADIOS2_USE_Blosc2=ON
     -DADIOS2_USE_CUDA=OFF
+    # CURL is only needed for HTTPS access to XRootD, which we don't build. Linking against
+    # LibCURL_jll (built with OpenSSL) breaks loading on Julia 1.10, whose libcurl uses mbedTLS.
+    -DADIOS2_USE_CURL=OFF
     -DADIOS2_USE_EXTERNAL_NLOHMANN_JSON=ON
     -DADIOS2_USE_EXTERNAL_PUGIXML=ON
     -DADIOS2_USE_EXTERNAL_YAMLCPP=ON
