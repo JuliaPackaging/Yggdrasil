@@ -3,13 +3,13 @@
 using BinaryBuilder
 
 name = "htslib"
-version_string = "1.19.1"
+version_string = "1.22.2"
 version = VersionNumber(version_string)
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://github.com/samtools/htslib/releases/download/$(version_string)/htslib-$(version_string).tar.bz2",
-                  "222d74d3574fb67b158c6988c980eeaaba8a0656f5e4ffb76b5fa57f035933ec")
+                  "e4292a92f5995a0858ba17ae04708cbc2ff2e6ca3bdfc23b5d71b4f327164b6a")
 ]
 
 # Bash recipe for building across all platforms
