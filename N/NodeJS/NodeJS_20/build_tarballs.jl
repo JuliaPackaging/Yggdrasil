@@ -14,7 +14,7 @@ sources = [
     ArchiveSource("$(url_prefix)-linux-arm64.tar.gz", "2b640b7fc19a1d2f12a226d7dfba9baff2de87cc15db5a3e58bcdb15582ac604"; unpack_target = "aarch64-linux-musl"),
     ArchiveSource("$(url_prefix)-linux-armv7l.tar.gz", "2fc5f715c05c7a2662044fbfac5edfcb85d419045ecb2dff53b68f3dc4ec81fb"; unpack_target = "arm-linux-musleabihf"),
     
-    ArchiveSource("$(url_prefix)-darwin-x64.tar.gz", "69bf9b294dc04e3b97c3d5e4f16b3c634201b7f5f617fb65d93a9a9ac4bec0f0"; unpack_target = "x86_64-apple-darwin14"),
+    ArchiveSource("$(url_prefix)-darwin-x64.tar.gz", "69bf9b294dc04e3b97c3d5e4f16b3c634201b7f5f617fb65d93a9a9ac4bec0f0"; unpack_target = "x86_64-apple-darwin20"),
     ArchiveSource("$(url_prefix)-darwin-arm64.tar.gz", "69b98aa4662032ab06bd92216f0aebb2727d7ee4e1eb79ea5787bbbb38af4801"; unpack_target = "aarch64-apple-darwin20"),
     
     ArchiveSource("$(url_prefix)-win-x64.zip", "32f24e1405b113d4e01ad2585c92024df673b6156ef6f43a5469a75bf52c0a5a"; unpack_target = "x86_64-w64-mingw32"),
