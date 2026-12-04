@@ -37,6 +37,12 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/htons.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cmakelists.patch
 # Correct C includes
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cinttypes.patch
+# Avoid `Option`'s explicit `operator bool`, which our Clang rejects as "not contextually convertible to 'bool'"
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cli11.patch
+
+# On FreeBSD, meson-built dependencies (e.g. Zstd_jll) ship their pkg-config files in libdata/pkgconfig,
+# which is not on the default search path.
+export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+${PKG_CONFIG_PATH}:}${prefix}/libdata/pkgconfig"
 
 # pkg-config is very slow because `abseil_cpp` installed about 200 `*.pc` files.
 # Pretend that `protobuf` does not require `abseil_cpp`.
@@ -195,10 +201,10 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency(PackageSpec(name="Blosc2_jll"); compat="301.200.300"),
+    Dependency(PackageSpec(name="Blosc2_jll"); compat="302.500.0"),
     Dependency(PackageSpec(name="Bzip2_jll"); compat="1.0.9"),
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll", uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")),
-    Dependency(PackageSpec(name="HDF5_jll"); compat="2.2.1"),
+    Dependency(PackageSpec(name="HDF5_jll"); compat="2.3.0"),
     Dependency(PackageSpec(name="Libffi_jll"); compat="~3.4.7"),
     Dependency(PackageSpec(name="MGARD_jll"); compat="1.6.0"),
     Dependency(PackageSpec(name="SZ3_jll"); compat="300.300.200"),
@@ -228,4 +234,4 @@ ENV["MPITRAMPOLINE_DELAY_INIT"] = "1"
 # We need MacOS SDK 11.0 for `std::filesystem`
 # We need Julia 1.8 or later so that HDF5_jll is working
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               augment_platform_block, julia_compat="1.8", preferred_gcc_version=v"9")
+               augment_platform_block, julia_compat="1.10", preferred_gcc_version=v"9")
