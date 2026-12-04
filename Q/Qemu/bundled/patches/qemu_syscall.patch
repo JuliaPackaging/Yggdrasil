@@ -1,6 +1,5 @@
 Avoid a duplicate struct sysinfo definition on musl and provide the
 kernel sigevent layout needed to set the thread ID for SIGEV_THREAD_ID.
-https://github.com/JuliaPackaging/Yggdrasil/pull/4506
 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 index f1cfcc810..52cfe29d6 100644

@@ -1,7 +1,6 @@
 Include linux/falloc.h because glibc 2.17's fcntl.h does not expose
 FALLOC_FL_KEEP_SIZE and FALLOC_FL_PUNCH_HOLE, which strace.c uses
 unconditionally.
-https://github.com/JuliaPackaging/Yggdrasil/pull/4506
 
 --- a/linux-user/strace.c
 +++ b/linux-user/strace.c
