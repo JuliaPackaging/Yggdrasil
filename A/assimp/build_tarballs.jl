@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "assimp"
-version = v"6.0.4"
+version = v"6.0.6"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/assimp/assimp.git",
-              "e0b52347c6e52de2827ec957a9ebf00ce3c54f79"),
+              "a79ff6bbce54d3e01186a918dc6374ed55317426"),
 ]
 
 # Bash recipe for building across all platforms
