@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "GStreamer"
-version = v"1.20.3"
+version = v"1.28.5"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://gstreamer.freedesktop.org/src/gstreamer/gstreamer-$(version).tar.xz",
-                  "607daf64bbbd5fb18af9d17e21c0d22c4d702fffe83b23cb22d1b1af2ca23a2a"),
+                  "a5a9f783809b17a8eb774f4a7695b2cb8cba6b15520129906f87eaf30e7f8469"),
     DirectorySource("./bundled"),
 ]
 
