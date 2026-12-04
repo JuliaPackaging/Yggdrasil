@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "GstPluginsBase"
-version = v"1.20.3"
+version = v"1.28.5"
 
 # Collection of sources required to complete build
 sources = [
-    ArchiveSource("https://gstreamer.freedesktop.org/src/gst-plugins-base/gst-plugins-base-$(version).tar.xz", "7e30b3dd81a70380ff7554f998471d6996ff76bbe6fc5447096f851e24473c9f")
+    ArchiveSource("https://gstreamer.freedesktop.org/src/gst-plugins-base/gst-plugins-base-$(version).tar.xz", "776f19228f91fd25bbf54d9850597e158507f594872a52b9b6814e2429b43eaa")
 ]
 
 # Bash recipe for building across all platforms
