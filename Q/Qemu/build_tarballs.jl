@@ -3,10 +3,12 @@ using BinaryBuilder, BinaryBuilderBase, Pkg
 name = "Qemu"
 version = v"9.1.0"
 
-# Collection of sources required to build libffi
 sources = [
     ArchiveSource("https://download.qemu.org/qemu-$(version).tar.xz",
                   "816b7022a8ba7c2ac30e2e0cf973e826f6bcc8505339603212c5ede8e94d7834"),
+    # QEMU pins this libfdt revision in subprojects/dtc.wrap.
+    GitSource("https://gitlab.com/qemu-project/dtc.git",
+              "b6910bec11614980a21e46fbccc35934b671bd81"; tag="v1.6.1"),
     DirectorySource("./bundled"),
 ]
 
@@ -15,7 +17,6 @@ script = raw"""
 cd $WORKSPACE/srcdir/qemu-*
 install_license COPYING
 
-# include `falloc` header in `strace.c` (requires glibc 2.25)
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_falloc.patch"
 
 if [[ "${target}" == *-*-musl ]]; then
@@ -26,16 +27,14 @@ if [[ "${target}" == *-*-musl ]]; then
     sed -i 's/#include <sys\/prctl.h>/#include <linux\/prctl.h>/g' linux-user/syscall.c
 fi
 
-# disable tests
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_disable_tests.patch"
-
-# properly link to rt
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_link_rt.patch"
 
-# Configure, ignoring some warnings that we don't need, etc...
+mv -v ../dtc subprojects/
+install_license subprojects/dtc/BSD-2-Clause
 ./configure --prefix=$prefix --host-cc="${HOSTCC}" \
-    --extra-cflags="-I${prefix}/include -Wno-unused-result" \
-    --disable-cocoa
+    --extra-cflags="-I${includedir} -Wno-unused-result" \
+    --disable-cocoa --disable-download --enable-fdt=internal
 
 make -j${nproc}
 
@@ -68,7 +67,6 @@ products = [
     ExecutableProduct("qemu-system-mips64"      , :qemu_system_mips64      ),
     ExecutableProduct("qemu-system-mips64el"    , :qemu_system_mips64el    ),
     ExecutableProduct("qemu-system-mipsel"      , :qemu_system_mipsel      ),
-    ExecutableProduct("qemu-system-nios2"       , :qemu_system_nios2       ),
     ExecutableProduct("qemu-system-or1k"        , :qemu_system_or1k        ),
     ExecutableProduct("qemu-system-ppc"         , :qemu_system_ppc         ),
     ExecutableProduct("qemu-system-ppc64"       , :qemu_system_ppc64       ),
@@ -109,7 +107,6 @@ products = [
     ExecutableProduct("qemu-mipsn32"            , :qemu_mipsn32            ),
     ExecutableProduct("qemu-mipsn32el"          , :qemu_mipsn32el          ),
     ExecutableProduct("qemu-nbd"                , :qemu_nbd                ),
-    ExecutableProduct("qemu-nios2"              , :qemu_nios2              ),
     ExecutableProduct("qemu-or1k"               , :qemu_or1k               ),
     ExecutableProduct("qemu-ppc"                , :qemu_ppc                ),
     ExecutableProduct("qemu-ppc64"              , :qemu_ppc64              ),
