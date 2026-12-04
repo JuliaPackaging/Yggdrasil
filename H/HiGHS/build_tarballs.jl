@@ -2,12 +2,13 @@ using BinaryBuilder, Pkg
 
 name = "HiGHS"
 
-version = v"1.16.0"
+version = v"1.16.1"
 
 sources = [
     GitSource(
         "https://github.com/ERGO-Code/HiGHS.git",
-        "f3f113d230429a8c0014b12ab0dd1a3847e58c55",
+        "ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da";
+        tag = "v$(version)",
     ),
     DirectorySource("./bundled"),
 ]
