@@ -1,12 +1,12 @@
 using BinaryBuilder, BinaryBuilderBase, Pkg
 
 name = "Qemu"
-version = v"7.2.9"
+version = v"9.1.0"
 
 # Collection of sources required to build libffi
 sources = [
     ArchiveSource("https://download.qemu.org/qemu-$(version).tar.xz",
-                  "73f6583d68cc5af36ebc95feabc9df53098ccdce4278084cce2938babf28ab4a"),
+                  "816b7022a8ba7c2ac30e2e0cf973e826f6bcc8505339603212c5ede8e94d7834"),
     DirectorySource("./bundled"),
 ]
 
