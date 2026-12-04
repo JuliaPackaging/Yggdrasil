@@ -1,4 +1,5 @@
-Link qemuutil users against librt on older glibc.
+Link qemuutil users against librt because glibc 2.17 provides
+clock_gettime there rather than in libc.
 https://github.com/JuliaPackaging/Yggdrasil/pull/4506
 
 --- a/meson.build

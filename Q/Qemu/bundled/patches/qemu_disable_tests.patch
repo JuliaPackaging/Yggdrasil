@@ -1,4 +1,6 @@
-Skip creating test-only targets in the cross build.
+Skip targets that are not shipped in the JLL.
+The separate libqos and fuzz subdirectories are needed only for tests
+and fuzzing, not for the installed emulators.
 https://github.com/JuliaPackaging/Yggdrasil/pull/4506
 
 --- a/meson.build

@@ -3,6 +3,7 @@ using BinaryBuilder, BinaryBuilderBase, Pkg
 name = "Qemu"
 version = v"9.1.0"
 
+# QEMU release sources, the pinned libfdt source, and local build patches.
 sources = [
     ArchiveSource("https://download.qemu.org/qemu-$(version).tar.xz",
                   "816b7022a8ba7c2ac30e2e0cf973e826f6bcc8505339603212c5ede8e94d7834"),
@@ -17,22 +18,28 @@ script = raw"""
 cd $WORKSPACE/srcdir/qemu-*
 install_license COPYING
 
+# The older glibc headers do not expose the fallocate flags used by strace.c.
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_falloc.patch"
+# Linux-user also needs mmap, madvise, and socket constants absent from glibc 2.17.
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_linux_user_headers.patch"
 
 if [[ "${target}" == *-*-musl ]]; then
-    # fix messy header situation on musl
+    # Avoid duplicate sysinfo declarations and supply the missing sigevent layout.
     atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_syscall.patch"
 
     # include kernel headers for a definition of speculation control prctls (musl 1.1.20)
     sed -i 's/#include <sys\/prctl.h>/#include <linux\/prctl.h>/g' linux-user/syscall.c
 fi
 
+# Test and fuzzing targets are not part of the JLL.
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_disable_tests.patch"
+
+# glibc 2.17 provides clock_gettime in librt, not libc.
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_link_rt.patch"
 
 mv -v ../dtc subprojects/
 install_license subprojects/dtc/BSD-2-Clause
+# Suppress warnings about intentionally ignored return values in QEMU sources.
 ./configure --prefix=$prefix --host-cc="${HOSTCC}" \
     --extra-cflags="-I${includedir} -Wno-unused-result" \
     --disable-cocoa --disable-download --enable-fdt=internal

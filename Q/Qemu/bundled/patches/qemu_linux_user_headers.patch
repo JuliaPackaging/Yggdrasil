@@ -1,5 +1,8 @@
-Use Linux UAPI constants that glibc 2.17 does not expose.
-https://buildkite.com/julialang/yggdrasil/builds/36287#01a23f45-b02e-4aa4-a37c-9fd0e2f2e074
+glibc 2.17 lacks MAP_FIXED_NOREPLACE, MAP_SHARED_VALIDATE,
+MADV_WIPEONFORK, and MADV_KEEPONFORK. Read them from linux/mman.h
+so the Linux-user emulator compiles against those libc headers.
+The same glibc headers also lack SOL_ALG; use Linux's socket-level
+constant when libc does not define it.
 
 --- a/linux-user/user-internals.h
 +++ b/linux-user/user-internals.h
