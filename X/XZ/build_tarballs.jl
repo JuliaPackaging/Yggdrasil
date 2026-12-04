@@ -3,12 +3,13 @@
 using BinaryBuilder
 
 name = "XZ"
-version = v"5.8.4"
+version = v"5.8.5"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/tukaani-project/xz",
-              "d3e650e63c110e830fd5391e7f8b45df0b91d3da")
+              "4ff438ec456af147cd881dc2e168c7d555ef5b51";
+              tag="v$(version)")
 ]
 
 # Bash recipe for building across all platforms
