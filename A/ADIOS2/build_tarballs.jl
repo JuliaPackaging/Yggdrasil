@@ -7,21 +7,19 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "ADIOS2"
-upstream_version = v"2.12.1"
+upstream_version = v"2.13.0"
 
 # ADIOS2 2.11 is not compatible with ADIOS2 2.10. The C++ bindings differ.
 # ADIOS2 2.12 is not compatible with ADIOS2 2.11. The C++ bindings differ.
-version_offset = v"2.0.1"
+# ADIOS2 2.13 is not compatible with ADIOS2 2.12. The C++ bindings differ.
+version_offset = v"3.0.0"
 version = VersionNumber(upstream_version.major * 100 + version_offset.major,
                         upstream_version.minor * 100 + version_offset.minor,
                         upstream_version.patch * 100 + version_offset.patch)
 
 # Collection of sources required to complete build
 sources = [
-    # Binarybuilder cannot download this commit because it is not reachable from any branch (it's only reachable from a tag)
-    # We use the "most similar" commit.
-    # GitSource("https://github.com/ornladios/ADIOS2.git", "f5267290f06980acaecaf54688d0980958eb86bf"),
-    GitSource("https://github.com/ornladios/ADIOS2.git", "8a8feaed3ff346c896999ced7d61693af8f0ad72"),
+    GitSource("https://github.com/ornladios/ADIOS2.git", "ea77f928be9c685a301789e0f40e38e4bfc85509"; tag="v$(upstream_version)"),
     DirectorySource("bundled"),
 ]
 
