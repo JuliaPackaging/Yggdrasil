@@ -13,8 +13,8 @@ sources = [
     ArchiveSource("$(unofficial_url_prefix)-linux-x64-musl.tar.gz", "0a9eddce2d2e8f3addbe94fa46d751325b2d74f7fd1ce63296164d36b6dfc6e5"; unpack_target = "x86_64-linux-musl"),
     ArchiveSource("$(unofficial_url_prefix)-linux-arm64-musl.tar.gz", "8254125825a3e5e834bd8a260dab4c8303f720464a741506ec27989b9ba1769b"; unpack_target = "aarch64-linux-musl"),
 
-    ArchiveSource("$(url_prefix)-darwin-x64.tar.gz", "d132557e7ee2b85af08b0c8c34338e65c6430f2238d01f727728ef42dc83b035"; unpack_target = "x86_64-apple-darwin14"),
-    ArchiveSource("$(url_prefix)-darwin-arm64.tar.gz", "89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7"; unpack_target = "aarch64-apple-darwin20"),
+    ArchiveSource("$(url_prefix)-darwin-x64.tar.gz", "d132557e7ee2b85af08b0c8c34338e65c6430f2238d01f727728ef42dc83b035"; unpack_target = "x86_64-apple-darwin"),
+    ArchiveSource("$(url_prefix)-darwin-arm64.tar.gz", "89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7"; unpack_target = "aarch64-apple-darwin"),
 
     ArchiveSource("$(url_prefix)-win-x64.zip", "d2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5"; unpack_target = "x86_64-w64-mingw32"),
 ]
@@ -23,7 +23,9 @@ sources = [
 # archives come from the Node.js project's community-maintained builds.
 script = raw"""
 cd ${WORKSPACE}/srcdir/
-cp -vr ${target}/*/* ${prefix}/.
+# The upstream macOS archives are keyed by architecture, not the SDK version.
+archive_target=${target/%-apple-darwin*/-apple-darwin}
+cp -vr "${archive_target}"/*/* "${prefix}/."
 cd ${prefix}
 if [[ "${target}" == *-mingw* ]]; then
     for file in node.exe npm npm.cmd npx npx.cmd; do
