@@ -1,13 +1,13 @@
 using BinaryBuilder
 
 name = "Libffi"
-upstream_version = "3.8.2"
+upstream_version = "3.8.3"
 version = VersionNumber(upstream_version)
 
 # Collection of sources required to build libffi
 sources = [
     ArchiveSource("https://github.com/libffi/libffi/releases/download/v$(upstream_version)/libffi-$(upstream_version).tar.gz",
-                  "a699fda2b090c4b46cb79cf60c4dacfce480eb05742c0de66acf3af174a47f92"),
+                  "ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2"),
 ]
 
 # Bash recipe for building across all platforms
