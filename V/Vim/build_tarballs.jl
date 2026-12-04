@@ -4,11 +4,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "Vim"
-version = v"9.2.0847"  # Update this to match desired Vim version
+version_string = "9.2.0847"
+version = VersionNumber(version_string)
 
 sources = [
-    GitSource("https://github.com/vim/vim.git", 
-              "581a2f3ac9c6f96a26324f6b2c8c11415fd0d452"),
+    GitSource("https://github.com/vim/vim.git",
+              "581a2f3ac9c6f96a26324f6b2c8c11415fd0d452"; tag="v$(version_string)"),
     DirectorySource("bundled"),
 ]
 
@@ -45,6 +46,8 @@ export vim_cv_memmove_handles_overlap=yes
 # Build and install
 if [[ "${target}" == *-mingw* ]]; then
    cd src 
+   # xxd's makefile does not inherit Vim's C standard; GCC 4 defaults to GNU89.
+   make -C xxd -f Make_ming.mak CC="${CC} -std=gnu99"
    make -j${nproc} -f Make_ming.mak
    cp *.exe ${bindir}
    cd ..
@@ -69,7 +72,8 @@ products_windows = [
 # Dependencies
 dependencies = [
     HostBuildDependency("Gettext_jll"),
-    Dependency("Ncurses_jll"),
+    # Build against the 6.6.0 artifacts: 6.6.2 needs libc symbols absent from older toolchain shards.
+    Dependency("Ncurses_jll"; compat="6.6"),
     Dependency("Libiconv_jll"),
 ]
 
