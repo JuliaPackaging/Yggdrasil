@@ -22,17 +22,21 @@ if [[ "${target}" == *-linux-* ]]; then
         export CFLAGS="-Wl,-rpath-link,/opt/${target}/${target}/lib64";
     fi;
 fi
-# linux/if_alg doesn't seem to work; prevent configure from finding it
-sed -i -e "s~ linux/if_alg.h~~" configure.ac 
-autoconf
-./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} --disable-systemd --enable-library
+# Keep the kernel crypto interface disabled in the sandbox.
+ac_cv_header_linux_if_alg_h=no ./configure --prefix=${prefix} --build=${MACHTYPE} \
+    --host=${target} --disable-systemd --disable-manpages --enable-library
 make
 make install
+install_license COPYING COPYING.LIB
 """
 
 # These are the platforms we will build for by default, unless further
 # platforms are passed in on the command line
 platforms = filter!(Sys.islinux, supported_platforms())
+# Libical_jll does not provide artifacts for ARMv6.
+filter!(p -> arch(p) != "armv6l", platforms)
+# The pinned Glib_jll and Libical_jll do not provide artifacts for RISC-V.
+filter!(p -> arch(p) != "riscv64", platforms)
 
 
 # The products that we will ensure are always built
@@ -41,7 +45,6 @@ products = [
     ExecutableProduct("l2ping", :l2ping),
     ExecutableProduct("hid2hci", :hid2hci, "lib/udev"),
     ExecutableProduct("l2test", :l2test),
-    ExecutableProduct("bccmd", :bccmd),
     ExecutableProduct("btattach", :btattach),
     ExecutableProduct("hex2hcd", :hex2hcd),
     ExecutableProduct("bluetoothd", :bluetoothd, "libexec/bluetooth"),
