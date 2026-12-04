@@ -24,7 +24,7 @@ if [[ "${target}" == *-linux-* ]]; then
 fi
 # Keep the kernel crypto interface disabled in the sandbox.
 ac_cv_header_linux_if_alg_h=no ./configure --prefix=${prefix} --build=${MACHTYPE} \
-    --host=${target} --disable-systemd --disable-manpages --enable-library
+    --host=${target} --disable-systemd --disable-manpages --enable-library --enable-hid2hci
 make
 make install
 install_license COPYING COPYING.LIB
@@ -63,7 +63,11 @@ dependencies = [
     Dependency(PackageSpec(name="eudev_jll", uuid="35ca27e7-8b34-5b7f-bca9-bdc33f59eb06"))
     Dependency(PackageSpec(name="Glib_jll", uuid="7746bdde-850d-59dc-9ae8-88ece973131d"), v"2.68.1"; compat="2.68.1")
     Dependency(PackageSpec(name="Libical_jll", uuid="bce108ef-3f60-5dd0-bcd6-e13a096cb796"))
-    Dependency(PackageSpec(name="Readline_jll", uuid="05236dd9-4125-5232-aa7c-9ec0c9b2c25a"))
+    # Readline 8.3.4 needs tcgetwinsize and tcsetwinsize, absent from the musl sysroot.
+    Dependency("Readline_jll"; compat="8.2.13")
+    # Newer Ncurses builds reference musl time64 symbols absent from the 32-bit sysroot.
+    BuildDependency(PackageSpec(name="Ncurses_jll", uuid="68e3532b-a499-55ff-9963-d1c0c0748b3a", version=v"6.6.0+2");
+                    platforms=filter(p -> libc(p) == "musl" && nbits(p) == 32, platforms))
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
