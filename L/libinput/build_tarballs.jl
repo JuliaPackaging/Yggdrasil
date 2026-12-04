@@ -7,7 +7,7 @@ version = v"1.30.4"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://gitlab.freedesktop.org/libinput/libinput", "7ad8b37ffcc71aceb8eb4d079d22490e87168f49"),
+    GitSource("https://gitlab.freedesktop.org/libinput/libinput", "7ad8b37ffcc71aceb8eb4d079d22490e87168f49"; tag="$(version)"),
 ]
 
 # Bash recipe for building across all platforms
@@ -38,4 +38,7 @@ dependencies = Dependency[
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.6")
+build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
+               # libevdev_jll is built with GCC 7; with the default GCC, linking against it
+               # fails on x86_64-linux-gnu (undefined reference to `memcpy@GLIBC_2.14`).
+               preferred_gcc_version=v"7", julia_compat="1.6")
