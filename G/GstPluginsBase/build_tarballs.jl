@@ -12,11 +12,13 @@ sources = [
 
 # Bash recipe for building across all platforms
 script = raw"""
-cd $WORKSPACE/srcdir
-meson --cross-file=${MESON_TARGET_TOOLCHAIN} --buildtype=release gst-plugins-base-*
+cd $WORKSPACE/srcdir/gst-plugins-base-*
+mkdir -v build
+cd build
+meson setup .. --cross-file=${MESON_TARGET_TOOLCHAIN} --buildtype=release
 ninja -j${nproc}
 ninja install
-install_license gst-plugins-base-*/COPYING
+install_license ../COPYING
 """
 
 # These are the platforms we will build for by default, unless further
@@ -31,7 +33,8 @@ products = [
     LibraryProduct("libgstaudiomixer", :libgstaudiomixer, "lib/gstreamer-1.0"),
     LibraryProduct("libgstadder", :libgstadder, "lib/gstreamer-1.0"),
     LibraryProduct("libgstvideorate", :libgstvideorate, "lib/gstreamer-1.0"),
-    LibraryProduct("libgstvideoconvert", :libgstvideoconvert, "lib/gstreamer-1.0"),
+    # The videoconvert and videoscale elements share one plugin.
+    LibraryProduct("libgstvideoconvertscale", :libgstvideoconvert, "lib/gstreamer-1.0"),
     LibraryProduct("libgstopus", :libgstopus, "lib/gstreamer-1.0"),
     LibraryProduct("libgstrawparse", :libgstrawparse, "lib/gstreamer-1.0"),
     LibraryProduct("libgsttcp", :libgsttcp, "lib/gstreamer-1.0"),
@@ -45,7 +48,7 @@ products = [
     LibraryProduct("libgstaudioconvert", :libgstaudioconvert, "lib/gstreamer-1.0"),
     LibraryProduct("libgstplayback", :libgstplayback, "lib/gstreamer-1.0"),
     LibraryProduct("libgstgio", :libgstgio, "lib/gstreamer-1.0"),
-    LibraryProduct("libgstvideoscale", :libgstvideoscale, "lib/gstreamer-1.0"),
+    LibraryProduct("libgstvideoconvertscale", :libgstvideoscale, "lib/gstreamer-1.0"),
     LibraryProduct("libgstaudioresample", :libgstaudioresample, "lib/gstreamer-1.0"),
     LibraryProduct("libgstapp", :libgstapp, "lib/gstreamer-1.0"),
     ExecutableProduct("gst-device-monitor-1.0", :gstdevicemonitor),
@@ -57,7 +60,7 @@ products = [
 dependencies = [
     # Need a host gettext for msgfmt
     HostBuildDependency("Gettext_jll")
-    Dependency(PackageSpec(name="GStreamer_jll", uuid="aaaaf01e-2457-52c6-9fe8-886f7267d736"); compat="1.20.3")
+    Dependency(PackageSpec(name="GStreamer_jll", uuid="aaaaf01e-2457-52c6-9fe8-886f7267d736"); compat="1.28.5")
     Dependency(PackageSpec(name="Opus_jll", uuid="91d4177d-7536-5919-b921-800302f37372"))
 ]
 
