@@ -3,12 +3,12 @@
 using BinaryBuilder, BinaryBuilderBase, Pkg
 
 name = "systemd"
-version = v"256.7"
+version = v"259.5"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/systemd/systemd",
-              "7635d01869ba325b9cf450923c8f13912b7ca536")
+              "b3d8fc43e9cb531d958c17ef2cd93b374bc14e8a")
 ]
 
 # Bash recipe for building across all platforms
