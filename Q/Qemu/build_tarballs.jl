@@ -18,6 +18,7 @@ cd $WORKSPACE/srcdir/qemu-*
 install_license COPYING
 
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_falloc.patch"
+atomic_patch -p1 "${WORKSPACE}/srcdir/patches/qemu_linux_user_headers.patch"
 
 if [[ "${target}" == *-*-musl ]]; then
     # fix messy header situation on musl
