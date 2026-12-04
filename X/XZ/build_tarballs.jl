@@ -17,10 +17,8 @@ script = raw"""
 cd $WORKSPACE/srcdir/xz*
 install_license COPYING
 
-if [[ "${target}" != "*mingw32*" ]]; then
-    # install `autopoint`
-    apk update && apk add gettext-dev po4a
-fi
+# `autogen.sh` runs `autopoint` and `po4a` on the build machine, for every target
+apk update && apk add gettext-dev po4a
 ./autogen.sh
 
 BUILD_FLAGS=(--prefix=${prefix} --build=${MACHTYPE} --host=${target} --with-pic)
