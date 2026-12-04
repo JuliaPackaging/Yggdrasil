@@ -6,12 +6,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "Python"
-version = v"3.12.15"
+version = v"3.13.14"
 
 # Collection of sources required to build Python
 sources = [
     ArchiveSource("https://www.python.org/ftp/python/$(version)/$(name)-$(version).tar.xz",
-                  "c2c4321961fab0fb999d66e0cecf521c2ab3994c7992873ea99e306c1094fd5a"),
+                  "639e43243c620a308f968213df9e00f2f8f62332f7adbaa7a7eeb9783057c690"),
     # Deliberately an installer from the same 24.3.0 generation as the py311 one
     # this replaced: Miniconda installers from 24.11 onwards gate on
     # `ldd --version` reporting GLIBC >= 2.28, which fails outright in
