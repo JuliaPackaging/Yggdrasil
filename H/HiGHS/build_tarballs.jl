@@ -8,7 +8,7 @@ sources = [
     GitSource(
         "https://github.com/ERGO-Code/HiGHS.git",
         "ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da";
-        tag = "$(version)",
+        tag = "v$(version)",
     ),
     DirectorySource("./bundled"),
 ]
