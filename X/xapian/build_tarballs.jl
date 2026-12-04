@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "xapian"
-version = v"1.4.20"
+version = v"1.4.32"
 
 # Collection of sources required to complete build
 sources = [
-    ArchiveSource("https://oligarchy.co.uk/xapian/$(version)/xapian-core-$(version).tar.xz", "ce2be5eff72075c8106c0340e70b1093dbcebe2ab42dc1c1be08dd3ad419442d")
+    ArchiveSource("https://oligarchy.co.uk/xapian/$(version)/xapian-core-$(version).tar.xz", "c4fd64e81127311756adf5579268d14a79f285ce8ac4ead0930c96195897aece")
 ]
 
 # Bash recipe for building across all platforms
