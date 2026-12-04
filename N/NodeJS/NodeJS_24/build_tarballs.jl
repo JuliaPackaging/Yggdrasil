@@ -1,22 +1,22 @@
 using BinaryBuilder
 
 name = "NodeJS_24"
-version = v"24.18.0"
+version = v"24.22.1"
 
 url_prefix = "https://nodejs.org/dist/v$version/node-v$version"
 unofficial_url_prefix = "https://unofficial-builds.nodejs.org/download/release/v$version/node-v$version"
 sources = [
-    ArchiveSource("$(url_prefix)-linux-x64.tar.gz", "783130984963db7ba9cbd01089eaf2c2efb055c7c1693c943174b967b3050cb8"; unpack_target = "x86_64-linux-gnu"),
-    ArchiveSource("$(url_prefix)-linux-arm64.tar.gz", "6b4484c2190274175df9aa8f28e2d758a819cb1c1fe6ab481e2f95b463ab8508"; unpack_target = "aarch64-linux-gnu"),
-    ArchiveSource("$(url_prefix)-linux-ppc64le.tar.gz", "fe1338972f79283c6bc21e61dbf4576bbe8c05aded2999d41c8643ad30265142"; unpack_target = "powerpc64le-linux-gnu"),
+    ArchiveSource("$(url_prefix)-linux-x64.tar.gz", "eb6728e77c576a35162c122c45ccadf224d89ff00abc8dae46cc2897c6002d7c"; unpack_target = "x86_64-linux-gnu"),
+    ArchiveSource("$(url_prefix)-linux-arm64.tar.gz", "33c37be234ba8bee041961047b19160f4d7d0f164e8e246f78bdd10feff148b3"; unpack_target = "aarch64-linux-gnu"),
+    ArchiveSource("$(url_prefix)-linux-ppc64le.tar.gz", "9ce5728445016b29e49ad098f7a336061aa5f770d177d927278bc26fd626e643"; unpack_target = "powerpc64le-linux-gnu"),
 
-    ArchiveSource("$(unofficial_url_prefix)-linux-x64-musl.tar.gz", "ea58409911e141ec6b19d9178efa2d9185a13295005b1cbf5521b3157eed1d95"; unpack_target = "x86_64-linux-musl"),
-    ArchiveSource("$(unofficial_url_prefix)-linux-arm64-musl.tar.gz", "b1c6c2dc31b46dd8fb2322f4fe75b07e775c5120bc37251deeea28f529d4567b"; unpack_target = "aarch64-linux-musl"),
+    ArchiveSource("$(unofficial_url_prefix)-linux-x64-musl.tar.gz", "0a9eddce2d2e8f3addbe94fa46d751325b2d74f7fd1ce63296164d36b6dfc6e5"; unpack_target = "x86_64-linux-musl"),
+    ArchiveSource("$(unofficial_url_prefix)-linux-arm64-musl.tar.gz", "8254125825a3e5e834bd8a260dab4c8303f720464a741506ec27989b9ba1769b"; unpack_target = "aarch64-linux-musl"),
 
-    ArchiveSource("$(url_prefix)-darwin-x64.tar.gz", "dfd0dbd3e721503434df7b7205e719f61b3a3a31b2bcf9729b8b91fea240f080"; unpack_target = "x86_64-apple-darwin14"),
-    ArchiveSource("$(url_prefix)-darwin-arm64.tar.gz", "e1a97e14c99c803e96c7339403282ea05a499c32f8d83defe9ef5ec66f979ed1"; unpack_target = "aarch64-apple-darwin20"),
+    ArchiveSource("$(url_prefix)-darwin-x64.tar.gz", "d132557e7ee2b85af08b0c8c34338e65c6430f2238d01f727728ef42dc83b035"; unpack_target = "x86_64-apple-darwin14"),
+    ArchiveSource("$(url_prefix)-darwin-arm64.tar.gz", "89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7"; unpack_target = "aarch64-apple-darwin20"),
 
-    ArchiveSource("$(url_prefix)-win-x64.zip", "0ae68406b42d7725661da979b1403ec9926da205c6770827f33aac9d8f26e821"; unpack_target = "x86_64-w64-mingw32"),
+    ArchiveSource("$(url_prefix)-win-x64.zip", "d2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5"; unpack_target = "x86_64-w64-mingw32"),
 ]
 
 # Repackage Node's published binaries into the standard JLL layout. The musl
