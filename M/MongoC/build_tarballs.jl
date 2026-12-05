@@ -3,13 +3,14 @@
 using BinaryBuilder, Pkg
 
 name = "MongoC"
-version = v"1.30.8"
+version = v"1.30.13"
 
 # Collection of sources required to complete build
 sources = [
     GitSource(
         "https://github.com/mongodb/mongo-c-driver.git",
-        "57dba9c04991e38124022e0f16c50b87bd9b29a1";
+        "9503fa8f290879fa1946dfbf6b002579685701f6";
+        tag="$(version)",
     )
 ]
 
@@ -70,9 +71,11 @@ products = [
 dependencies = [
     Dependency(PackageSpec(name="OpenSSL_jll", uuid="458c3c95-2e84-50aa-8efc-19380b2a3a95"); compat="3.0.16")
     Dependency(PackageSpec(name="Zlib_jll", uuid="83775a58-1f1d-513f-b197-d71354ab007a"))
-    Dependency(PackageSpec(name="Zstd_jll", uuid="3161d3a3-bdf6-5164-811a-617609db77b4"))
+    Dependency(PackageSpec(name="Zstd_jll", uuid="3161d3a3-bdf6-5164-811a-617609db77b4"); compat="1.5.7")
     Dependency(PackageSpec(name="snappy_jll", uuid="fe1e1685-f7be-5f59-ac9f-4ca204017dfd"); compat="1.2.2")
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat = "1.6")
+# Prefer GCC 6 to provide `memcpy@GLIBC_2.14` needed by `Zstd_jll` on x86_64-linux-gnu
+build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
+               julia_compat = "1.6", preferred_gcc_version = v"6")
