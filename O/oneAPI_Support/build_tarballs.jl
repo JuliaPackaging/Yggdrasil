@@ -4,11 +4,11 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "oneAPI_Support"
-version = v"0.11.0"
+version = v"0.11.1"
 
 generic_sources = [
     GitSource("https://github.com/JuliaGPU/oneAPI.jl",
-              "5093529311e36f530c5990e4b0b3669452c45d8c")
+              "39c842ddd15b489bbfc5d23c97b044fedb072a58")
 ]
 platforms = expand_cxxstring_abis([Platform("x86_64", "linux"; libc="glibc")])
 platform_sources = Dict(
@@ -252,5 +252,5 @@ for (idx, (platform, sources)) in enumerate(platform_sources)
         args = ARGS
     end
     build_tarballs(args, name, version, [generic_sources; sources], script, [platform],
-                   products, dependencies; preferred_gcc_version=v"8", julia_compat="1.10"))
+                   products, dependencies; preferred_gcc_version=v"8", julia_compat="1.10")
 end
