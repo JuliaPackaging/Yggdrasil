@@ -1,29 +1,33 @@
 using BinaryBuilder
 
 name = "NodeJS_24"
-version = v"24.18.0"
+version = v"24.23.0"
 
 url_prefix = "https://nodejs.org/dist/v$version/node-v$version"
 unofficial_url_prefix = "https://unofficial-builds.nodejs.org/download/release/v$version/node-v$version"
+# Use Node's release binaries to retain the upstream distribution's toolchains
+# and bundled native dependencies until equivalent cross-builds are available.
 sources = [
-    ArchiveSource("$(url_prefix)-linux-x64.tar.gz", "783130984963db7ba9cbd01089eaf2c2efb055c7c1693c943174b967b3050cb8"; unpack_target = "x86_64-linux-gnu"),
-    ArchiveSource("$(url_prefix)-linux-arm64.tar.gz", "6b4484c2190274175df9aa8f28e2d758a819cb1c1fe6ab481e2f95b463ab8508"; unpack_target = "aarch64-linux-gnu"),
-    ArchiveSource("$(url_prefix)-linux-ppc64le.tar.gz", "fe1338972f79283c6bc21e61dbf4576bbe8c05aded2999d41c8643ad30265142"; unpack_target = "powerpc64le-linux-gnu"),
+    ArchiveSource("$(url_prefix)-linux-x64.tar.gz", "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a"; unpack_target = "x86_64-linux-gnu"),
+    ArchiveSource("$(url_prefix)-linux-arm64.tar.gz", "bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd"; unpack_target = "aarch64-linux-gnu"),
+    ArchiveSource("$(url_prefix)-linux-ppc64le.tar.gz", "68b988713e82647db13cfd151554c4750839746a5bba48c52371051e0c358d8b"; unpack_target = "powerpc64le-linux-gnu"),
 
-    ArchiveSource("$(unofficial_url_prefix)-linux-x64-musl.tar.gz", "ea58409911e141ec6b19d9178efa2d9185a13295005b1cbf5521b3157eed1d95"; unpack_target = "x86_64-linux-musl"),
-    ArchiveSource("$(unofficial_url_prefix)-linux-arm64-musl.tar.gz", "b1c6c2dc31b46dd8fb2322f4fe75b07e775c5120bc37251deeea28f529d4567b"; unpack_target = "aarch64-linux-musl"),
+    ArchiveSource("$(unofficial_url_prefix)-linux-x64-musl.tar.gz", "b666e8f21e391b25e6b88624b3a90aa73aab995a9e045f51c7c06564b12bac18"; unpack_target = "x86_64-linux-musl"),
+    ArchiveSource("$(unofficial_url_prefix)-linux-arm64-musl.tar.gz", "e2e982c569bf36632c4ea1588512683479820e85e5bb15918ee1817f269f50e5"; unpack_target = "aarch64-linux-musl"),
 
-    ArchiveSource("$(url_prefix)-darwin-x64.tar.gz", "dfd0dbd3e721503434df7b7205e719f61b3a3a31b2bcf9729b8b91fea240f080"; unpack_target = "x86_64-apple-darwin14"),
-    ArchiveSource("$(url_prefix)-darwin-arm64.tar.gz", "e1a97e14c99c803e96c7339403282ea05a499c32f8d83defe9ef5ec66f979ed1"; unpack_target = "aarch64-apple-darwin20"),
+    ArchiveSource("$(url_prefix)-darwin-x64.tar.gz", "fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666"; unpack_target = "x86_64-apple-darwin"),
+    ArchiveSource("$(url_prefix)-darwin-arm64.tar.gz", "fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6"; unpack_target = "aarch64-apple-darwin"),
 
-    ArchiveSource("$(url_prefix)-win-x64.zip", "0ae68406b42d7725661da979b1403ec9926da205c6770827f33aac9d8f26e821"; unpack_target = "x86_64-w64-mingw32"),
+    ArchiveSource("$(url_prefix)-win-x64.zip", "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772"; unpack_target = "x86_64-w64-mingw32"),
 ]
 
 # Repackage Node's published binaries into the standard JLL layout. The musl
 # archives come from the Node.js project's community-maintained builds.
 script = raw"""
 cd ${WORKSPACE}/srcdir/
-cp -vr ${target}/*/* ${prefix}/.
+# The upstream macOS archives are keyed by architecture, not the SDK version.
+archive_target=${target/%-apple-darwin*/-apple-darwin}
+cp -vr "${archive_target}"/*/* "${prefix}/."
 cd ${prefix}
 if [[ "${target}" == *-mingw* ]]; then
     for file in node.exe npm npm.cmd npx npx.cmd; do
@@ -34,19 +38,10 @@ fi
 install_license LICENSE
 """
 
-platforms = [
-    Platform("x86_64", "linux"; libc="glibc", cxxstring_abi="cxx11"),
-    Platform("aarch64", "linux"; libc="glibc", cxxstring_abi="cxx11"),
-    Platform("powerpc64le", "linux"; libc="glibc", cxxstring_abi="cxx11"),
-
-    Platform("x86_64", "linux"; libc="musl", cxxstring_abi="cxx11"),
-    Platform("aarch64", "linux"; libc="musl", cxxstring_abi="cxx11"),
-
-    Platform("x86_64", "macos"),
-    Platform("aarch64", "macos"),
-
-    Platform("x86_64", "windows"),
-]
+platforms = supported_platforms()
+# This recipe can only repackage platforms for which it has an archive.
+filter!(p -> any(s -> s.unpack_target == triplet(p), sources), platforms)
+platforms = expand_cxxstring_abis(platforms; skip = !Sys.islinux)
 
 products = [
     ExecutableProduct("node", :node),
@@ -54,6 +49,8 @@ products = [
     FileProduct("bin/npx", :npx),
 ]
 
+# Linux release binaries use the system GCC runtime. On minimal Alpine,
+# install libstdc++, which also pulls in libgcc for libgcc_s.so.1.
 dependencies = Dependency[]
 
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat = "1.6")
