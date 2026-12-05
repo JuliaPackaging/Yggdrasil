@@ -1,10 +1,11 @@
 using BinaryBuilder, Pkg
 
 name = "Notcurses"
-version = v"3.0.17"
+version = v"3.0.18"
 sources = [
     GitSource("https://github.com/dankamongmen/notcurses",
-              "77672788db0765ab868abafebbaadd8cfe133781"),
+              "9a508f418cd4f45327acb8e2a5fdc4708476f24b";
+              tag="v$(version)"),
     DirectorySource("bundled"),
 ]
 
