@@ -1,0 +1,29 @@
+Keep the SSSE3 builtin in the link probe so missing compiler runtime symbols are detected.
+https://github.com/samtools/htslib/commit/58ef9ec14b487bf80230ae04980b501ce7ef5ea2
+
+--- a/configure.ac
++++ b/configure.ac
+@@ -165,9 +165,7 @@
+ dnl Check for working __builtin_cpu_supports (ssse3 is broken on some clangs)
+ AC_MSG_CHECKING([for working __builtin_cpu_supports("ssse3")])
+ AC_LINK_IFELSE([AC_LANG_PROGRAM([],[
+-  if (__builtin_cpu_supports("ssse3")) {
+-    return 0;
+-  }
++  return __builtin_cpu_supports("ssse3") ? 0 : 1;
+ ])], [
+   AC_MSG_RESULT([yes])
+   AC_DEFINE([HAVE_BUILTIN_CPU_SUPPORT_SSSE3], 1,
+--- a/configure
++++ b/configure
+@@ -4699,9 +4699,7 @@
+ main (void)
+ {
+
+-  if (__builtin_cpu_supports("ssse3")) {
+-    return 0;
+-  }
++  return __builtin_cpu_supports("ssse3") ? 0 : 1;
+
+   ;
+   return 0;
