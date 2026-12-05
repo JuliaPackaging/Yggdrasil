@@ -7,12 +7,12 @@ const YGGDRASIL_DIR = joinpath(@__DIR__, "..", "..")
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libseams"
-version = v"2.16.1"
+version = v"2.16.3"
 
 # The source archive carries the patched dependencies and Cargo vendor trees.
 sources = [
     ArchiveSource("https://github.com/d-SEAMS/seams-core/releases/download/v$(version)/seams-core-$(version).tar.gz",
-                  "12e9013522a728687a4eb0043e2cb83c40e01042b351c99bd1380b1664d5d005"),
+                  "686cc8d42975a91ee986c06d20a05df5a798ec5dc505fe694e44f0bc4a1d1548"),
     DirectorySource(joinpath(@__DIR__, "bundled"); target = "seams-overlays"),
 ]
 
