@@ -4,11 +4,11 @@ using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
 
 name = "libsingular_julia"
-version = v"0.47.19"
+version = v"0.47.20"
 
 # Collection of sources required to build libsingular-julia
 sources = [
-    GitSource("https://github.com/oscar-system/Singular.jl.git", "c70890723913f9ccaaf742067bc7540be69c844b"),
+    GitSource("https://github.com/oscar-system/Singular.jl.git", "d6c395ea6d3e49c01004dab20aa02014a4e207d8"),
 ]
 
 # Bash recipe for building across all platforms
