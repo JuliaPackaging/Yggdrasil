@@ -1,12 +1,12 @@
 using BinaryBuilder, Pkg
 
 name = "liboqs"
-version = v"0.14.0"
+version = v"0.16.0"
 
 sources = [
     GitSource(
         "https://github.com/open-quantum-safe/liboqs.git",
-        "94b421ebb82405c843dba4e9aa521a56ee5a333d",
+        "5a1a854b0dc9f2141bdc771c555ee60c37950183",  # tag 0.16.0
     ),
 ]
 
@@ -29,7 +29,7 @@ if [[ ${target} == *aarch64-apple* ]]; then
   EXTRA_FLAGS+=(-DOQS_DIST_BUILD=OFF)
 fi
 
-if [[ ${target} == *aarch64-linux* ]]; then
+if [[ ${target} == *aarch64-linux* || ${target} == aarch64-*-freebsd* ]]; then
   # Disable AES-NI optimizations to avoid target specific option mismatch
   EXTRA_FLAGS+=(-DOQS_DIST_BUILD=OFF)
   EXTRA_FLAGS+=(-DOQS_USE_AES_INSTRUCTIONS=OFF)
