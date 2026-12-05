@@ -26,6 +26,8 @@ function get_script(; debug::Bool)
         atomic_patch -p0 ./patches/page_fault_handler_thread_local.patch
         # Don't write the UC tag update into a full regular command list buffer
         atomic_patch -p0 ./patches/uc_tag_update_epilogue_stream.patch
+        # Forget freed shared USM that was made resident (intel/compute-runtime@1390935)
+        atomic_patch -p0 ./patches/drop_freed_shared_make_resident.patch
         mkdir -p tmpdir
         export TMPDIR=$(pwd)/tmpdir
         export CCACHE_TEMPDIR=$(pwd)/tmpdir
