@@ -24,16 +24,37 @@ sources = [
 # Repackage Node's published binaries into the standard JLL layout. The musl
 # archives come from the Node.js project's community-maintained builds.
 script = raw"""
-cd ${WORKSPACE}/srcdir/
+cd "${WORKSPACE}/srcdir"
 # The upstream macOS archives are keyed by architecture, not the SDK version.
 archive_target=${target/%-apple-darwin*/-apple-darwin}
-cp -vr "${archive_target}"/*/* "${prefix}/."
-cd ${prefix}
+cd "${archive_target}"/*
+
+# Keep relative launcher symlinks and the archive's file modes.
+find . -mindepth 1 -exec bash -ec '
+    for src do
+        path=${src#./}
+        case "${target}:${path}" in
+            *-mingw*:node_modules|*-mingw*:node_modules/*) dest="${bindir}/${path}" ;;
+            *) dest="${prefix}/${path}" ;;
+        esac
+        if [[ -L "${src}" ]]; then
+            link=$(readlink "${src}")
+            ln -sv -- "${link}" "${dest}"
+        else
+            mode=$(stat -c %a "${src}")
+            if [[ -d "${src}" ]]; then
+                install -dvm "${mode}" "${dest}"
+            else
+                install -Dvm "${mode}" "${src}" "${dest}"
+            fi
+        fi
+    done
+' bash {} +
+
 if [[ "${target}" == *-mingw* ]]; then
     for file in node.exe npm npm.cmd npx npx.cmd; do
         install -Dvm 0755 "${file}" "${bindir}/${file}"
     done
-    mv -v node_modules "${bindir}/."
 fi
 install_license LICENSE
 """
