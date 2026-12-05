@@ -29,7 +29,7 @@ if [[ ${target} == *aarch64-apple* ]]; then
   EXTRA_FLAGS+=(-DOQS_DIST_BUILD=OFF)
 fi
 
-if [[ ${target} == *aarch64-linux* ]]; then
+if [[ ${target} == *aarch64-linux* || ${target} == aarch64-*-freebsd* ]]; then
   # Disable AES-NI optimizations to avoid target specific option mismatch
   EXTRA_FLAGS+=(-DOQS_DIST_BUILD=OFF)
   EXTRA_FLAGS+=(-DOQS_USE_AES_INSTRUCTIONS=OFF)
