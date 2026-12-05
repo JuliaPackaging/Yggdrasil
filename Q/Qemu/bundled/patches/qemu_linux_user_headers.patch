@@ -1,0 +1,25 @@
+glibc 2.17 lacks MAP_FIXED_NOREPLACE, MAP_SHARED_VALIDATE,
+MADV_WIPEONFORK, and MADV_KEEPONFORK. Read them from linux/mman.h
+so the Linux-user emulator compiles against those libc headers.
+The same glibc headers also lack SOL_ALG; use Linux's socket-level
+constant when libc does not define it.
+
+--- a/linux-user/user-internals.h
++++ b/linux-user/user-internals.h
+@@ -21,4 +21,6 @@
++#include <linux/mman.h>
++
+ #include "user/thunk.h"
+ #include "exec/exec-all.h"
+ #include "exec/tb-flush.h"
+ #include "qemu/log.h"
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -148,3 +148,7 @@
++#ifndef SOL_ALG
++#define SOL_ALG 279
++#endif
++
+ #ifndef CLONE_IO
+ #define CLONE_IO                0x80000000      /* Clone io context */
+ #endif
