@@ -47,6 +47,15 @@ if [[ ${target} == x86_64-linux-musl ]]; then
     rm /usr/lib/libexpat.*
 fi
 
+if [[ ${target} == aarch64-apple-* ]]; then
+    # Linking FFMPEG requires the function `__divdc3`, which is implemented in
+    # `libclang_rt.osx.a` from LLVM compiler-rt.
+    FLAGS+=(
+        -DCMAKE_SHARED_LINKER_FLAGS="-L${libdir}/darwin -lclang_rt.osx"
+        -DCMAKE_EXE_LINKER_FLAGS="-L${libdir}/darwin -lclang_rt.osx"
+    )
+fi
+
 if [[ ${target} == *mingw* ]]; then
     # Allow multiple definitions of symbols. This is needed as
     # band-aid because many our dependencies (at least libexpat,
@@ -85,6 +94,10 @@ dependencies = [
     Dependency("Ncurses_jll"; compat="6.6"),
     Dependency("libdeflate_jll"; compat="1.25"),
     Dependency("libunistring_jll"; compat="1.4.1"),
+    # We need libclang_rt.osx.a for linking FFMPEG, because this library provides the
+    # implementation of `__divdc3`.
+    BuildDependency(PackageSpec(name="LLVMCompilerRT_jll", uuid="4e17d02c-6bf5-513e-be62-445f41c75a11", version=llvm_version);
+                    platforms=[Platform("aarch64", "macos")]),
 ]
 
 # GCC 12 to match FFMPEG_jll and x265_jll: linking against libx265 needs the
