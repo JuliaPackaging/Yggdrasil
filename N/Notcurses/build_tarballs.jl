@@ -47,15 +47,6 @@ if [[ ${target} == x86_64-linux-musl ]]; then
     rm /usr/lib/libexpat.*
 fi
 
-if [[ ${target} == aarch64-apple-* ]]; then
-    # Linking FFMPEG requires the function `__divdc3`, which is implemented in
-    # `libclang_rt.osx.a` from LLVM compiler-rt.
-    FLAGS+=(
-        -DCMAKE_SHARED_LINKER_FLAGS="-L${libdir}/darwin -lclang_rt.osx"
-        -DCMAKE_EXE_LINKER_FLAGS="-L${libdir}/darwin -lclang_rt.osx"
-    )
-fi
-
 if [[ ${target} == *mingw* ]]; then
     # Allow multiple definitions of symbols. This is needed as
     # band-aid because many our dependencies (at least libexpat,
@@ -90,15 +81,13 @@ products = [
 # Dependencies that must be installed before this package can be built.
 llvm_version = v"13.0.1+1"
 dependencies = [
-    Dependency("FFMPEG_jll"; compat="8.0.1"),
+    Dependency("FFMPEG_jll"; compat="9.1.0"),
     Dependency("Ncurses_jll"; compat="6.6"),
     Dependency("libdeflate_jll"; compat="1.25"),
     Dependency("libunistring_jll"; compat="1.4.1"),
-    # We need libclang_rt.osx.a for linking FFMPEG, because this library provides the
-    # implementation of `__divdc3`.
-    BuildDependency(PackageSpec(name="LLVMCompilerRT_jll", uuid="4e17d02c-6bf5-513e-be62-445f41c75a11", version=llvm_version);
-                    platforms=[Platform("aarch64", "macos")]),
 ]
 
+# GCC 12 to match FFMPEG_jll and x265_jll: linking against libx265 needs the
+# newer libstdc++ (GLIBCXX_3.4.29).
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat="1.6", preferred_gcc_version=v"7", preferred_llvm_version=llvm_version)
+               julia_compat="1.10", preferred_gcc_version=v"12", preferred_llvm_version=llvm_version)
