@@ -46,6 +46,9 @@ const macos_sdk_sources = Dict{String,FileSource}(
     "15.0" =>
         FileSource("https://github.com/joseluisq/MacOSX-SDKs/releases/download/15.0/MacOSX15.0.sdk.tar.xz",
                    "9df0293776fdc8a2060281faef929bf2fe1874c1f9368993e7a4ef87b1207f98"),
+    "26.0" =>
+        FileSource("https://github.com/joseluisq/MacOSX-SDKs/releases/download/26.0/MacOSX26.0.sdk.tar.xz",
+                   "07ccaa2891454713c3a230dd87283f76124193309d9a7617ebee45354c9302d2"),
 )
 
 """
