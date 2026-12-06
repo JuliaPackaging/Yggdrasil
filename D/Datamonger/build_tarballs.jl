@@ -17,6 +17,12 @@ if [[ "${target}" == *-musl* ]]; then
     export RUSTFLAGS="${RUSTFLAGS} -C target-feature=-crt-static"
 fi
 
+# The cc crate adds -march on 32-bit Linux, where BinaryBuilder selects the CPU baseline.
+if [[ "${target}" == *-linux-* && "${nbits}" == 32 ]]; then
+    export CRATE_CC_NO_DEFAULTS=1
+    export TARGET_CFLAGS="${TARGET_CFLAGS} -O3 -ffunction-sections -fdata-sections -fPIC"
+fi
+
 cargo build --release --locked --target=${rust_target} --target-dir target
 install -Dvm755 target/${rust_target}/release/*datamonger_ffi.${dlext} ${libdir}/datamonger_ffi.${dlext}
 install -Dvm644 include/datamonger.h ${includedir}/datamonger.h
