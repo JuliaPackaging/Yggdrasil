@@ -1,11 +1,11 @@
 using BinaryBuilder
 
 name = "Datamonger"
-version = v"0.5.0"
+version = v"0.7.0"
 
 sources = [GitSource(
     "https://github.com/jolars/datamonger.git",
-    "baa9857aaf7f5abaa36321f8af470b5e38c61a8a";
+    "137b43dd2aaaf27e04a86e1e61f724465e2c1c61";
     tag = "datamonger-ffi-v$(version)",
 )]
 
