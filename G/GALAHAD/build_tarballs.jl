@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "GALAHAD"
-version = v"5.5.2"
+version = v"5.5.5"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/ralna/GALAHAD.git", "e5b15008643f85144e940676f278035441a58f13")
+    GitSource("https://github.com/ralna/GALAHAD.git", "1b489d0e723bdea27f480058dbcfd090c078057e")
 ]
 
 # Bash recipe for building across all platforms
