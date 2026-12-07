@@ -1,0 +1,18 @@
+Backport of PR middle-end/108300 (LIU Hao, 2023-01-07, GCC 13), gcc/ part:
+define WIN32_LEAN_AND_MEAN before <windows.h>.  Without it, current mingw-w64
+headers pulled in by <windows.h> redeclare abort() after gcc/system.h has
+made it a macro, which breaks the mingw-hosted (native) build.  In GCC 6 only
+gcc/prefix.c includes <windows.h>.
+
+diff --git a/gcc/prefix.c b/gcc/prefix.c
+index 366eecec7..73f7e15c6 100644
+--- a/gcc/prefix.c
++++ b/gcc/prefix.c
+@@ -67,6 +67,7 @@ License along with GCC; see the file COPYING3.  If not see
+ #include "system.h"
+ #include "coretypes.h"
+ #if defined(_WIN32) && defined(ENABLE_WIN32_REGISTRY)
++#define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+ #endif
+ #include "prefix.h"

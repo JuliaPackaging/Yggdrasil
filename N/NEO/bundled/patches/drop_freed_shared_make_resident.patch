@@ -1,0 +1,51 @@
+Drop freed shared USM from the make-resident list, so that migration does not read it after free.
+Backport of https://github.com/intel/compute-runtime/commit/139093509733a91255ed7250c328e0e38def1a8c
+
+--- compute-runtime/level_zero/core/source/context/context.cpp
++++ compute-runtime/level_zero/core/source/context/context.cpp
+@@ -548,6 +548,13 @@ bool Context::tryFreeViaPooling(const void *ptr, NEO::SvmAllocationData *svmData
+     return false;
+ }
+ 
++void Context::eraseSharedMakeResidentAllocations(const NEO::SvmAllocationData &svmData) {
++    auto basePtr = addrToPtr(svmData.gpuAllocations.getDefaultGraphicsAllocation()->getGpuAddress());
++    std::lock_guard<std::mutex> lock(this->driverHandle->sharedMakeResidentAllocationsLock);
++    auto &allocations = this->driverHandle->sharedMakeResidentAllocations;
++    allocations.erase(allocations.lower_bound(basePtr), allocations.lower_bound(ptrOffset(basePtr, svmData.size)));
++}
++
+ ze_result_t Context::freeMem(const void *ptr) {
+     return this->freeMem(ptr, false);
+ }
+@@ -604,6 +611,10 @@ ze_result_t Context::freeMem(const void *ptr, bool blocking) {
+         ipcHandleIterator++;
+     }
+ 
++    if (allocation->memoryType == InternalMemoryType::sharedUnifiedMemory) {
++        this->eraseSharedMakeResidentAllocations(*allocation);
++    }
++
+     if (this->tryFreeViaPooling(ptr, allocation, usmPool,
+                                 blocking ? NEO::FreePolicyType::blocking : NEO::FreePolicyType::none)) {
+         return ZE_RESULT_SUCCESS;
+@@ -633,6 +644,10 @@ ze_result_t Context::freeMemExt(const ze_memory_free_ext_desc_t *pMemFreeDesc,
+             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+         }
+ 
++        if (allocation->memoryType == InternalMemoryType::sharedUnifiedMemory) {
++            this->eraseSharedMakeResidentAllocations(*allocation);
++        }
++
+         if (this->tryFreeViaPooling(ptr, allocation, usmPool, NEO::FreePolicyType::defer)) {
+             return ZE_RESULT_SUCCESS;
+         }
+--- compute-runtime/level_zero/core/source/context/context.h
++++ compute-runtime/level_zero/core/source/context/context.h
+@@ -396,6 +396,7 @@ struct Context : _ze_context_handle_t, NEO::NonCopyableAndNonMovableClass {
+ 
+     size_t getPageAlignedSizeRequired(const void *pStart, size_t size, NEO::HeapIndex *heapRequired, size_t *pageSizeRequired);
+     bool tryFreeViaPooling(const void *ptr, NEO::SvmAllocationData *svmData, NEO::UsmMemAllocPool *usmPool, NEO::FreePolicyType policy);
++    void eraseSharedMakeResidentAllocations(const NEO::SvmAllocationData &svmData);
+ 
+     std::map<uint32_t, ze_device_handle_t> devices;
+     std::vector<ze_device_handle_t> deviceHandles;

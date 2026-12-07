@@ -159,27 +159,56 @@ function bb2_build_steps!(group_steps, projects)
         end
     end
 
-    bb2_load_check_steps!(group_steps, groups, build_steps)
+    IS_PR && bb2_load_check_steps!(group_steps, groups, build_steps)
     SHOULD_REGISTER || return
 
-    # Each package gets a single registration step.  When several projects build the same
-    # package, that step registers them one after another, lowest version first, so that
-    # the versions stack on top of each other in the JLL repository and the registry PR.
-    packagings = Dict{String,Vector{Tuple{VersionNumber,String,Dict}}}()
-    for (group_name, group) in groups, packaging in group["packagings"]
-        push!(get!(packagings, packaging["name"], []), (VersionNumber(packaging["version"]), group_name, packaging))
-    end
-    for name in sort(collect(keys(packagings)))
-        entries = sort(packagings[name]; by = first)
-        projects = [group_name for (_, group_name, _) in entries]
+    # `register_package.jl` registers every package that a project's `build_tarballs.jl`
+    # builds, so all packages of a project share one registration step, as do all projects
+    # that build the same package (e.g. `G/Glibc/Glibc@2.17` and `Glibc@2.19`).  The step
+    # registers its projects one after another, in dependency order and lowest version
+    # first, so that the JLLs stack on top of each other in their repositories and in a
+    # chain of registry PRs.
+    for (name, packagings) in bb2_registration_groups(groups)
+        names = Set(p["name"] for (_, p) in packagings)
+        projects = registration_order(packagings)
         deps = vcat(
-            # Other packages that must be registered first
-            unique([bb2_register_key(dep) for (_, _, p) in entries for dep in p["dependencies"]]),
-            # The builds of every project that packages this one
-            [bs for group_name in unique(projects) for bs in build_steps[group_name]],
+            # The registrations of other packages that must be registered first
+            unique([bb2_register_key(bb2_registration_name(groups, dep))
+                    for (_, p) in packagings for dep in p["dependencies"] if dep ∉ names]),
+            # The builds of every project that this step registers
+            [bs for project in projects for bs in build_steps[project]],
         )
         push!(group_steps, render(BB2RegisterStep(name, projects, deps)))
     end
+end
+
+# The BinaryBuilder2 packages of `groups` (the output of `scheduler.jl`), partitioned into
+# the sets that must be registered by a single step: packages built by the same project, and
+# projects that build the same package, belong together.  Returns `name => packagings` pairs,
+# sorted by name, where `packagings` holds `(project, packaging)` pairs and `name` joins the
+# set's package names with `+`.
+function bb2_registration_groups(groups)
+    packagings = [(project, p) for (project, group) in groups for p in group["packagings"]]
+    # Union-find over projects and package names
+    parent = Dict{String,String}()
+    find(x) = (p = get!(parent, x, x); p == x ? x : (parent[x] = find(p)))
+    for (project, p) in packagings
+        parent[find("project:$(project)")] = find("package:$(p["name"])")
+    end
+    sets = Dict{String,Vector{Tuple{String,Dict}}}()
+    for (project, p) in packagings
+        push!(get!(sets, find("package:$(p["name"])"), []), (project, p))
+    end
+    named = [join(sort(unique(p["name"] for (_, p) in set)), "+") => set for set in values(sets)]
+    return sort(named; by = first)
+end
+
+# The name of the registration step (see `bb2_registration_groups()`) that registers `package`
+function bb2_registration_name(groups, package::AbstractString)
+    for (name, packagings) in bb2_registration_groups(groups)
+        any(((_, p),) -> p["name"] == package, packagings) && return name
+    end
+    error("No registration step registers $(package)")
 end
 
 # The oldest Julia version (as `major.minor`) that the `julia` compat specifier allows, but
@@ -212,28 +241,38 @@ function registration_order(packagings)
     return order
 end
 
-# On every build, pull requests and `master` alike, all packages are also registered,
-# without deploying them, into a local universe, whose JLLs, with their artifacts and its
-# registry, become a depot uploaded as an artifact.  Then the JLLs are installed from that
-# depot and loaded.  These steps form the group "Package Tests", which doesn't hold up the
-# registration on `master`.
+# On pull requests, the JLLs with an artifact that the load-check agents can load (see
+# `loadable_on_load_check_agent()` in `scheduler.jl`) are also registered, without
+# deploying them, into a local universe, whose JLLs, with their artifacts and its registry,
+# become a depot uploaded as an artifact.  Then the JLLs are installed from that depot and
+# loaded.  These steps form the group "Package Tests".  The JLLs are registered with the
+# artifacts of the builds that the agents can load alone, selected by their hashes, so the
+# load check waits only for those builds; if there are none, e.g. for a Windows-only build,
+# there are no such steps.
 function bb2_load_check_steps!(group_steps, groups, build_steps)
     packagings = [(group_name, p) for (group_name, group) in groups for p in group["packagings"]]
-    isempty(packagings) && return
+    checked = filter(((_, p),) -> p["load_check"], packagings)
+    isempty(checked) && return
 
+    checked_projects = Set(project for (project, _) in checked)
+    loadable_hashes = Set(b["build_hash"] for (_, group) in groups for b in group["builds"] if b["load_check"])
+    loadable_builds = [bs for builds in values(build_steps) for bs in builds if bs.build_hash ∈ loadable_hashes]
     ps = BB2PackageStep(
-        registration_order(packagings),
-        [bs for builds in values(build_steps) for bs in builds],
+        filter(∈(checked_projects), registration_order(packagings)),
+        loadable_builds,
+        [bs.build_hash for bs in loadable_builds],
+        [p["package_hash"] for (_, p) in checked],
     )
     steps = [render(ps)]
 
     # Each JLL version is checked on the oldest Julia its `julia` compat allows, and every
     # JLL version on the latest Julia release.
-    oldest_julias = unique(oldest_julia(p["julia_compat"]) for (_, p) in packagings)
+    jlls = ["$(p["name"])_jll@$(p["version"])" for (_, p) in checked]
+    oldest_julias = unique(oldest_julia(p["julia_compat"]) for (_, p) in checked)
     for julia_version in sort(oldest_julias; by=VersionNumber)
-        push!(steps, render(BB2LoadCheckStep(julia_version, true, step_key(ps))))
+        push!(steps, render(BB2LoadCheckStep(julia_version, true, jlls, step_key(ps))))
     end
-    push!(steps, render(BB2LoadCheckStep("1", false, step_key(ps))))
+    push!(steps, render(BB2LoadCheckStep("1", false, jlls, step_key(ps))))
     push!(group_steps, group_step("Package Tests", steps))
 end
 

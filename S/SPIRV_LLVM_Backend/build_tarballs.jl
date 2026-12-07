@@ -119,6 +119,19 @@ atomic_patch -p1 $WORKSPACE/srcdir/patches/smul_overflow_flag.patch
 # sorted, so a dedicated exit or preheader it inserts could precede its
 # dominator, and spirv-val rejected the module (JuliaGPU/KernelAbstractions.jl#894).
 atomic_patch -p1 $WORKSPACE/srcdir/patches/resort_blocks_after_loopsimplify.patch
+# Backport of https://github.com/llvm/llvm-project/pull/245982 ("[SPIR-V] Clamp
+# memory access alignments to 2^31"; open upstream): an access alignment of
+# 2^32, which InferAlignment gives to accesses of null, was truncated to an
+# invalid `Aligned 0`. Julia emits such accesses in dead code that unboxes a
+# union value (JuliaGPU/OpenCL.jl#631).
+atomic_patch -p1 $WORKSPACE/srcdir/patches/clamp_access_alignment.patch
+# Backport of https://github.com/llvm/llvm-project/pull/248222 ("[SPIRV] Keep
+# merge instructions adjacent to their branches"; open upstream): MachineCSE
+# hoisted instructions between an OpLoopMerge and its branch, which spirv-val
+# rejects. Since LLVM 23, OpenCL loops with unroll hints get an OpLoopMerge, such
+# as the post-loops IRCE splits off Julia's bounds-checked loops
+# (JuliaGPU/GPUArrays.jl#871).
+atomic_patch -p1 $WORKSPACE/srcdir/patches/merge_terminators.patch
 
 install_license LICENSE.TXT
 

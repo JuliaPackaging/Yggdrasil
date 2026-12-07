@@ -9,9 +9,9 @@ The Windows targets, `x86_64-w64-mingw32` and `i686-w64-mingw32`, build with GCC
 
 ## Shared libraries
 
-- **Location**: DLLs go in `${libdir}`, which is `${prefix}/bin` on Windows, and import libraries (`libfoo.dll.a`) in `${prefix}/lib`. CMake and libtool do this already; when upstream installs DLLs into `lib`, move them with `mv -v ${prefix}/lib/*.${dlext} ${libdir}/`.
-- **libtool builds only a static library** unless the library links with `-no-undefined`; its log says `undefined symbols not allowed in x86_64-w64-mingw32 shared libraries; building static only`. Add `-no-undefined` to the library's `_la_LDFLAGS` with a patch to `Makefile.am`, run `autoreconf -fiv`, and report the patch upstream.
-- **Product names**: libtool names DLLs `libfoo-N.dll`, and some projects drop the `lib` prefix. List each spelling: `LibraryProduct(["libfoo", "libfoo-1"], :libfoo)`.
+- **Location**: DLLs go in `${libdir}`, which is `${prefix}/bin` on Windows, and import libraries (`libfoo.dll.a`) in `${prefix}/lib`. CMake and libtool do this already, and when upstream installs every DLL into `lib`, the audit moves them. Move them yourself, with `mv -v ${prefix}/lib/*.${dlext} ${libdir}/`, only when upstream installs some in `lib` and others in `bin`.
+- **libtool builds only a static library** unless the library links with `-no-undefined`; its log says `undefined symbols not allowed in x86_64-w64-mingw32 shared libraries; building static only`. Pass it when building: `make LDFLAGS="${LDFLAGS} -no-undefined"`. Upstream's fix is `-no-undefined` in the library's `_la_LDFLAGS` in `Makefile.am`; suggest it there.
+- **Product names**: libtool names DLLs `libfoo-N.dll`, and some projects drop the `lib` prefix. `"libfoo"` already matches `libfoo-1.dll`; for a DLL without the prefix, list that spelling too: `LibraryProduct(["libfoo", "foo"], :libfoo)`.
 - **Exports**: GNU ld exports every symbol of a DLL unless some object file marks one `__declspec(dllexport)` or a `.def` file is given; then it exports only those. When symbols are missing from the DLL, first define the macro upstream's export header expects for a shared build. Use `-Wl,--export-all-symbols` only when upstream has none.
 
 ## Compiling

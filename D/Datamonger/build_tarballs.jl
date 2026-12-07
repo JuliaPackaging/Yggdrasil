@@ -1,11 +1,11 @@
 using BinaryBuilder
 
 name = "Datamonger"
-version = v"0.3.1"
+version = v"0.7.0"
 
 sources = [GitSource(
     "https://github.com/jolars/datamonger.git",
-    "8c5aa5bad6b4efae540542312ef33fd4f7e99c98";
+    "137b43dd2aaaf27e04a86e1e61f724465e2c1c61";
     tag = "datamonger-ffi-v$(version)",
 )]
 
@@ -15,6 +15,12 @@ cd ${WORKSPACE}/srcdir/datamonger/crates/datamonger-ffi
 # Rust defaults to a static C runtime on musl, which prevents cdylib builds.
 if [[ "${target}" == *-musl* ]]; then
     export RUSTFLAGS="${RUSTFLAGS} -C target-feature=-crt-static"
+fi
+
+# The cc crate adds -march on 32-bit Linux, where BinaryBuilder selects the CPU baseline.
+if [[ "${target}" == *-linux-* && "${nbits}" == 32 ]]; then
+    export CRATE_CC_NO_DEFAULTS=1
+    export TARGET_CFLAGS="${TARGET_CFLAGS} -O3 -ffunction-sections -fdata-sections -fPIC"
 fi
 
 cargo build --release --locked --target=${rust_target} --target-dir target
