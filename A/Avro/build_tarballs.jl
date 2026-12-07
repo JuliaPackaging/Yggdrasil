@@ -3,12 +3,13 @@
 using BinaryBuilder, Pkg
 
 name = "Avro"
-version = v"1.11.3"
+version = v"1.11.5"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/apache/avro.git",
-              "c21a60943e5d1f9375d295809876b7b6dd4d58ae"),
+              "257db287e4cf3f3831013780e709226d4aa188d9";
+              tag="release-$(version)"),
     DirectorySource("./bundled"),
 ]
 
