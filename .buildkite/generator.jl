@@ -33,6 +33,7 @@ Pkg.instantiate()
 using YAML
 
 include("utils.jl")
+include(joinpath(dirname(@__DIR__), ".ci", "platform_diff.jl"))
 
 # Give a warning if the pkgserver is too far behind
 check_pkgserver_latency()
@@ -87,6 +88,8 @@ function bb1_build_steps!(group_steps, project)
         platforms_path = "$(YGGDRASIL_BASE)/$(project_basename).platforms.list"
         julia(`$(bb1_julia_project)/generate_platforms.jl "$(json_path)" $(platforms_path)`)
 
+        bb1_platform_diff(project, project_basename, json_path)
+
         if project in REUSE_TARBALLS && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
             println("[$(project)] Determining which tarballs can be reused...")
             plan_path = "$(YGGDRASIL_BASE)/$(project_basename).reuse.json"
@@ -134,11 +137,55 @@ function bb1_build_steps!(group_steps, project)
     end
 end
 
+# Compare the platforms that `project` provides with those of the previous release of its
+# JLL (see `.ci/platform_diff.jl`), into `<project>.platform-diff.json`, which the launcher
+# uploads.  A difference is annotated on the build, but never fails it, and neither does a
+# failure to compare.
+function bb1_platform_diff(project, project_basename, json_path)
+    diff_path = "$(YGGDRASIL_BASE)/$(project_basename).platform-diff.json"
+    try
+        io = IOBuffer()
+        julia(`$(bb1_julia_project)/platform_diff.jl $(project) $(json_path) $(diff_path)`; stdout=io)
+        style, message = split(String(take!(io)) * "\n", "\n"; limit=2)
+        isempty(strip(message)) || annotate(message; style, context="platforms")
+    catch err
+        @error("Could not compare the platforms with the previous release", project, err)
+    end
+end
+
+# The same for the packages of BinaryBuilder2 projects, from the platforms that
+# `scheduler.jl` reports for them.  The step that schedules these projects may not be the
+# launcher, so the files are uploaded here.
+function bb2_platform_diff(groups)
+    try
+        mktempdir() do dir
+            for project in sort!(collect(keys(groups)))
+                packagings = groups[project]["packagings"]
+                isempty(packagings) && continue
+                diffs = [try_platform_diff(p["name"], p["version"], p["platforms"]) for p in packagings]
+                diff_path = joinpath(dir, "$(basename(project)).platform-diff.json")
+                write_platform_diff(diff_path, project, diffs)
+                DEBUG && print(read(diff_path, String))
+                for diff in diffs
+                    message = platform_diff_message(project, diff)
+                    message === nothing || annotate(message; style=platform_diff_style(diff), context="platforms")
+                end
+            end
+            if !DEBUG && !isempty(readdir(dir))
+                run(Cmd(`buildkite-agent artifact upload "*.platform-diff.json"`; dir))
+            end
+        end
+    catch err
+        @error("Could not compare the platforms with the previous releases", err)
+    end
+end
+
 function bb2_build_steps!(group_steps, projects)
     # Invoke `scheduler.jl` to build up our list of jobs with their dependencies
     io = IOBuffer()
     julia(`$(bb2_julia_project)/scheduler.jl $(projects)`; julia_project=bb2_julia_project, stdout=io)
     groups = YAML.load(String(take!(io)))
+    bb2_platform_diff(groups)
 
     # We will create one group per project, holding that project's builds
     build_steps = Dict{String,Vector{BB2BuildStep}}()

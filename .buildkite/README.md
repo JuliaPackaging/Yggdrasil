@@ -67,6 +67,28 @@ in the trusted registration job.
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
   none, e.g. one for Windows only, gets no load-check steps at all.
+* **Platform comparison:** for each project, the platforms that the build
+  provides are compared with those of the JLL's previous release, the highest
+  registered version that is not above the one being built (see
+  [`.ci/platform_diff.jl`](../.ci/platform_diff.jl)).  What the build provides
+  is what BinaryBuilder evaluated, not what the recipe's diff shows: the
+  `meta.json` of a BinaryBuilder project, the packaged extractions that
+  `scheduler.jl` reports for a BinaryBuilder2 one.  What the release provides
+  comes from its `JLL.toml`, or from its `Artifacts.toml` if BinaryBuilder
+  built it; OS versions are ignored, as only BinaryBuilder2 records them.  The
+  result is uploaded as the artifact `<project>.platform-diff.json`, e.g.
+
+  ```json
+  {"project": "A/Avro", "jlls": [{"jll": "Avro_jll", "version": "1.11.5",
+    "previous": {"version": "1.11.3+0", "tag": "Avro-v1.11.3+0", "source": "Artifacts.toml"},
+    "platforms": ["aarch64-apple-darwin", "..."], "added": ["aarch64-unknown-freebsd"],
+    "removed": [], "same": false, "reason": ""}]}
+  ```
+
+  `previous` and `same` are `null`, and `reason` says why, when there is
+  nothing to compare with, e.g. for a new JLL.  A difference is also annotated
+  on the build, as a warning if platforms were dropped.  It never fails the
+  build: adding a platform is fine, and dropping one may be deliberate.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.

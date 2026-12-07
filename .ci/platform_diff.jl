@@ -1,0 +1,188 @@
+# Compare the platforms that a build provides with those of the JLL's previous release.
+#
+# A recipe's diff does not show which platforms a JLL ends up supporting: the list is
+# usually computed (`supported_platforms()`, filters, expansions) and changes with
+# BinaryBuilder itself.  So compare the results instead: the platforms that this build
+# provides, as BinaryBuilder evaluated them, against those of the release that it follows,
+# the highest registered version that is not above the one being built.
+#
+# The outcome is reported, not judged: adding a platform is fine, and dropping one may be
+# deliberate.  Nothing here fails a build.
+#
+# This file only uses standard libraries, so that both BinaryBuilder environments and
+# `.buildkite/generator.jl` can include it.
+
+using Downloads, Pkg, TOML
+using Base.BinaryPlatforms
+
+# Tags that don't tell platforms apart for this purpose.  BinaryBuilder2 records the OS
+# version it built against (`aarch64-apple-darwin20`), BinaryBuilder doesn't.
+const PLATFORM_DIFF_IGNORED_TAGS = ("os_version",)
+
+struct ComparedPlatform
+    key::String      # identifies the platform
+    name::String     # how it is shown
+end
+
+function ComparedPlatform(tags::AbstractDict, name)
+    pairs = ["$(k)=$(v)" for (k, v) in tags if k ∉ PLATFORM_DIFF_IGNORED_TAGS]
+    return ComparedPlatform(join(sort!(pairs), ","), name)
+end
+
+# A platform given as a triplet, as in `meta.json` and `JLL.toml`
+function ComparedPlatform(triplet::AbstractString)
+    platform = try
+        parse(Platform, triplet)
+    catch
+        # E.g. `any`
+        return ComparedPlatform(String(triplet), String(triplet))
+    end
+    return ComparedPlatform(tags(platform), String(triplet))
+end
+
+# The platforms of the artifact `name` in an `Artifacts.toml`
+function artifacts_toml_platforms(artifacts::AbstractDict, name)
+    entries = get(artifacts, name, nothing)
+    entries === nothing && return ComparedPlatform[]
+    entries isa AbstractVector || return [ComparedPlatform("any")]
+    return map(entries) do entry
+        tags = Dict{String,String}(k => string(v) for (k, v) in entry
+                                   if k ∉ ("git-tree-sha1", "download", "lazy"))
+        shown = try
+            triplet(Platform(tags["arch"], tags["os"],
+                             filter(((k, _),) -> k ∉ ("arch", "os"), tags)))
+        catch
+            join(sort!(["$(k)=$(v)" for (k, v) in tags]), ",")
+        end
+        ComparedPlatform(tags, shown)
+    end
+end
+
+# The platforms of the builds in a `JLL.toml`, which BinaryBuilder2 writes
+jll_toml_platforms(jll_toml::AbstractDict) =
+    [ComparedPlatform(build["platform"]) for build in get(jll_toml, "builds", [])]
+
+function registered_versions(jll)
+    versions = VersionNumber[]
+    for reg in Pkg.Registry.reachable_registries()
+        for uuid in Pkg.Registry.uuids_from_name(reg, jll)
+            pkg = reg[uuid]
+            # The registry became an argument in Julia v1.13
+            info = hasmethod(Pkg.Registry.registry_info, Tuple{typeof(reg),typeof(pkg)}) ?
+                   Pkg.Registry.registry_info(reg, pkg) : Pkg.Registry.registry_info(pkg)
+            append!(versions, [v for (v, vinfo) in info.version_info if !vinfo.yanked])
+        end
+    end
+    return versions
+end
+
+# The release that `version` follows: the highest registered one that is not above it,
+# whatever its build number.  A rebuild of a registered version follows that version.
+function previous_version(versions, version::VersionNumber)
+    candidates = filter(v -> Base.thispatch(v) <= Base.thispatch(version), versions)
+    return isempty(candidates) ? nothing : maximum(candidates)
+end
+
+function fetch_toml(url)
+    return try
+        TOML.parse(String(take!(Downloads.download(url, IOBuffer()))))
+    catch
+        nothing
+    end
+end
+
+# The platforms of release `version` of `name`, and the file that lists them.
+# BinaryBuilder2's JLLs list all sorts of artifacts in their `Artifacts.toml`, but have a
+# `JLL.toml` with one build per platform.
+function released_platforms(name, version; fetch = fetch_toml)
+    tag = "$(name)-v$(version)"
+    raw = "https://raw.githubusercontent.com/JuliaBinaryWrappers/$(name)_jll.jl/$(replace(tag, "+" => "%2B"))"
+    jll_toml = fetch("$(raw)/JLL.toml")
+    jll_toml === nothing || return jll_toml_platforms(jll_toml), "JLL.toml"
+    artifacts = fetch("$(raw)/Artifacts.toml")
+    artifacts === nothing || return artifacts_toml_platforms(artifacts, name), "Artifacts.toml"
+    return nothing, nothing
+end
+
+"""
+    platform_diff(name, version, platforms; versions, fetch)
+
+Compare `platforms`, the triplets that a build of version `version` of the JLL `name`
+provides, with the platforms of its previous release.  Returns a `Dict` with
+
+* `jll` and `version`: what is being built
+* `platforms`: the platforms it provides
+* `previous`: the `version`, `tag` and `source` (the file that lists the platforms) of the
+  release it was compared with, or `nothing` if there was no comparison
+* `added`, `removed`: the platforms that only this build, or only that release, provides
+* `same`: whether there are none of those, or `nothing` if there was no comparison
+* `reason`: why there was no comparison, otherwise empty
+"""
+function platform_diff(name, version::VersionNumber, platforms;
+                       versions = registered_versions("$(name)_jll"), fetch = fetch_toml)
+    built = unique(p -> p.key, ComparedPlatform.(platforms))
+    result = Dict{String,Any}(
+        "jll" => "$(name)_jll", "version" => string(version),
+        "platforms" => sort!([p.name for p in built]),
+        "previous" => nothing, "added" => String[], "removed" => String[],
+        "same" => nothing, "reason" => "",
+    )
+    previous = previous_version(versions, version)
+    if previous === nothing
+        result["reason"] = isempty(versions) ? "$(name)_jll has not been registered yet" :
+                           "$(name)_jll has no registered version up to $(version)"
+        return result
+    end
+    released, source = released_platforms(name, previous; fetch)
+    if released === nothing || isempty(released)
+        result["reason"] = "cannot read the platforms of $(name)-v$(previous)"
+        return result
+    end
+    result["previous"] = Dict{String,Any}(
+        "version" => string(previous), "tag" => "$(name)-v$(previous)", "source" => source,
+    )
+    built_keys, released_keys = Set(p.key for p in built), Set(p.key for p in released)
+    result["added"] = sort!([p.name for p in built if p.key ∉ released_keys])
+    result["removed"] = sort!(unique!([p.name for p in released if p.key ∉ built_keys]))
+    result["same"] = isempty(result["added"]) && isempty(result["removed"])
+    return result
+end
+
+# Like `platform_diff()`, but a failure becomes the `reason`
+function try_platform_diff(name, version, platforms; kwargs...)
+    return try
+        platform_diff(name, VersionNumber(version), platforms; kwargs...)
+    catch err
+        @error "Could not compare the platforms of $(name)" exception=(err, catch_backtrace())
+        Dict{String,Any}(
+            "jll" => "$(name)_jll", "version" => string(version), "platforms" => sort(String.(platforms)),
+            "previous" => nothing, "added" => String[], "removed" => String[], "same" => nothing,
+            "reason" => "comparison failed: $(first(sprint(showerror, err), 200))",
+        )
+    end
+end
+
+# A minimal JSON writer, for the values above
+to_json(::Nothing) = "null"
+to_json(x::Bool) = string(x)
+to_json(x::AbstractString) = "\"" * escape_string(replace(x, r"[^\x20-\x7e]" => "?"), '"') * "\""
+to_json(x::AbstractVector) = "[" * join(to_json.(x), ", ") * "]"
+to_json(x::AbstractDict) =
+    "{" * join(["$(to_json(k)): $(to_json(x[k]))" for k in sort!(collect(keys(x)))], ", ") * "}"
+
+# Write the comparisons for the JLLs of `project` to `path`
+function write_platform_diff(path, project, diffs)
+    write(path, to_json(Dict{String,Any}("project" => project, "jlls" => diffs)), "\n")
+end
+
+# What to tell a human about a comparison: nothing if the platforms are the same
+function platform_diff_message(project, diff)
+    diff["same"] === false || return nothing
+    list(platforms) = join(("`$(p)`" for p in platforms), ", ")
+    previous = diff["previous"]["tag"]
+    lines = ["**$(project)**: `$(diff["jll"])` v$(diff["version"]) does not provide the same platforms as `$(previous)`."]
+    isempty(diff["removed"]) || push!(lines, "- no longer provided: $(list(diff["removed"]))")
+    isempty(diff["added"]) || push!(lines, "- newly provided: $(list(diff["added"]))")
+    return join(lines, "\n") * "\n\n"
+end
+platform_diff_style(diff) = isempty(diff["removed"]) ? "info" : "warning"

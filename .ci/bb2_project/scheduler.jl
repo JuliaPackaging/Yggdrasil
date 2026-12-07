@@ -105,6 +105,9 @@ for (_, package_result) in meta.packagings
         "version" => string(package_result.config.version),
         "package_hash" => spec_hash(package_result.config),
         "julia_compat" => package_result.config.julia_compat,
+        # The platforms that the JLL will have artifacts for, compared with those of its
+        # previous release by `bb2_platform_diff()` in `.buildkite/generator.jl`
+        "platforms" => sort!(unique!([triplet(er.config.platform) for er in extractions])),
         "load_check" => any(er -> loadable_on_load_check_agent(er.config.platform), extractions),
         "dependencies" => package_deps,
     ))
