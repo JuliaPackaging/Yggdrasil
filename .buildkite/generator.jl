@@ -88,7 +88,7 @@ function bb1_build_steps!(group_steps, project)
         platforms_path = "$(YGGDRASIL_BASE)/$(project_basename).platforms.list"
         julia(`$(bb1_julia_project)/generate_platforms.jl "$(json_path)" $(platforms_path)`)
 
-        bb1_platform_diff(project, project_basename, json_path)
+        IS_PR && bb1_platform_diff(project, project_basename, json_path)
 
         if project in REUSE_TARBALLS && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
             println("[$(project)] Determining which tarballs can be reused...")
@@ -137,7 +137,7 @@ function bb1_build_steps!(group_steps, project)
     end
 end
 
-# Compare the platforms that `project` provides with those of the previous release of its
+# On pull requests, compare the platforms that `project` provides with those of the previous release of its
 # JLL (see `.ci/platform_diff.jl`), into `<project>.platform-diff.json`, which the launcher
 # uploads.  A difference is annotated on the build.  Platforms that a release which is not
 # breaking drops are an error: the builds are still launched, but this job fails in the
@@ -189,7 +189,7 @@ function bb2_build_steps!(group_steps, projects)
     io = IOBuffer()
     julia(`$(bb2_julia_project)/scheduler.jl $(projects)`; julia_project=bb2_julia_project, stdout=io)
     groups = YAML.load(String(take!(io)))
-    bb2_platform_diff(groups)
+    IS_PR && bb2_platform_diff(groups)
 
     # We will create one group per project, holding that project's builds
     build_steps = Dict{String,Vector{BB2BuildStep}}()
@@ -359,7 +359,7 @@ if !isempty(group_steps)
 end
 
 # Fail only now, so that the builds run and show whether the remaining platforms work.
-# This is a check for pull requests: it does not gate the registration on `master`.
+# The comparison only runs on pull requests, so this never happens on `master`.
 if !isempty(PLATFORM_ERRORS)
     if contains(COMMIT_MSG, PLATFORM_DIFF_COOKIE)
         @warn("Platforms were dropped without a breaking release, as the commit message allows", PLATFORM_ERRORS)

@@ -67,7 +67,7 @@ in the trusted registration job.
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
   none, e.g. one for Windows only, gets no load-check steps at all.
-* **Platform comparison:** for each project, the platforms that the build
+* **Platform comparison:** on pull requests, for each project, the platforms that the build
   provides are compared with those of the JLL's previous release, the highest
   registered version that is not above the one being built (see
   [`.ci/platform_diff.jl`](../.ci/platform_diff.jl)).  What the build provides
@@ -91,8 +91,9 @@ in the trusted registration job.
   true`), unless the release is breaking with respect to the previous one
   (`"breaking": true`: a new major version, a new minor version of v0.x, or a
   new patch version of v0.0.x): the builds are launched all the same, but the
-  job that launched them fails.  `[drop platforms]` in the commit message
-  allows it regardless.
+  job that launched them fails.  `[drop platforms]` in the message of the pull
+  request's last commit allows it regardless.  Builds of `master` don't compare
+  anything.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.
