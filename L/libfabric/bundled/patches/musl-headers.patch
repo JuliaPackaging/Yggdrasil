@@ -1,0 +1,39 @@
+Include <signal.h> where sigaction and kill are used, and drop the unused
+<fstab.h>, which musl does not have
+
+diff --git a/prov/hook/monitor/src/hook_monitor.c b/prov/hook/monitor/src/hook_monitor.c
+index efded2a..60e5f5b 100644
+--- a/prov/hook/monitor/src/hook_monitor.c
++++ b/prov/hook/monitor/src/hook_monitor.c
+@@ -50,7 +50,6 @@
+ #include <sys/mount.h>
+ #endif
+ 
+-#include <fstab.h>
+ #include <libgen.h>
+ 
+ struct monitor_environment mon_env = {
+diff --git a/prov/shm/src/smr_init.c b/prov/shm/src/smr_init.c
+index f3df3f4..b79f4c7 100644
+--- a/prov/shm/src/smr_init.c
++++ b/prov/shm/src/smr_init.c
+@@ -33,6 +33,7 @@
+ #include "smr.h"
+ #include "smr_dsa.h"
+ #include "ofi_prov.h"
++#include <signal.h>
+ #include <sys/statvfs.h>
+ 
+ struct sigaction *old_action = NULL;
+diff --git a/prov/sm2/src/sm2_coordination.c b/prov/sm2/src/sm2_coordination.c
+index d4aac29..ffac864 100644
+--- a/prov/sm2/src/sm2_coordination.c
++++ b/prov/sm2/src/sm2_coordination.c
+@@ -34,6 +34,7 @@
+ #include "sm2.h"
+ #include "sm2_atom.h"
+ #include <fcntl.h>
++#include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/mman.h>
