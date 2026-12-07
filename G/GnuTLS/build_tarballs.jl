@@ -7,23 +7,16 @@ version = v"3.8.14"
 sources = [
     ArchiveSource("https://www.gnupg.org/ftp/gcrypt/gnutls/v$(version.major).$(version.minor)/gnutls-$(version).tar.xz",
                   "7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a"),
-    DirectorySource("./bundled"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd $WORKSPACE/srcdir/gnutls-*/
 
-if [[ ${target} == *darwin* ]]; then
-    # Fix undefined reference to "_c_isdigit"
-    # See https://gitlab.com/gnutls/gnutls/-/issues/1033
-    atomic_patch -p1 ../patches/03-undo-libtasn1-cisdigit.patch
-
-    # We need to explicitly request a higher `-mmacosx-version-min` here, so that it doesn't
-    # complain about: `Symbol not found: ___isOSVersionAtLeast`
-    if [[ "${target}" == x86_64* ]]; then
-        export CFLAGS="-mmacosx-version-min=10.11"
-    fi
+# We need to explicitly request a higher `-mmacosx-version-min` here, so that it doesn't
+# complain about: `Symbol not found: ___isOSVersionAtLeast`
+if [[ ${target} == x86_64-apple-darwin* ]]; then
+    export CFLAGS="-mmacosx-version-min=10.11"
 fi
 
 if [[ ${target} == ${MACHTYPE} ]]; then
@@ -42,7 +35,6 @@ export GMP_CFLAGS="-I${includedir}"
     --prefix=${prefix} \
     --build=${MACHTYPE} \
     --host=${target} \
-    --with-included-libtasn1 \
     --with-included-unistring \
     "${FLAGS[@]}"
 
@@ -66,6 +58,8 @@ dependencies = [
     Dependency("GMP_jll", v"6.2.1"),
     Dependency("Nettle_jll"; compat="3.10.1"),
     Dependency("P11Kit_jll"; compat="0.25.10"),
+    # The bundled minitasn1 is no longer shipped; 4.21 fixes CVE-2025-13151.
+    Dependency("libtasn1_jll"; compat="4.21.0"),
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
