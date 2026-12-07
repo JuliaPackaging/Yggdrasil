@@ -46,6 +46,8 @@ cmake -B build -S . -GNinja \
     -DCLAM_SOURCE_DIR=${WORKSPACE}/srcdir/clam \
     -DCRAB_ROOT=${WORKSPACE}/srcdir/crab \
     -DWITH_CLAM=ON
+# Crab's domain templates peak at ~2 GB RAM per TU; throttle ClamAnalysis to avoid OOM.
+ninja -C build -j $(( nproc > 2 ? 2 : nproc )) ClamAnalysis
 ninja -C build -j ${nproc} install
 
 rm -rf "${prefix}/share/seahorn/test" "${prefix}/README.md"
