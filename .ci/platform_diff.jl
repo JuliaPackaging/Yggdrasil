@@ -18,8 +18,12 @@ using Downloads, Pkg, TOML
 using Base.BinaryPlatforms
 
 # Tags that don't tell platforms apart for this purpose.  BinaryBuilder2 records the OS
-# version it built against (`aarch64-apple-darwin20`), BinaryBuilder doesn't.
-const PLATFORM_DIFF_IGNORED_TAGS = ("os_version",)
+# version it built against (`aarch64-apple-darwin20`), BinaryBuilder doesn't; the same
+# goes for the target of a cross-platform artifact, such as a compiler.
+const PLATFORM_DIFF_IGNORED_TAGS = ("os_version", "target_os_version")
+
+# The key of `AnyPlatform()`, whose artifact every platform can use
+const ANY_PLATFORM_KEY = "any"
 
 struct ComparedPlatform
     key::String      # identifies the platform
@@ -36,7 +40,7 @@ function ComparedPlatform(triplet::AbstractString)
     platform = try
         parse(Platform, triplet)
     catch
-        # E.g. `any`
+        # `any`, or something Julia doesn't know
         return ComparedPlatform(String(triplet), String(triplet))
     end
     return ComparedPlatform(tags(platform), String(triplet))
@@ -46,10 +50,12 @@ end
 function artifacts_toml_platforms(artifacts::AbstractDict, name)
     entries = get(artifacts, name, nothing)
     entries === nothing && return ComparedPlatform[]
-    entries isa AbstractVector || return [ComparedPlatform("any")]
+    entries isa AbstractVector || return [ComparedPlatform(ANY_PLATFORM_KEY)]
     return map(entries) do entry
         tags = Dict{String,String}(k => string(v) for (k, v) in entry
                                    if k ∉ ("git-tree-sha1", "download", "lazy"))
+        # An artifact for `AnyPlatform()` has no platform tags
+        isempty(tags) && return ComparedPlatform(ANY_PLATFORM_KEY)
         shown = try
             triplet(Platform(tags["arch"], tags["os"],
                              filter(((k, _),) -> k ∉ ("arch", "os"), tags)))
@@ -157,7 +163,11 @@ function platform_diff(name, version::VersionNumber, platforms;
     )
     built_keys, released_keys = Set(p.key for p in built), Set(p.key for p in released)
     result["added"] = sort!([p.name for p in built if p.key ∉ released_keys])
-    result["removed"] = sort!(unique!([p.name for p in released if p.key ∉ built_keys]))
+    # An artifact for `any` serves every platform the release had, e.g. when a header-only
+    # JLL stops building the same files once per platform
+    if ANY_PLATFORM_KEY ∉ built_keys
+        result["removed"] = sort!(unique!([p.name for p in released if p.key ∉ built_keys]))
+    end
     result["same"] = isempty(result["added"]) && isempty(result["removed"])
     result["breaking"] = is_breaking(previous, version)
     result["error"] = !isempty(result["removed"]) && !result["breaking"]

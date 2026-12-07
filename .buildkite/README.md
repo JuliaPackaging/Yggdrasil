@@ -75,7 +75,7 @@ in the trusted registration job.
   `meta.json` of a BinaryBuilder project, the packaged extractions that
   `scheduler.jl` reports for a BinaryBuilder2 one.  What the release provides
   comes from its `JLL.toml`, or from its `Artifacts.toml` if BinaryBuilder
-  built it; OS versions are ignored, as only BinaryBuilder2 records them.  The
+  built it; OS versions, also those of a cross-platform artifact's target, are ignored, as only BinaryBuilder2 records them, and a build for `any` platform drops none.  The
   result is uploaded as the artifact `<project>.platform-diff.json`, e.g.
 
   ```json
