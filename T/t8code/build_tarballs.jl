@@ -8,10 +8,10 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "t8code"
-version = v"4.0.11"
-commit_hash = "fb60a9b09b1322999a77954b14ef1cd364a479b3"
+version = v"4.0.12"
+commit_hash = "b8cd04c03d46631c57100eb8b01c328e540d8b13"
 
-sources = [GitSource("https://github.com/DLR-AMR/t8code", commit_hash),
+sources = [GitSource("https://github.com/DLR-AMR/t8code", commit_hash; tag="v4.0.0-26.12"),
            DirectorySource("./bundled")]
 
 script = raw"""
