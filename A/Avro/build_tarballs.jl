@@ -17,6 +17,7 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/avro/lang/c/
 atomic_patch -p3 ${WORKSPACE}/srcdir/patches/avro-windows.patch
+atomic_patch -p3 ${WORKSPACE}/srcdir/patches/avro-examples.patch
 cmake -B build \
       -DCMAKE_INSTALL_PREFIX=${prefix} \
       -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
@@ -33,6 +34,9 @@ rm ${prefix}/lib/libavro.a
 # These are the platforms we will build for by default, unless further
 # platforms are passed in on the command line
 platforms = supported_platforms()
+# On riscv64 configure finds no jansson in the prefix at this Jansson_jll bound and
+# stops with "libjansson >=2.3 not found"; lift once the bound is a release that ships riscv64
+filter!(p -> arch(p) != "riscv64", platforms)
 
 # The products that we will ensure are always built
 products = [
