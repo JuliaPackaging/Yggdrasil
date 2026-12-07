@@ -63,7 +63,7 @@ sources, script = require_macos_sdk("11.0", sources, script)
 # 64-bit Unix platforms with C++11 string ABI (excluding riscv64 and aarch64-freebsd
 # which are not built by z3_jll).
 platforms = expand_cxxstring_abis(supported_platforms())
-filter!(p -> cxxstring_abi(p) != "cxx03", platforms)
+filter!(p -> cxxstring_abi(p) == "cxx11", platforms)
 filter!(p -> !Sys.iswindows(p), platforms)
 filter!(p -> nbits(p) == 64, platforms)
 filter!(p -> arch(p) != "riscv64", platforms)
