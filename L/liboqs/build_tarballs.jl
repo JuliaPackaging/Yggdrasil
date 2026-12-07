@@ -6,7 +6,8 @@ version = v"0.16.0"
 sources = [
     GitSource(
         "https://github.com/open-quantum-safe/liboqs.git",
-        "5a1a854b0dc9f2141bdc771c555ee60c37950183",  # tag 0.16.0
+        "5a1a854b0dc9f2141bdc771c555ee60c37950183";
+        tag = "$(version)",
     ),
 ]
 
@@ -17,7 +18,7 @@ install_license LICENSE.txt
 # The project’s helper CMake files inject -march/-mcpu/-mtune. In cross builds these
 # override the CPU/ABI chosen by the toolchain and can select unsupported ISAs or break
 # assembly. The cross toolchain should be the sole source of ISA/ABI flags, so strip them.
-LC_ALL=C sed -i.bak -E 's/-march=[^" )]+//g; s/-mcpu=[^" )]+//g; s/-mtune=[^" )]+//g' .CMake/*.cmake cmake/*.cmake 2>/dev/null || true
+LC_ALL=C sed -i -E 's/-march=[^" )]+//g; s/-mcpu=[^" )]+//g; s/-mtune=[^" )]+//g' .CMake/*.cmake
 
 EXTRA_FLAGS=()
 if [[ ${target} == *arm-linux* ]]; then
