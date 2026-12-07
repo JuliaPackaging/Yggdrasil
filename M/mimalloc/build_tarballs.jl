@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "mimalloc"
-version = v"3.5.3"
+version = v"3.7.2"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/microsoft/mimalloc.git",
-              "d4881d338125e1cb7c47ba4cfb398d6f7c0c8d45";
+              "d152301e379fd5040408a9a1f60b4b0db9811ab4";
               tag="v$(version)"),
 ]
 
@@ -16,7 +16,7 @@ sources = [
 script = raw"""
 if [[ "${target}" == *-linux-musl* ]]; then
     # Musl doesn't support init-exec TLS
-    CMAKE_FLAGS=(-DMI_LOCAL_DYNAMIC_TLS=ON)
+    CMAKE_FLAGS=(-DMI_TLS_MODEL=LOCAL_DYNAMIC)
 fi
 
 CMAKE_FLAGS+=(-DMI_NO_OPT_ARCH=ON) # who doesn't love a double negative
