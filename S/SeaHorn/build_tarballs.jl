@@ -18,7 +18,7 @@ sources = [
     GitSource("https://github.com/rayegun/llvm-seahorn.git",
               "b2128359418510dc361a58a5fee59021155456cf"),
     GitSource("https://github.com/rayegun/sea-dsa.git",
-              "5982e6aa6deba53de6e1036820d1d6a9312e1f80"),
+              "6c7bc8b7f15878f915887488295e70ae4822e319"),
     GitSource("https://github.com/rayegun/clam.git",
               "f25267debba4d38e6f18adfd57c082890fbb878c"),
     GitSource("https://github.com/seahorn/crab.git",
