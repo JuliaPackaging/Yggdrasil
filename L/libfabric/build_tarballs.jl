@@ -12,12 +12,17 @@ script = raw"""
 cd ${WORKSPACE}/srcdir/libfabric
 
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/lpp-struct-iovec.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/o-tmpfile.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/musl-headers.patch
 
 args=(--with-dlopen)
 if [[ ${target} == *freebsd* ]]; then
     # verbs on FreeBSD requires the Linux kernel header files
     # (Maybe a cross-compiling bug?)
     args+=(--enable-verbs=no)
+    # The lpp provider and the monitor hook need Linux kernel headers and
+    # filesystem magic numbers, which configure does not check for
+    args+=(--enable-lpp=no --enable-monitor=no)
 fi
 
 ./autogen.sh
