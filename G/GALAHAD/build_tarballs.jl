@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "GALAHAD"
-version = v"5.5.2"
+version = v"5.5.5"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/ralna/GALAHAD.git", "e5b15008643f85144e940676f278035441a58f13")
+    GitSource("https://github.com/ralna/GALAHAD.git", "1b489d0e723bdea27f480058dbcfd090c078057e")
 ]
 
 # Bash recipe for building across all platforms
@@ -160,10 +160,6 @@ products = [
     ExecutableProduct("runbqpb_qplib_double", :runbqpb_qplib_double),
     ExecutableProduct("runbqpb_sif_single", :runbqpb_sif_single),
     ExecutableProduct("runbqpb_sif_double", :runbqpb_sif_double),
-    ExecutableProduct("runccqp_qplib_single", :runccqp_qplib_single),
-    ExecutableProduct("runccqp_qplib_double", :runccqp_qplib_double),
-    ExecutableProduct("runccqp_sif_single", :runccqp_sif_single),
-    ExecutableProduct("runccqp_sif_double", :runccqp_sif_double),
     ExecutableProduct("runcdqp_qplib_single", :runcdqp_qplib_single),
     ExecutableProduct("runcdqp_qplib_double", :runcdqp_qplib_double),
     ExecutableProduct("runcdqp_sif_single", :runcdqp_sif_single),
