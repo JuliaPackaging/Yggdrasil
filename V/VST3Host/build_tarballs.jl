@@ -9,11 +9,11 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 # (https://github.com/SciML/AudioPlugins.jl), exposing scalar-double singleton
 # and instance hosting plus the `ap_live_*` ABI against static libraries from vst3sdk_jll.
 name = "VST3Host"
-version = v"1.8.2"
+version = v"1.9.0"
 
 sources = [
     GitSource("https://github.com/SciML/AudioPlugins.jl.git",
-              "bea381ef2584fc6e31d04cf16b63e18ff1d769df"; tag="v$(version)"),
+              "24384e84d4a700d24e79a5410792e45714a0d25f"; tag="v$(version)"),
 ]
 
 script = raw"""
