@@ -55,7 +55,6 @@ filter!(p -> Sys.isapple(p) && arch(p) == "aarch64", platforms)
 products = [
     # A PJRT plugin is loaded by XLA from its path, so the JLL must not load it itself.
     LibraryProduct("libpjrt_plugin_mps", :libpjrt_plugin_mps; dont_dlopen=true),
-    FileProduct("lib/mlx.metallib", :mlx_metallib),
 ]
 
 dependencies = Dependency[]
