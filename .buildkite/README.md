@@ -82,13 +82,17 @@ in the trusted registration job.
   {"project": "A/Avro", "jlls": [{"jll": "Avro_jll", "version": "1.11.5",
     "previous": {"version": "1.11.3+0", "tag": "Avro-v1.11.3+0", "source": "Artifacts.toml"},
     "platforms": ["aarch64-apple-darwin", "..."], "added": ["aarch64-unknown-freebsd"],
-    "removed": [], "same": false, "reason": ""}]}
+    "removed": [], "same": false, "breaking": false, "error": false, "reason": ""}]}
   ```
 
   `previous` and `same` are `null`, and `reason` says why, when there is
   nothing to compare with, e.g. for a new JLL.  A difference is also annotated
-  on the build, as a warning if platforms were dropped.  It never fails the
-  build: adding a platform is fine, and dropping one may be deliberate.
+  on the build.  Adding a platform is fine.  Dropping one is an error (`"error":
+  true`), unless the release is breaking with respect to the previous one
+  (`"breaking": true`: a new major version, a new minor version of v0.x, or a
+  new patch version of v0.0.x): the builds are launched all the same, but the
+  job that launched them fails.  `[drop platforms]` in the commit message
+  allows it regardless.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.

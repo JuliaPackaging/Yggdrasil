@@ -139,8 +139,10 @@ end
 
 # Compare the platforms that `project` provides with those of the previous release of its
 # JLL (see `.ci/platform_diff.jl`), into `<project>.platform-diff.json`, which the launcher
-# uploads.  A difference is annotated on the build, but never fails it, and neither does a
-# failure to compare.
+# uploads.  A difference is annotated on the build.  Platforms that a release which is not
+# breaking drops are an error: the builds are still launched, but this job fails in the
+# end, see `PLATFORM_ERRORS`.  A failure to compare is not an error.
+const PLATFORM_ERRORS = String[]
 function bb1_platform_diff(project, project_basename, json_path)
     diff_path = "$(YGGDRASIL_BASE)/$(project_basename).platform-diff.json"
     try
@@ -148,6 +150,7 @@ function bb1_platform_diff(project, project_basename, json_path)
         julia(`$(bb1_julia_project)/platform_diff.jl $(project) $(json_path) $(diff_path)`; stdout=io)
         style, message = split(String(take!(io)) * "\n", "\n"; limit=2)
         isempty(strip(message)) || annotate(message; style, context="platforms")
+        style == "error" && push!(PLATFORM_ERRORS, project)
     catch err
         @error("Could not compare the platforms with the previous release", project, err)
     end
@@ -169,6 +172,7 @@ function bb2_platform_diff(groups)
                 for diff in diffs
                     message = platform_diff_message(project, diff)
                     message === nothing || annotate(message; style=platform_diff_style(diff), context="platforms")
+                    diff["error"] && push!(PLATFORM_ERRORS, project)
                 end
             end
             if !DEBUG && !isempty(readdir(dir))
@@ -352,4 +356,15 @@ build_steps!(group_steps, bb1_projects, bb2_projects)
 # Only upload the pipieline if we actually have something to upload
 if !isempty(group_steps)
     upload_pipeline(Dict(:steps => group_steps))
+end
+
+# Fail only now, so that the builds run and show whether the remaining platforms work.
+# This is a check for pull requests: it does not gate the registration on `master`.
+if !isempty(PLATFORM_ERRORS)
+    if contains(COMMIT_MSG, PLATFORM_DIFF_COOKIE)
+        @warn("Platforms were dropped without a breaking release, as the commit message allows", PLATFORM_ERRORS)
+    else
+        @error("Platforms were dropped without a breaking release", PLATFORM_ERRORS)
+        exit(1)
+    end
 end

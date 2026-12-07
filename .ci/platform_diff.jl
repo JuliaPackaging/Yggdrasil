@@ -6,8 +6,10 @@
 # provides, as BinaryBuilder evaluated them, against those of the release that it follows,
 # the highest registered version that is not above the one being built.
 #
-# The outcome is reported, not judged: adding a platform is fine, and dropping one may be
-# deliberate.  Nothing here fails a build.
+# Adding a platform is fine.  Dropping one breaks whoever uses the JLL there, so it is an
+# error unless the version being built is a breaking release with respect to the previous
+# one, as Pkg understands compatibility: a new major version, a new minor version of
+# v0.x, or a new patch version of v0.0.x.
 #
 # This file only uses standard libraries, so that both BinaryBuilder environments and
 # `.buildkite/generator.jl` can include it.
@@ -83,6 +85,15 @@ function previous_version(versions, version::VersionNumber)
     return isempty(candidates) ? nothing : maximum(candidates)
 end
 
+# Whether Pkg treats `version` as incompatible with `previous` by default
+function is_breaking(previous::VersionNumber, version::VersionNumber)
+    previous.major != version.major && return true
+    previous.major != 0 && return false
+    previous.minor != version.minor && return true
+    previous.minor != 0 && return false
+    return previous.patch != version.patch
+end
+
 function fetch_toml(url)
     return try
         TOML.parse(String(take!(Downloads.download(url, IOBuffer()))))
@@ -116,6 +127,9 @@ provides, with the platforms of its previous release.  Returns a `Dict` with
   release it was compared with, or `nothing` if there was no comparison
 * `added`, `removed`: the platforms that only this build, or only that release, provides
 * `same`: whether there are none of those, or `nothing` if there was no comparison
+* `breaking`: whether this is a breaking release with respect to `previous` (see
+  `is_breaking()`), or `nothing` if there was no comparison
+* `error`: whether platforms were removed in a release that is not breaking
 * `reason`: why there was no comparison, otherwise empty
 """
 function platform_diff(name, version::VersionNumber, platforms;
@@ -125,7 +139,7 @@ function platform_diff(name, version::VersionNumber, platforms;
         "jll" => "$(name)_jll", "version" => string(version),
         "platforms" => sort!([p.name for p in built]),
         "previous" => nothing, "added" => String[], "removed" => String[],
-        "same" => nothing, "reason" => "",
+        "same" => nothing, "breaking" => nothing, "error" => false, "reason" => "",
     )
     previous = previous_version(versions, version)
     if previous === nothing
@@ -145,6 +159,8 @@ function platform_diff(name, version::VersionNumber, platforms;
     result["added"] = sort!([p.name for p in built if p.key ∉ released_keys])
     result["removed"] = sort!(unique!([p.name for p in released if p.key ∉ built_keys]))
     result["same"] = isempty(result["added"]) && isempty(result["removed"])
+    result["breaking"] = is_breaking(previous, version)
+    result["error"] = !isempty(result["removed"]) && !result["breaking"]
     return result
 end
 
@@ -157,6 +173,7 @@ function try_platform_diff(name, version, platforms; kwargs...)
         Dict{String,Any}(
             "jll" => "$(name)_jll", "version" => string(version), "platforms" => sort(String.(platforms)),
             "previous" => nothing, "added" => String[], "removed" => String[], "same" => nothing,
+            "breaking" => nothing, "error" => false,
             "reason" => "comparison failed: $(first(sprint(showerror, err), 200))",
         )
     end
@@ -183,6 +200,15 @@ function platform_diff_message(project, diff)
     lines = ["**$(project)**: `$(diff["jll"])` v$(diff["version"]) does not provide the same platforms as `$(previous)`."]
     isempty(diff["removed"]) || push!(lines, "- no longer provided: $(list(diff["removed"]))")
     isempty(diff["added"]) || push!(lines, "- newly provided: $(list(diff["added"]))")
+    if diff["error"]
+        push!(lines, "", "Dropping platforms needs a breaking release, which v$(diff["version"]) is not " *
+                         "with respect to v$(diff["previous"]["version"]).  Keep the platforms, bump the " *
+                         "version accordingly, or put `$(PLATFORM_DIFF_COOKIE)` into the commit message " *
+                         "if they must go regardless.")
+    end
     return join(lines, "\n") * "\n\n"
 end
-platform_diff_style(diff) = isempty(diff["removed"]) ? "info" : "warning"
+platform_diff_style(diff) = diff["error"] ? "error" : isempty(diff["removed"]) ? "info" : "warning"
+
+# In the commit message, this lets a release that is not breaking drop platforms
+const PLATFORM_DIFF_COOKIE = "[drop platforms]"
