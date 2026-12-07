@@ -39,6 +39,8 @@ cmake -B build -S . -GNinja \
     -DCRAB_ROOT=${WORKSPACE}/srcdir/crab \
     -DGMP_LIB=${libdir}/libgmp.${dlext} \
     -DCLAM_INCLUDE_TESTS=OFF
+# Crab's domain templates peak at ~2 GB RAM per TU; throttle ClamAnalysis to avoid OOM.
+ninja -C build -j $(( nproc > 2 ? 2 : nproc )) ClamAnalysis
 ninja -C build -j ${nproc} install
 
 # Do not bake BinaryBuilder's build-time sandbox path into `clam_config.py`.
