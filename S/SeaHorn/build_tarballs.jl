@@ -11,7 +11,7 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 name = "SeaHorn"
 version = v"15.0.0"
 llvm_versions = [v"23.1.4+1"]
-seahorn_commit = "b4bae4424acd6c1e88bc967902cda29ca61b603c"
+seahorn_commit = "96e7c664a8b7d726fa8935c9670c98f3c8ea5139"
 
 sources = [
     GitSource("https://github.com/rayegun/seahorn.git", seahorn_commit),
