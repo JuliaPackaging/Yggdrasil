@@ -1,12 +1,12 @@
 using BinaryBuilder
 
 name = "GnuTLS"
-version = v"3.8.13"
+version = v"3.8.14"
 
 # Collection of sources required to build GnuTLS
 sources = [
     ArchiveSource("https://www.gnupg.org/ftp/gcrypt/gnutls/v$(version.major).$(version.minor)/gnutls-$(version).tar.xz",
-                  "ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e"),
+                  "7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a"),
     DirectorySource("./bundled"),
 ]
 
