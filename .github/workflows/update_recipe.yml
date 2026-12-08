@@ -90,7 +90,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Applies the patch and pushes it.  This job runs nothing of the recipe's.
+  # Applies the patch and pushes it.  This job runs nothing of the recipe's, nor any tooling
+  # from `base`, which may be any commit: `propose.sh` comes from the workflow's own commit.
   propose:
     needs: prepare
     if: needs.prepare.outputs.status == 'proposed'
@@ -102,7 +103,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: tooling
+          sparse-checkout: .ci/Urdarbrunnr/bin
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           ref: ${{ inputs.base || github.sha }}
+          path: repo
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: update
@@ -115,4 +122,6 @@ jobs:
           OPEN_PR: ${{ inputs.open-pr }}
           CONTEXT: ${{ inputs.context }}
           COMMIT_TRAILER: ${{ inputs.commit-trailer }}
-        run: .ci/Urdarbrunnr/bin/propose.sh "$RUNNER_TEMP/update"
+        working-directory: repo
+        run: |
+          "$GITHUB_WORKSPACE/tooling/.ci/Urdarbrunnr/bin/propose.sh" "$RUNNER_TEMP/update"
