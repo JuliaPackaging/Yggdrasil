@@ -10,7 +10,8 @@ tzcode_version = "2026b"
 sources = [
     GitSource(
         "https://github.com/postgres/postgres.git",
-        "c0534eb02de050ac1035ad7b3ad7c3f02980f153",
+        "c0534eb02de050ac1035ad7b3ad7c3f02980f153";
+        tag="REL_$(version.major)_$(version.minor)",
     ),
     ArchiveSource(
         "https://data.iana.org/time-zones/releases/tzcode$tzcode_version.tar.gz",
