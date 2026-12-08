@@ -49,7 +49,7 @@ if [[ ${target} == *-apple-* ]]; then
     make -C src/include install
 
     # Delete static library
-    rm ${prefix}/lib/libpq.a
+    rm -v ${prefix}/lib/libpq.a
 
 else
     meson setup meson_build --prefix=$prefix \
@@ -68,25 +68,33 @@ else
     cd meson_build
     ninja -j${nproc}
 
-    # The meson build has no way to build only the client, and a full
-    # `ninja install` would ship the entire PostgreSQL server (`postgres`,
-    # `initdb`, contrib modules, ...). Install into a staging directory and
-    # copy out only libpq, matching what the `./configure` build above ships.
-    # DESTDIR keeps `${prefix}` (e.g. in `libpq.pc`) pointing at the real prefix.
+    # Meson can't build only the client, and `ninja install` would ship the
+    # whole server (`postgres`, `initdb`, contrib modules, ...), so stage the
+    # install and keep only what the `./configure` build above ships.
+    # DESTDIR keeps `${prefix}` in `libpq.pc` pointing at the real prefix.
     staging=${WORKSPACE}/staging
     DESTDIR=${staging} ninja install
     cd ../
 
-    # Headers: keep the whole tree, as `make -C src/include install` does,
-    # since some consumers (e.g. CMake's FindPostgreSQL) look for server headers
-    mkdir -p ${includedir}
-    cp -a ${staging}${includedir}/. ${includedir}/
-    # Shared library, its symlinks, and on Windows its import library
-    mkdir -p ${libdir}/pkgconfig
-    cp -av ${staging}${libdir}/libpq.${dlext}* ${libdir}/
-    cp -av ${staging}${libdir}/pkgconfig/libpq.pc ${libdir}/pkgconfig/
-    mkdir -p ${prefix}/share/postgresql
-    cp -av ${staging}${prefix}/share/postgresql/pg_service.conf.sample ${prefix}/share/postgresql/
+    # The whole tree, as `make -C src/include install` installs it: CMake's
+    # FindPostgreSQL before 3.20 requires the server header `catalog/pg_type.h`
+    mkdir -pv ${includedir}
+    cp -av ${staging}${includedir}/. ${includedir}/
+    if [[ ${target} == *-mingw* ]]; then
+        install -Dvm 755 ${staging}${libdir}/libpq.${dlext} ${libdir}/libpq.${dlext}
+        install -Dvm 644 ${staging}${libdir}/libpq.dll.a ${prefix}/lib/libpq.dll.a
+    else
+        mkdir -pv ${libdir}
+        cp -av ${staging}${libdir}/libpq.${dlext}* ${libdir}/
+    fi
+    # Meson installs pkg-config files in `libdata/pkgconfig` on FreeBSD
+    if [[ ${target} == *-freebsd* ]]; then
+        pcdir=${prefix}/libdata/pkgconfig
+    else
+        pcdir=${libdir}/pkgconfig
+    fi
+    install -Dvm 644 ${staging}${pcdir}/libpq.pc ${pcdir}/libpq.pc
+    install -Dvm 644 ${staging}${prefix}/share/postgresql/pg_service.conf.sample ${prefix}/share/postgresql/pg_service.conf.sample
 fi
 
 install_license COPYRIGHT
