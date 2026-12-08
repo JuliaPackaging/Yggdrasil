@@ -22,8 +22,9 @@ export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+${PKG_CONFIG_PATH}:}${prefix}/libdata/pkgconfig"
 
 if [[ "${target}" == aarch64-* ]]; then
-    # aws-lc-sys requires NEON and crypto extensions to assemble its aarch64 crypto routines.
-    export CFLAGS="${CFLAGS} -march=armv8-a+crypto"
+    # aws-lc-sys requires NEON and crypto extensions to assemble its aarch64 crypto routines
+    # (runtime-dispatched); scope via AWS_LC_SYS_CFLAGS so other C crates keep baseline CFLAGS.
+    export AWS_LC_SYS_CFLAGS="${CFLAGS} -march=armv8-a+crypto"
 fi
 
 # Cargo.toml declares rust-version = "1.98" without using 1.98-only features;
@@ -49,8 +50,8 @@ products = [
 dependencies = [
     # Cargo.lock pins zstd-sys against zstd 1.5.7.
     Dependency("Zstd_jll"; compat="1.5.7"),
-    # aws-lc-sys requires nasm on Windows.
-    HostBuildDependency("NASM_jll"; platforms=filter(Sys.iswindows, platforms)),
+    # aws-lc-sys requires nasm on Windows (HostBuildDependency filters against host, not target).
+    HostBuildDependency("NASM_jll"),
 ]
 
 # preferred_gcc_version=v"12.1.0": aws-lc-sys's generated aarch64-linux-gnu assembly uses
