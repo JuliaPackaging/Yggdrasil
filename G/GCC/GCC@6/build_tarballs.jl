@@ -60,3 +60,5 @@ build_tarballs(;
     # `GCC_jll` artifact built for a different target than the one requested.
     julia_compat = "1.10",
 )
+
+# Build trigger: 1
