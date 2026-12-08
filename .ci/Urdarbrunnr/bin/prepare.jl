@@ -1,8 +1,8 @@
 #!/usr/bin/env julia
-# Usage: julia --project=.ci/Urdarbrunnr .ci/Urdarbrunnr/bin/prepare.jl <recipe> <new-version> <output-directory>
+# Usage: julia --project=.ci/Urdarbrunnr .ci/Urdarbrunnr/bin/prepare.jl <recipe> <new-version> <output-directory> [<checkout>]
 #
-# Works out the update of a recipe of this checkout to a new upstream version, without
-# changing the checkout, and writes into the output directory
+# Works out the update of a recipe of the Yggdrasil checkout (by default, this one) to a
+# new upstream version, without changing the checkout, and writes into the output directory
 #
 #   result.json   {"status": "proposed", "name", "recipe", "old_version", "new_version"}, or
 #                 {"status": "declined", "reason"} for an update that needs a person
@@ -30,12 +30,12 @@ function report(level, headline, detail="")
 end
 
 function main(args)
-    if length(args) != 3
-        println(stderr, "usage: prepare.jl <recipe> <new-version> <output-directory>")
+    if !(3 <= length(args) <= 4)
+        println(stderr, "usage: prepare.jl <recipe> <new-version> <output-directory> [<checkout>]")
         return 1
     end
     name, version, out = args
-    root = dirname(dirname(dirname(@__DIR__)))
+    root = length(args) == 4 ? args[4] : dirname(dirname(dirname(@__DIR__)))
     what = "$name to $version"
     mkpath(out)
     result(fields) = open(io -> JSON.print(io, fields), joinpath(out, "result.json"), "w")

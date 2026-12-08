@@ -26,7 +26,8 @@ An upstream version as requested, which need not be a valid `VersionNumber`:
   recipe needs a version *string* to hold the remainder
 
 Declines strings that do not start with a number, like a commit hash or
-`RELEASE.2026-04-14`.
+`RELEASE.2026-04-14`, and pre-releases (`1.2.3-rc1`), which a recipe would
+package as the release itself.
 """
 struct RequestedVersion
     raw::String
@@ -43,6 +44,8 @@ function RequestedVersion(str::AbstractString)
     parts = [parse(BigInt, something(m.captures[i], "0")) for i in 1:3]
     all(<=(typemax(UInt32)), parts) ||
         decline("`$raw` has components too large for a recipe's version")
+    occursin(r"(?:^|[^a-z])(?:alpha|beta|rc|pre|dev)"i, m.captures[4]) &&
+        decline("`$raw` is a pre-release, which would be packaged as $(VersionNumber(parts...))")
     return RequestedVersion(raw, VersionNumber(parts...), isempty(m.captures[4]))
 end
 RequestedVersion(v::VersionNumber) = RequestedVersion(string(v))

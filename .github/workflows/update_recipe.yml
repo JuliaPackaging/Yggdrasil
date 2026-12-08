@@ -23,7 +23,7 @@ on:
         required: false
         type: string
       base:
-        description: "For automation: the commit to update the recipe at, instead of the dispatched ref's"
+        description: "For automation: the commit of master to update the recipe at, instead of its tip"
         required: false
         type: string
       open-pr:
@@ -37,14 +37,12 @@ on:
 
 permissions: {}
 
-# Updates of one recipe may share a branch, so they take turns
-concurrency:
-  group: update-recipe-${{ inputs.name }}
-  cancel-in-progress: false
-
 # A run succeeds when the update was proposed (or already is), and also when it was declined
 # as something that needs a person, which is reported as a warning on the run's summary.  A
 # failed run means that something here is broken.
+#
+# Both jobs take Urdarbrunnr from the workflow's own commit (`tooling`) and the recipes from
+# the commit of master that `base.sh` picks (`repo`).
 jobs:
   # Evaluates the recipe, which is arbitrary code, and downloads its new sources: this job
   # has no credentials, and only hands a patch to the next one.
@@ -55,10 +53,24 @@ jobs:
       contents: read
     outputs:
       status: ${{ steps.result.outputs.status }}
+      base: ${{ steps.base.outputs.sha }}
+      branch: ${{ steps.result.outputs.branch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.base || github.sha }}
+          path: tooling
+          sparse-checkout: .ci/Urdarbrunnr
+          persist-credentials: false
+      - name: Pick the commit
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ inputs.base }}
+        run: echo "sha=$(tooling/.ci/Urdarbrunnr/bin/base.sh "$BASE")" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: repo
           persist-credentials: false
       - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3.0.3
         with:
@@ -69,20 +81,27 @@ jobs:
           cache-registries: "true"
           cache-compiled: "true"
       - name: Instantiate
-        run: julia --project=.ci/Urdarbrunnr --color=yes -e 'using Pkg; Pkg.instantiate()'
+        run: julia --project=tooling/.ci/Urdarbrunnr --color=yes -e 'using Pkg; Pkg.instantiate()'
       - name: Work out the update
         env:
           RECIPE_NAME: ${{ inputs.name }}
           NEW_VERSION: ${{ inputs.version }}
-        run: julia --project=.ci/Urdarbrunnr --color=yes .ci/Urdarbrunnr/bin/prepare.jl "$RECIPE_NAME" "$NEW_VERSION" "$RUNNER_TEMP/update"
+        run: julia --project=tooling/.ci/Urdarbrunnr --color=yes tooling/.ci/Urdarbrunnr/bin/prepare.jl "$RECIPE_NAME" "$NEW_VERSION" "$RUNNER_TEMP/update" repo
       - name: Read the outcome
         id: result
+        env:
+          BRANCH: ${{ inputs.branch }}
         run: |
           status="$(jq -er '.status | strings' "$RUNNER_TEMP/update/result.json")"
           case "$status" in
             proposed|declined) echo "status=$status" >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::Unexpected outcome"; exit 1 ;;
           esac
+          # Names the concurrency group of `propose`: the branch it will push to, as
+          # `propose.sh` names it, which `propose.sh` checks itself
+          recipe="$(jq -r '.recipe | strings' "$RUNNER_TEMP/update/result.json" | tr -cd 'A-Za-z0-9@+._/-')"
+          branch="${BRANCH:-urdarbrunnr/$(basename "${recipe:-none}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g')}"
+          echo "branch=${branch//$'\n'/}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: update
@@ -90,8 +109,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Applies the patch and pushes it.  This job runs nothing of the recipe's, nor any tooling
-  # from `base`, which may be any commit: `propose.sh` comes from the workflow's own commit.
+  # Applies the patch and pushes it.  This job runs nothing of the recipe's, and trusts
+  # nothing that `prepare` hands it.
   propose:
     needs: prepare
     if: needs.prepare.outputs.status == 'proposed'
@@ -100,15 +119,25 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    # Updates to one branch take turns
+    concurrency:
+      group: update-recipe-${{ needs.prepare.outputs.branch }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tooling
           sparse-checkout: .ci/Urdarbrunnr/bin
           persist-credentials: false
+      - name: Check the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.prepare.outputs.base }}
+        run: |
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$(tooling/.ci/Urdarbrunnr/bin/base.sh "$BASE")" == "$BASE" ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.base || github.sha }}
+          ref: ${{ needs.prepare.outputs.base }}
           path: repo
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -117,6 +146,7 @@ jobs:
       - name: Propose the update
         env:
           GH_TOKEN: ${{ github.token }}
+          RECIPE_REQUEST: ${{ inputs.name }}
           VERSION: ${{ inputs.version }}
           BRANCH: ${{ inputs.branch }}
           OPEN_PR: ${{ inputs.open-pr }}

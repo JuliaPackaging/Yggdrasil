@@ -6,14 +6,17 @@
 #   propose.sh <directory with result.json and update.patch>
 #
 # The directory was produced by evaluating a recipe, so nothing in it is trusted: the patch
-# may only change the one `build_tarballs.jl` that the result names, and no text from it
-# reaches a shell or a commit unchecked.  Run this in a clean checkout of the commit that
-# `prepare.jl` ran on, with credentials that may push here.
+# may only change the `build_tarballs.jl` of the recipe that was asked for, its version must
+# be the one that was asked for, and no text from it reaches a shell or a commit unchecked.
+# Run this in a clean checkout of the commit that `prepare.jl` ran on, with credentials that
+# may push here.
 #
 # Environment:
+#   RECIPE_REQUEST  the recipe as it was asked for: a name (Zstd) or directory (Z/Zstd) (required)
 #   VERSION         the requested version, as upstream writes it (required)
 #   BRANCH          the branch to push to; it must not exist yet.  By default the recipe's
-#                   own `urdarbrunnr/<recipe>` branch, which is overwritten.
+#                   own `urdarbrunnr/<recipe>` branch, which is overwritten by a newer
+#                   update, but never by an older one or over anyone else's commits.
 #   OPEN_PR         `false` to only push the branch (default: `true`)
 #   CONTEXT         a reference to note in the pull request's body, e.g. an issue's URL
 #   COMMIT_TRAILER  a `Key: value` trailer to add to the commit message
@@ -34,12 +37,32 @@ field() { jq -er --arg key "$1" '.[$key] | strings' "${RESULT}"; }
 NAME="$(field name)"
 RECIPE="$(field recipe)"
 OLD_VERSION="$(field old_version)"
+NEW_VERSION="$(field new_version)"
 
 [[ "${NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*$ ]] || die "Unexpected recipe name"
 [[ "${RECIPE}" =~ ^[A-Za-z0-9][A-Za-z0-9@+._-]*(/[A-Za-z0-9][A-Za-z0-9@+._-]*){1,2}$ ]] || die "Unexpected recipe directory"
 [[ "${OLD_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Unexpected current version"
 VERSION="${VERSION#[vV]}"
 [[ "${VERSION}" =~ ^[0-9][0-9A-Za-z.+_-]{0,63}$ ]] || die "Unexpected requested version"
+# The recipe's version is the requested one's leading major.minor.patch, as `prepare.jl` reads it
+[[ "${VERSION}" =~ ^([0-9]{1,10})(\.([0-9]{1,10}))?(\.([0-9]{1,10}))? ]] || die "Unexpected requested version"
+[[ "${NEW_VERSION}" == "$((10#${BASH_REMATCH[1]})).$((10#${BASH_REMATCH[3]:-0})).$((10#${BASH_REMATCH[5]:-0}))" ]] ||
+    die "The update is not to the requested version"
+
+# The recipe must be the one asked for, found the way `prepare.jl` finds it
+REQUESTED="$(sed -E 's#^[[:space:]/]+|[[:space:]/]+$##g' <<< "${RECIPE_REQUEST:?}")"
+if [[ "${REQUESTED}" == */* ]]; then
+    [[ "${RECIPE}" == "${REQUESTED}" ]] || die "The update is not to the requested recipe"
+else
+    REQUESTED="$(tr '[:upper:]' '[:lower:]' <<< "${REQUESTED}")"
+    REQUESTED="${REQUESTED%_jll}"
+    RECIPE_BASE="$(basename "${RECIPE}" | tr '[:upper:]' '[:lower:]')"
+    [[ "${RECIPE_BASE}" == "${REQUESTED}" || "${RECIPE_BASE}" == "${REQUESTED}@"* ]] ||
+        die "The update is not to the requested recipe"
+fi
+if [[ -n "${CONTEXT:-}" ]]; then
+    [[ "${#CONTEXT}" -le 300 && "${CONTEXT}" != *$'\n'* ]] || die "Unexpected context"
+fi
 FILE="${RECIPE}/build_tarballs.jl"
 [[ -f "${FILE}" && ! -L "${FILE}" ]] || die "${FILE} is not a recipe of this checkout"
 [[ -z "$(git status --porcelain)" ]] || die "The checkout is not clean"
@@ -70,6 +93,18 @@ else
     # The recipe's own branch: a newer update replaces an older one
     BRANCH="urdarbrunnr/$(basename "${RECIPE}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g')"
     PUSH=("--force")
+    if [[ -n "$(git ls-remote --heads "${REMOTE}" "refs/heads/${BRANCH}")" ]]; then
+        # Only replace an update of ours: a person may have pushed a fix to it, which the
+        # commit would show as its committer
+        git fetch --quiet --depth=1 "${REMOTE}" "refs/heads/${BRANCH}"
+        BOT="41898282+github-actions[bot]@users.noreply.github.com"
+        [[ "$(git log -1 --format='%ae %ce' FETCH_HEAD)" == "${BOT} ${BOT}" ]] ||
+            die "Someone else has pushed to ${BRANCH}; it needs a person"
+        PROPOSED="$(git log -1 --format=%s FETCH_HEAD | sed -nE 's/^\[[^]]*\] Update to v([0-9][0-9A-Za-z.+_-]*)$/\1/p')"
+        # A run that took longer must not replace a newer update with an older one
+        [[ -z "${PROPOSED}" || "$(printf '%s\n' "${PROPOSED}" "${VERSION}" | sort -V | tail -1)" == "${VERSION}" ]] ||
+            die "${BRANCH} already has the newer v${PROPOSED}"
+    fi
 fi
 
 REPO="${GITHUB_REPOSITORY:-}"
@@ -102,7 +137,6 @@ if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
 Created by [this workflow run](${GITHUB_SERVER_URL:-https://github.com}/${REPO}/actions/runs/${GITHUB_RUN_ID})${GITHUB_ACTOR:+, triggered by @${GITHUB_ACTOR}}."
 fi
 if [[ -n "${CONTEXT:-}" ]]; then
-    [[ "${#CONTEXT}" -le 300 && "${CONTEXT}" != *$'\n'* ]] || die "Unexpected context"
     BODY+="
 
 Ref ${CONTEXT}"

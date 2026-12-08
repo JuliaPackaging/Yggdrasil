@@ -137,16 +137,18 @@ end
     version_strings(requested, n) -> Vector{String}
 
 Plausible dotted renderings of the requested version in a tag whose current
-version has `n` components, most faithful first: as upstream writes it, then
-as `major.minor.patch` cut or padded to `n` components (never dropping a
-nonzero component).
+version has `n` components, most faithful first: as upstream writes it, then,
+when `major.minor.patch` is all of it, cut or padded to `n` components (never
+dropping a nonzero component). A version with more to it (`1.2.16.1`) is only
+written as given: cut down, it would name another release.
 """
 function version_strings(requested::RequestedVersion, n::Integer)
     v = requested.version
     parts = [v.major, v.minor, v.patch]
     strs = [replace(requested.raw, r"[_-]" => ".")]
+    requested.exact || return strs
     keep = max(something(findlast(!iszero, parts), 1), min(n, 3))
     push!(strs, join(parts[1:keep], "."))
-    n > 3 && requested.exact && push!(strs, join([parts; zeros(Int, n - 3)], "."))
+    n > 3 && push!(strs, join([parts; zeros(Int, n - 3)], "."))
     return unique!(strs)
 end

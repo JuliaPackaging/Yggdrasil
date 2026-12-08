@@ -87,12 +87,16 @@ end
 """
     check_same_series(recipe_path, current, requested)
 
-Decline an update across major versions for a recipe whose name carries its
-current major version (`Qt5Base`, `NodeJS_20`, `Soup3`): such a recipe is
+Decline an update out of the release series that a recipe kept per series is
+for (`OpenSSL@3.5`), or across major versions for a recipe whose name carries
+its current major version (`Qt5Base`, `NodeJS_20`, `Soup3`): such a recipe is
 dedicated to that major version, with the next one built by a sibling.
 """
 function check_same_series(recipe_path::AbstractString, current::VersionNumber, requested::RequestedVersion)
-    name = first(split(basename(dirname(abspath(recipe_path))), '@'))
+    name, series... = split(basename(dirname(abspath(recipe_path))), '@'; limit=2)
+    isempty(series) || startswith(requested.raw * ".", only(series) * ".") ||
+        decline("$name@$(only(series)) is the recipe for the $(only(series)) series; " *
+                "the requested $requested belongs to another, which takes a new recipe")
     requested.version.major == current.major && return
     any(m -> m.match == string(current.major), eachmatch(r"\d+", name)) || return
     decline("$name is the recipe for version $(current.major) (currently $current); " *

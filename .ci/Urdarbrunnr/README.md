@@ -39,8 +39,8 @@ and each hash must be a literal in the recipe itself. How the URLs are put toget
 An update is declined, rather than attempted wrongly, when:
 
 * there is no such recipe, or it is already at (or past) the requested version;
-* the requested version is not a version number (a commit hash, say), or the recipe has nowhere to write it in full;
-* the recipe is dedicated to another major version (`Qt5Base` will not become Qt 6) or release series;
+* the requested version is not a version number (a commit hash, say) or is a pre-release (`1.2.3-rc1`), or the recipe has nowhere to write it in full;
+* the recipe is dedicated to another major version (`Qt5Base` will not become Qt 6) or release series (`OpenSSL@3.0` will not become 3.5);
 * the recipe does not evaluate, before or after its version is rewritten;
 * the version is computed, set in an included file, or baked into a URL as a literal, so that bumping it moves no source;
 * a hash is not a literal in the recipe;
@@ -51,16 +51,16 @@ An update is declined, rather than attempted wrongly, when:
 Working out an update means evaluating the recipe, which is arbitrary code, and downloading what it names. Pushing the result takes credentials. The workflow keeps the two apart:
 
 1. `prepare` has read access only. It runs [`bin/prepare.jl`](bin/prepare.jl), which leaves the checkout alone and uploads an artifact with `result.json` (the outcome) and `update.patch`.
-2. `propose` may push and open pull requests, and runs nothing of the recipe's. [`bin/propose.sh`](bin/propose.sh) trusts nothing in the artifact: the patch may only change the text of the one `build_tarballs.jl` that the result names, and the names and versions it uses in the commit and the pull request are checked before use.
+2. `propose` may push and open pull requests, and runs nothing of the recipe's. [`bin/propose.sh`](bin/propose.sh) trusts nothing that `prepare` hands it: the patch may only change the text of the `build_tarballs.jl` of the recipe that was asked for, to the version that was asked for, and the names it uses in the commit and the pull request are checked before use. On the recipe's own branch, it replaces neither a newer update nor anyone else's commits.
 
-So the worst that a recipe, or a source it downloads, can do is to propose a wrong change to itself, on a branch that still goes through the builds and review.
+Both jobs take Urdarbrunnr from the workflow's own commit, and the recipes from a commit of master ([`bin/base.sh`](bin/base.sh)), so the only code `prepare` runs is a recipe that has been reviewed. The worst that it, or a source it downloads, can do is to propose a wrong change to itself, on a branch that still goes through the builds and review.
 
 ## Use by automation
 
 By default the update goes to the recipe's own branch, `urdarbrunnr/<recipe>`, which a newer update overwrites, and a pull request is opened from it. A caller that manages its own pull requests can instead pass
 
 * `branch`: a branch that does not exist yet, to receive the commit;
-* `base`: the commit to update the recipe at, which becomes the parent of the update;
+* `base`: the commit of master to update the recipe at, which becomes the parent of the update, instead of master's tip;
 * `open-pr: false`: to only push;
 * `commit-trailer`: a `Key: value` line to recognise the commit by;
 * `context`: a reference for the pull request's body, such as an issue's URL.
@@ -70,10 +70,10 @@ The run's name ends in ` on <branch>`, which tells a caller's run apart from oth
 ## Locally
 
 ```
-julia --project=.ci/Urdarbrunnr .ci/Urdarbrunnr/bin/prepare.jl <recipe> <new-version> <output-directory>
+julia --project=.ci/Urdarbrunnr .ci/Urdarbrunnr/bin/prepare.jl <recipe> <new-version> <output-directory> [<checkout>]
 ```
 
-prints the patch without changing the checkout. It evaluates recipes in `.ci/bb1_project`, so use the Julia version of that environment's manifest. The tests need neither BinaryBuilder nor the network:
+prints the patch without changing the checkout (by default, this one). It evaluates recipes in `.ci/bb1_project`, so use the Julia version of that environment's manifest. The tests need neither BinaryBuilder nor the network:
 
 ```
 julia --project=.ci/Urdarbrunnr -e 'using Pkg; Pkg.test()'

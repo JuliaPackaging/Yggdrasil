@@ -41,6 +41,11 @@ declined(f) = try f(); nothing catch err; err isa Declined ? err.msg : rethrow()
     @test_throws Declined RequestedVersion("RELEASE.2026-04-14T21-32-45Z")
     @test_throws Declined RequestedVersion("")
     @test RequestedVersion("20260414").version == v"20260414.0.0"
+    # Pre-releases, which would be packaged as the release itself
+    for pre in ("1.2.3-rc1", "1.2.3rc1", "2.0.0-beta.2", "2.0.0-alpha", "1.0.0.dev0", "3.1-pre", "1.0.0-RC2")
+        @test occursin("pre-release", declined(() -> RequestedVersion(pre)))
+    end
+    @test !RequestedVersion("1.0.2u").exact  # a release
 end
 
 @testset "version_spec and bump_version" begin
@@ -319,6 +324,9 @@ end
     # Four-component upstream versions
     tags = mktags("v1.2.15.3" => "a"^40, "v1.2.16.1" => "b"^40)
     @test derive(tags, "a"^40, v"1.2.15", "1.2.16.1") == "b"^40
+    # ... which are never cut down to another release's tag
+    tags = mktags("v1.2.15" => "a"^40, "v1.2.16" => "b"^40)
+    @test endswith(declined(() -> derive(tags, "a"^40, v"1.2.15", "1.2.16.1")), "tried: v1.2.16.1 (derived from v1.2.15)")
 
     # A recipe whose patch number has run ahead of upstream's (as Mongoose's and Thrift's had)
     tags = mktags("7.23" => "a"^40, "7.24" => "b"^40)
@@ -384,6 +392,10 @@ end
     @test check("Wasmtime", v"49.0.1", "50.0.2") === nothing
     @test check("bzip2", v"1.0.8", "2.0.0") === nothing
     @test check("OpenSSL@3.5", v"3.5.6", "3.5.7") === nothing
+    @test check("OpenSSL@3", v"3.5.6", "3.6.0") === nothing
+    # A recipe kept per release series stays in it, however it was named
+    @test occursin("the 3.0 series", check("OpenSSL@3.0", v"3.0.19", "3.5.7"))
+    @test occursin("the 3.0 series", check("OpenSSL@3.0", v"3.0.19", "3.01.1"))
 end
 
 @testset "branch_name and proposes" begin
