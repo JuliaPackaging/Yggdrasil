@@ -15,16 +15,11 @@ cd ${WORKSPACE}/srcdir/vykar
 # ring and other cc-rs build scripts compile C helpers for the build host.
 export CC_$(echo ${rust_host} | tr '-' '_')=${CC_BUILD}
 
-# Link Zstd_jll rather than zstd-sys's bundled C copy (which uses qsort_r,
-# absent from BinaryBuilder's musl libc). FreeBSD puts .pc files in libdata/pkgconfig.
+# Link Zstd_jll rather than bundling zstd-sys's C sources.
+# FreeBSD puts .pc files in libdata/pkgconfig.
 export ZSTD_SYS_USE_PKG_CONFIG=1
 export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+${PKG_CONFIG_PATH}:}${prefix}/libdata/pkgconfig"
-
-if [[ "${target}" == *-musl* ]]; then
-    # Static CRT linkage on musl cannot link dynamically against Zstd_jll.
-    export RUSTFLAGS="-C target-feature=-crt-static"
-fi
 
 if [[ "${target}" == aarch64-* ]]; then
     # aws-lc-sys requires NEON and crypto extensions to assemble its aarch64 crypto routines.
@@ -41,6 +36,10 @@ install_license LICENSE
 """
 
 platforms = supported_platforms()
+# vykar-storage defines S3_MAX_PART_SIZE (5 GiB) as usize, overflowing 32-bit targets.
+filter!(p -> nbits(p) == 64, platforms)
+# Rust >= 1.84 links getrandom, which BinaryBuilder's musl 1.1.19 does not provide.
+filter!(p -> libc(p) != "musl", platforms)
 
 products = [
     ExecutableProduct("vykar", :vykar),
@@ -50,6 +49,8 @@ products = [
 dependencies = [
     # Cargo.lock pins zstd-sys against zstd 1.5.7.
     Dependency("Zstd_jll"; compat="1.5.7"),
+    # aws-lc-sys requires nasm on Windows.
+    HostBuildDependency("NASM_jll"; platforms=filter(Sys.iswindows, platforms)),
 ]
 
 # preferred_gcc_version=v"12.1.0": aws-lc-sys's generated aarch64-linux-gnu assembly uses
