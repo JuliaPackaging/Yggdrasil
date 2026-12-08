@@ -15,23 +15,24 @@ version = v"0.1.0"
 sources = [
     GitSource(
         "https://github.com/henry2004y/jlamrex.git",
-        "2717b3823ea8bfe99753dbe28671cf85a833ec0a",
+        "2717b3823ea8bfe99753dbe28671cf85a833ec0a";
+        tag = "v$(version)",
     ),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/jlamrex
 
-# Require CMake >= 3.21.7 from CMake_jll (matching A/AMReX and J/jlqml)
+# Require CMake >= 3.21.7 from CMake_jll (matching AMReX and jlqml)
 apk del cmake
 
 CMAKE_EXTRA_FLAGS=()
 
-if [[ "${target}" == *-apple-darwin* ]]; then
+if [[ "${target}" == *-apple-darwin* || "${target}" == *-freebsd* ]]; then
     CMAKE_EXTRA_FLAGS+=(
         -DOpenMP_CXX_FLAGS="-fopenmp=libomp"
         -DOpenMP_CXX_LIB_NAMES="omp"
-        -DOpenMP_omp_LIBRARY="${libdir}/libomp.dylib"
+        -DOpenMP_omp_LIBRARY="${libdir}/libomp.${dlext}"
     )
 fi
 
@@ -40,7 +41,7 @@ if [[ "${bb_full_target}" == *-cuda+[0-9]* ]]; then
     export TMPDIR=${WORKSPACE}/tmpdir
     mkdir -p ${TMPDIR}
 
-    # Match A/AMReX CUDA build setup: link shared CUDA runtime from CUDA_Runtime_jll
+    # Match AMReX CUDA build setup: link shared CUDA runtime from CUDA_Runtime_jll
     # and use AMReXConfig.cmake so AMReX_CUDA / AMReX_GPU_RDC=OFF flags propagate cleanly.
     CMAKE_EXTRA_FLAGS+=(
         -DJLAMREX_USE_AMREX_CONFIG=ON
@@ -86,25 +87,24 @@ products = [
     LibraryProduct("libjlamrex", :libjlamrex),
 ]
 
-# 1. CPU platforms: expand across supported Julia minor versions and cxx11 ABI
-#    (matching `A/AMReX` and `libcxxwrap_julia_jll`).
+# 1. CPU platforms: expand across supported Julia minor versions and C++ string ABIs.
 cpu_platforms = vcat(libjulia_platforms.(julia_versions)...)
-cpu_platforms = expand_cxxstring_abis(cpu_platforms)
-filter!(p -> !Sys.iswindows(p), cpu_platforms)
-filter!(p -> !Sys.isfreebsd(p), cpu_platforms)
+# AMReX does not support musl (requires the GNU `fegetexcept` API).
 filter!(p -> libc(p) != "musl", cpu_platforms)
+# jlamrex v0.1.0 uses POSIX `sigaction`/`SIGBUS` in init/finalize (no Windows support yet).
+filter!(p -> !Sys.iswindows(p), cpu_platforms)
+# Restrict to 64-bit platforms (jlamrex C-ABI casts pointers via `uint64_t` and targets 64-bit HPC).
 filter!(p -> nbits(p) == 64, cpu_platforms)
-filter!(p -> arch(p) != "riscv64", cpu_platforms)
-filter!(p -> cxxstring_abi(p) != "cxx03", cpu_platforms)
+cpu_platforms = expand_cxxstring_abis(cpu_platforms)
 
-# Tag CPU builds with `cuda=none` where CUDA builds could exist (matching `A/AMReX`).
+# Tag CPU builds with `cuda=none` where CUDA builds could exist (matching `AMReX`).
 for platform in cpu_platforms
     if CUDA.is_supported(platform) && !haskey(platform, "cuda")
         platform["cuda"] = "none"
     end
 end
 
-# 2. CUDA platforms (x86_64-linux-gnu, CUDA 13.2, matching `A/AMReX`).
+# 2. CUDA platforms (x86_64-linux-gnu, CUDA 13.2, matching `AMReX`).
 cuda_base = CUDA.supported_platforms(; min_version = v"13.2", max_version = v"13.2.999")
 filter!(p -> arch(p) == "x86_64", cuda_base)
 cuda_platforms = Platform[]
@@ -114,16 +114,15 @@ for jv in julia_versions, p in cuda_base
     push!(cuda_platforms, cp)
 end
 cuda_platforms = expand_cxxstring_abis(cuda_platforms)
-filter!(p -> cxxstring_abi(p) != "cxx03", cuda_platforms)
 
-# Match `A/AMReX`'s FP64 GPU architectures (A100, H100/H200, B200 + PTX for sm_80).
+# Match `AMReX`'s FP64 GPU architectures (A100, H100/H200, B200 + PTX for sm_80).
 const fp64_gpu_archs = ["80", "90", "100"]
 function amrex_cuda_archs(platform)
     archs = filter(in(fp64_gpu_archs), CUDA.cuda_gpu_archs(platform))
     return join(["$(arch)-real" for arch in archs], ";") * ";$(first(archs))-virtual"
 end
 
-# 3. Expand across MPI implementations matching `A/AMReX` (no MPItrampoline;
+# 3. Expand across MPI implementations matching `AMReX` (no MPItrampoline;
 #    CUDA builds limited to mpiabi and mpich).
 all_platforms, mpi_dependencies = MPI.augment_platforms([cpu_platforms; cuda_platforms])
 filter!(p -> p["mpi"] != "mpitrampoline", all_platforms)
