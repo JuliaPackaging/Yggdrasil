@@ -76,7 +76,7 @@ llvm_version = v"13.0.1"
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("Zlib_jll"),
+    Dependency("Zlib_jll"; compat="1.2.12"),
     BuildDependency(PackageSpec(name="XZ_jll",
                                 uuid="ffd25f8a-64ca-5728-b0f7-c24cf3aae800",
                                 version="5.8.1")),
