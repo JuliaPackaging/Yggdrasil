@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "SIFDecode"
-version = v"3.1.1"
+version = v"3.1.2"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/ralna/SIFDecode.git", "740e2c73316389fc3a0a38a8510d481a21061a13")
+    GitSource("https://github.com/ralna/SIFDecode.git", "aecfeb73107175685702bc1522ffc283e41449c0")
 ]
 
 # Bash recipe for building across all platforms
