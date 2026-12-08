@@ -48,6 +48,9 @@ if [[ ${target} == *-apple-* ]]; then
     make -C src/interfaces/libpq install
     make -C src/include install
 
+    # Delete static library
+    rm ${prefix}/lib/libpq.a
+
 else
     meson setup meson_build --prefix=$prefix \
         --cross-file="${MESON_TARGET_TOOLCHAIN}" \
@@ -64,17 +67,28 @@ else
 
     cd meson_build
     ninja -j${nproc}
-    ninja install
+
+    # The meson build has no way to build only the client, and a full
+    # `ninja install` would ship the entire PostgreSQL server (`postgres`,
+    # `initdb`, contrib modules, ...). Install into a staging directory and
+    # copy out only libpq, matching what the `./configure` build above ships.
+    # DESTDIR keeps `${prefix}` (e.g. in `libpq.pc`) pointing at the real prefix.
+    staging=${WORKSPACE}/staging
+    DESTDIR=${staging} ninja install
     cd ../
 
-    if [[ ${target} == *-w64-mingw32 ]]; then
-        mv -v meson_build/src/interfaces/libpq/* ${prefix}/lib
-    fi    
+    # Headers: keep the whole tree, as `make -C src/include install` does,
+    # since some consumers (e.g. CMake's FindPostgreSQL) look for server headers
+    mkdir -p ${includedir}
+    cp -a ${staging}${includedir}/. ${includedir}/
+    # Shared library, its symlinks, and on Windows its import library
+    mkdir -p ${libdir}/pkgconfig
+    cp -av ${staging}${libdir}/libpq.${dlext}* ${libdir}/
+    cp -av ${staging}${libdir}/pkgconfig/libpq.pc ${libdir}/pkgconfig/
+    mkdir -p ${prefix}/share/postgresql
+    cp -av ${staging}${prefix}/share/postgresql/pg_service.conf.sample ${prefix}/share/postgresql/
 fi
 
-
-# Delete static library
-rm ${prefix}/lib/libpq.a
 install_license COPYRIGHT
 """
 
