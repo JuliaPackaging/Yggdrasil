@@ -1,5 +1,5 @@
 #!/usr/bin/env julia
-# Usage: julia --project=.ci/urdarbrunnr .ci/urdarbrunnr/bin/prepare.jl <recipe> <new-version> <output-directory>
+# Usage: julia --project=.ci/Urdarbrunnr .ci/Urdarbrunnr/bin/prepare.jl <recipe> <new-version> <output-directory>
 #
 # Works out the update of a recipe of this checkout to a new upstream version, without
 # changing the checkout, and writes into the output directory

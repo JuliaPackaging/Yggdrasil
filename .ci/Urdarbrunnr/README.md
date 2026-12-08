@@ -70,12 +70,12 @@ The run's name ends in ` on <branch>`, which tells a caller's run apart from oth
 ## Locally
 
 ```
-julia --project=.ci/urdarbrunnr .ci/urdarbrunnr/bin/prepare.jl <recipe> <new-version> <output-directory>
+julia --project=.ci/Urdarbrunnr .ci/Urdarbrunnr/bin/prepare.jl <recipe> <new-version> <output-directory>
 ```
 
 prints the patch without changing the checkout. It evaluates recipes in `.ci/bb1_project`, so use the Julia version of that environment's manifest. The tests need neither BinaryBuilder nor the network:
 
 ```
-julia --project=.ci/urdarbrunnr -e 'using Pkg; Pkg.test()'
-bash .ci/urdarbrunnr/test/propose.sh
+julia --project=.ci/Urdarbrunnr -e 'using Pkg; Pkg.test()'
+bash .ci/Urdarbrunnr/test/propose.sh
 ```

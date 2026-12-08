@@ -95,7 +95,7 @@ summary "Pushed ${COMMIT} to \`${BRANCH}\`: ${NAME} from v${OLD_VERSION} to v${V
 
 BODY="Update ${NAME} from v${OLD_VERSION} to v${VERSION}.
 
-This pull request was generated automatically by [Urdarbrunnr](https://github.com/${REPO}/tree/master/.ci/urdarbrunnr): only the version and the hashes of the sources that follow from it were changed."
+This pull request was generated automatically by [Urdarbrunnr](https://github.com/${REPO}/tree/master/.ci/Urdarbrunnr): only the version and the hashes of the sources that follow from it were changed."
 if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
     BODY+="
 
