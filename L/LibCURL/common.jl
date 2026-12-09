@@ -1,7 +1,7 @@
 # Note that this script can accept some limited command-line arguments, run
 # `julia build_tarballs.jl --help` to see a usage message.
 using BinaryBuilder, Pkg
-using BinaryBuilderBase: sanitize
+using BinaryBuilderBase: get_addable_spec, sanitize
 
 const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
@@ -215,7 +215,14 @@ function build_libcurl(ARGS, name::String, version::VersionNumber; with_zstd=fal
     # Dependencies that must be installed before this package can be built
     dependencies = [
         Dependency("LibSSH2_jll"),
-        Dependency("Zlib_jll"),
+        # This applies to every libcurl built from this file (LibCURL@7,
+        # LibCURL@8 and CURL), not only the newest version. The default GCC
+        # 4.8.5 has glibc 2.12 on x86_64-linux-gnu, but newer Zlib_jll and
+        # Zstd_jll builds need memcpy@GLIBC_2.14: linking them fails, or
+        # configure silently drops zlib. So build against older versions that
+        # link; the compat bounds admit what Julia 1.8+ ships. A newer GCC
+        # would avoid this, but makes libcurl need glibc 2.17 (clock_gettime).
+        Dependency("Zlib_jll"; compat="1.2.12"),
         Dependency("nghttp2_jll"),
         Dependency("OpenSSL_jll"; compat="3.0.16", platforms=openssl_platforms),
         BuildDependency(PackageSpec(name="LLVMCompilerRT_jll", uuid="4e17d02c-6bf5-513e-be62-445f41c75a11", version=llvm_version);
@@ -223,7 +230,20 @@ function build_libcurl(ARGS, name::String, version::VersionNumber; with_zstd=fal
     ]
 
     if with_zstd
-        push!(dependencies, Dependency("Zstd_jll"))
+        # Pinned to the exact build 1.5.6+2 (see the Zlib_jll comment above),
+        # for every libcurl built with zstd. A compat bound alone selects the
+        # highest build of its lowest version, and none selects a build that
+        # both links and covers all platforms: 1.5.6+3 is the same build as
+        # 1.5.6+1, which lacks riscv64, and the newest builds of 1.5.7 and
+        # 1.6.0 need glibc 2.14. get_addable_spec selects the build by its
+        # registry tree hash. It is a BuildDependency because BinaryBuilderBase
+        # loses the pin's url and rev for a Dependency with compat and then
+        # installs the newest version; the RuntimeDependency carries the
+        # compat bound into the JLL. Remove the pin once a Zstd_jll build
+        # exists that needs at most glibc 2.12 on x86_64 and has every
+        # platform.
+        push!(dependencies, BuildDependency(get_addable_spec("Zstd_jll", v"1.5.6+2")))
+        push!(dependencies, RuntimeDependency("Zstd_jll"; compat="1.5.6"))
     end
 
     if this_is_curl_jll
