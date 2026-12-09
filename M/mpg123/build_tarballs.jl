@@ -13,7 +13,15 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/mpg123-*/
 sed -i "s/ -ffast-math//" configure
-./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} --enable-int-quality
+
+AUDIO_FLAGS=
+if [[ ${target} == *-apple-* ]]; then
+    # Don't build the OpenAL output module: Apple deprecated OpenAL.framework,
+    # and BinaryBuilder2's auditor does not know it as a system library.
+    AUDIO_FLAGS=--with-audio=coreaudio,dummy
+fi
+
+./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} --enable-int-quality ${AUDIO_FLAGS}
 make -j${nproc}
 make install
 """
