@@ -42,7 +42,7 @@ end
 # once per project in the same checkout, and the launcher uploads the files of every project
 # afterwards, so this must not touch the files of other projects.
 function cleanup_metadata!(project_basename)
-    for ext in (".meta.json", ".platforms.list", ".reuse.json")
+    for ext in (".meta.json", ".platforms.list", ".reuse.json", ".load_check.toml")
         rm(joinpath(YGGDRASIL_BASE, project_basename * ext); force=true)
     end
 end
@@ -371,9 +371,63 @@ function render(ls::BB2LoadCheckStep)
         :timeout_in_minutes => 60,
         :commands => [
             "buildkite-agent artifact download jll-depot.tar.gz . --step $(ls.package_key)",
-            ".ci/bb2_project/load_check/load_check.sh jll-depot.tar.gz$(ls.oldest_only ? " --oldest-julia-only" : "") $(join(ls.jlls, " "))",
+            ".ci/load_check/load_check.sh jll-depot.tar.gz$(ls.oldest_only ? " --oldest-julia-only" : "") $(join(ls.jlls, " "))",
         ],
-        :env => merge(env(), Dict("BB2_PACKAGE_STEP" => ls.package_key)),
+        :env => merge(env(), Dict("LOAD_CHECK_PACKAGE_STEP" => ls.package_key)),
+    )
+end
+
+# On pull requests, the JLL of a BinaryBuilder (v1) project is packaged from the builds that
+# the load-check agents can load, `dependencies`, without deploying it anywhere, and
+# uploaded as the depot `jll-depot.tar.gz`, with its artifacts as
+# `jll-artifacts/<hash>.tar.gz` (see `.ci/bb1_project/load_check/package_jll.sh`).  This
+# runs the pull request's code, but without any secrets.
+struct BB1PackageStep <: AbstractStep
+    project::String
+    dependencies::Vector{BB1BuildStep}
+end
+step_key(ps::BB1PackageStep) = limit_key_length("package-$(safe_name(ps.project))")
+
+function render(ps::BB1PackageStep)
+    return Dict(
+        :key => step_key(ps),
+        :label => ":package: package JLL locally -- $(ps.project)",
+        :depends_on => step_key.(ps.dependencies),
+        :agents => agent(),
+        :plugins => plugins(BB1_JULIA_VERSION),
+        :timeout_in_minutes => 90,
+        :commands => [".ci/bb1_project/load_check/package_jll.sh $(Base.shell_escape(ps.project))"],
+        :env => env(),
+        :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
+    )
+end
+
+# Installs the JLL from the depot that `package` uploaded on Julia `julia_version`, with
+# those of its artifacts that this Julia selects, next to a fresh `General`, and loads it
+# and its products (see `.ci/load_check/load_check.sh`).
+struct BB1LoadCheckStep <: AbstractStep
+    package::BB1PackageStep
+    julia_version::String
+end
+step_key(ls::BB1LoadCheckStep) =
+    limit_key_length("load-check-$(safe_name(ls.package.project))-julia-$(safe_name(ls.julia_version))")
+
+function render(ls::BB1LoadCheckStep)
+    package_key = step_key(ls.package)
+    return Dict(
+        :key => step_key(ls),
+        :label => ":julia: load JLL -- $(ls.package.project) -- Julia $(ls.julia_version)",
+        :depends_on => [package_key],
+        :agents => agent(),
+        :plugins => [
+            "JuliaCI/julia#v1" => Dict("version" => ls.julia_version),
+        ],
+        :timeout_in_minutes => 60,
+        :commands => [
+            "buildkite-agent artifact download jll-depot.tar.gz . --step $(package_key)",
+            ".ci/load_check/load_check.sh jll-depot.tar.gz",
+        ],
+        :env => merge(env(), Dict("LOAD_CHECK_PACKAGE_STEP" => package_key)),
     )
 end
 

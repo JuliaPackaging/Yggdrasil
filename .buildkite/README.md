@@ -61,12 +61,23 @@ in the trusted registration job.
   depot `jll-depot.tar.gz` to the next steps, and each of their artifacts that
   these may install as `jll-artifacts/<hash>.tar.gz`.  These download only the
   artifacts that their Julia's Pkg selects, install each JLL from that depot
-  and load it (see `.ci/bb2_project/load_check/`) on
+  and load it (see `.ci/bb2_project/load_check/` and `.ci/load_check/`) on
   the oldest Julia version that its `julia` compat allows (at least v1.3) and
   on the latest Julia release.  On `master`, the registration doesn't wait for
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
   none, e.g. one for Windows only, gets no load-check steps at all.
+* **BinaryBuilder (v1) projects** are load-checked the same way, on PRs only:
+  once a project's x86_64 Linux (glibc) and `any` builds are done, a step
+  without secrets generates its JLL from their tarballs alone, as registration
+  would after a merge, but deploys nothing (see
+  `.ci/bb1_project/load_check/`).  The next steps install that JLL and load
+  it and its products (see `.ci/load_check/`) on the oldest Julia version that
+  its `julia` compat allows, with no floor, on the LTS release (if the compat
+  allows it), and on the newest one, usually the latest Julia release.  A JLL that fails on the oldest should raise its
+  `julia_compat`.  There is no check
+  for a project without such a build, for a `[skip build]` commit, or for the
+  projects in `REUSE_TARBALLS`.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.

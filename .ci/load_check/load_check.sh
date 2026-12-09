@@ -1,5 +1,6 @@
 #!/bin/bash
-# Installs and loads JLLs on the Julia in `PATH`, from the depot that `package_jlls.sh`
+# Installs and loads JLLs on the Julia in `PATH`, from the depot that
+# `.ci/bb2_project/load_check/package_jlls.sh` or `.ci/bb1_project/load_check/package_jll.sh`
 # packed, next to a fresh copy of `General`: the JLLs given, or else every JLL in the
 # depot.  With `--oldest-julia-only`, only those whose `julia` compat allows no older Julia.
 #
@@ -7,7 +8,7 @@
 #
 # Into the depot, it unpacks the artifacts that this Julia's Pkg installs with the JLLs,
 # from `jll-artifacts/<hash>.tar.gz` next to the depot's tarball.  With
-# `BB2_PACKAGE_STEP` set, those that are not there yet are first downloaded from that
+# `LOAD_CHECK_PACKAGE_STEP` set, those that are not there yet are first downloaded from that
 # Buildkite step.
 set -euo pipefail
 
@@ -46,8 +47,8 @@ julia --startup-file=no "${SCRIPT_DIR}/load_jlls.jl" --list-artifacts > "${WORK_
 mapfile -t HASHES < "${WORK_DIR}/artifacts.txt"
 for HASH in "${HASHES[@]}"; do
     TARBALL="${BUNDLE_DIR}/jll-artifacts/${HASH}.tar.gz"
-    if [[ ! -f "${TARBALL}" && -n "${BB2_PACKAGE_STEP:-}" ]]; then
-        buildkite-agent artifact download "jll-artifacts/${HASH}.tar.gz" "${BUNDLE_DIR}" --step "${BB2_PACKAGE_STEP}" || true
+    if [[ ! -f "${TARBALL}" && -n "${LOAD_CHECK_PACKAGE_STEP:-}" ]]; then
+        buildkite-agent artifact download "jll-artifacts/${HASH}.tar.gz" "${BUNDLE_DIR}" --step "${LOAD_CHECK_PACKAGE_STEP}" || true
     fi
     if [[ -f "${TARBALL}" ]]; then
         mkdir -p "${DEPOT}/artifacts/${HASH}"

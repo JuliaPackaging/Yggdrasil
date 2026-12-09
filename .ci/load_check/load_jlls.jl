@@ -7,11 +7,16 @@
 #
 # With `--list-artifacts`, it only prints the tree hash of each artifact that the running
 # Julia's Pkg installs with the JLL versions in the depot's `packages` directory, one per
-# line, so that only those need to be put into the depot.
+# line, so that only those need to be put into the depot.  Before Julia v1.7, these include
+# the lazy artifacts with a JLL's binaries (see `lazy_main_artifacts()`).
 #
 # With `--oldest-julia-only`, it skips the JLLs whose `julia` compat allows an older Julia
 # than the running one (counting from v1.3), reading it from each JLL version in the
 # depot's `packages` directory, where `export_depot.jl` put it.
+#
+# The JLLs are those of BinaryBuilder2, whose `JLL.toml` lists their products, or those of
+# BinaryBuilder (v1), whose products the depot lists in `products/<Name_jll>.toml` (see
+# `.ci/bb1_project/load_check/package_jll.jl`).
 #
 # For each JLL it:
 #  1. adds exactly that version to a fresh environment, failing if it cannot be resolved,
@@ -21,6 +26,8 @@
 #  4. `dlopen()`s each of its library products with `RTLD_NOW` (the product itself, not
 #     its path, so that the libraries of its dependencies load first), and checks that its
 #     executable and file products exist.
+# A JLL that has no build for the platform that its own platform augmentation selects (e.g.
+# a CUDA version, on an agent without a GPU) cannot be checked beyond step 3.
 # JLLs that the running Julia ships as standard libraries are skipped: Pkg installs the
 # bundled version instead of the requested one.
 # Each JLL is checked in its own Julia process, since a process can load only one version
@@ -122,7 +129,11 @@ function violated_compat(project::Dict)
         end
         dep_project = project_toml(Base.PkgId(Base.UUID(deps[name]), name))
         dep_version = dep_project === nothing ? nothing : get(dep_project, "version", nothing)
-        if dep_version === nothing
+        if dep_version === nothing && isdir(joinpath(Sys.STDLIB, name))
+            # Older Julia versions ship standard libraries without a version, which Pkg
+            # takes to satisfy any compat
+            continue
+        elseif dep_version === nothing
             push!(violations, "$(name): cannot determine the installed version (compat \"$(spec)\")")
         elseif !(VersionNumber(dep_version) in Pkg.Types.semver_spec(spec))
             push!(violations, "$(name) v$(dep_version) does not satisfy compat \"$(spec)\"")
@@ -132,10 +143,15 @@ function violated_compat(project::Dict)
 end
 
 # The products of the JLL's build that its wrapper selected for this platform.
-function check_products(mod::Module, jll_toml::Dict)
+function check_products(mod::Module, pkgdir::String, jll_toml::Dict)
     problems = String[]
     if isdefined(mod, :is_available) && !Base.invokelatest(getfield(mod, :is_available))
-        push!(problems, "no build for this platform ($(host_triplet()))")
+        if isfile(joinpath(pkgdir, ".pkg", "platform_augmentation.jl"))
+            # Which build it needs is up to tags that only the JLL knows how to set
+            println("    no build for this platform as the JLL augments it; its products are not checked")
+        else
+            push!(problems, "no build for this platform ($(host_triplet()))")
+        end
         return problems, 0
     end
     num_checked = 0
@@ -170,9 +186,18 @@ function check_products(mod::Module, jll_toml::Dict)
         elseif product["type"] == "executable" && Sys.islinux()
             # Executables cannot be `dlopen()`'ed, so let the dynamic loader resolve
             # their libraries in the environment that the JLL runs them in.
-            cmd = Base.invokelatest(getfield(mod, Symbol(name)))
+            exe = getfield(mod, Symbol(name))
             out = IOBuffer()
-            success(pipeline(Cmd(`ldd $(path)`; env=cmd.env); stdout=out, stderr=out))
+            if Base.invokelatest(hasmethod, exe, Tuple{})
+                cmd = Base.invokelatest(exe)
+                success(pipeline(Cmd(`ldd $(path)`; env=cmd.env); stdout=out, stderr=out))
+            else
+                # Before Julia v1.6, a JLL only runs its executables in a `do` block,
+                # which sets that environment for the duration of the block
+                Base.invokelatest(exe) do exe_path
+                    success(pipeline(`ldd $(exe_path)`; stdout=out, stderr=out))
+                end
+            end
             missing_libs = filter(l -> occursin("not found", l), split(String(take!(out)), "\n"))
             if !isempty(missing_libs)
                 push!(problems, "executable $(name): the dynamic loader cannot satisfy $(path):\n        " * join(strip.(missing_libs), "\n        "))
@@ -217,17 +242,34 @@ function check_jll(name::String, version::VersionNumber)
     end
     project === nothing || append!(problems, violated_compat(project))
 
-    jll_toml_path = joinpath(dirname(dirname(Base.locate_package(pkgid))), "JLL.toml")
-    if isfile(jll_toml_path)
-        product_problems, num_checked = check_products(mod, TOML.parsefile(jll_toml_path))
+    pkgdir = dirname(dirname(Base.locate_package(pkgid)))
+    jll_toml_paths = filter(isfile, [joinpath(pkgdir, "JLL.toml"),
+                                     joinpath(first(DEPOT_PATH), "products", "$(name).toml")])
+    if !isempty(jll_toml_paths)
+        product_problems, num_checked = check_products(mod, pkgdir, TOML.parsefile(first(jll_toml_paths)))
         append!(problems, product_problems)
         println("    checked $(num_checked) product(s)")
     end
     return problems
 end
 
+# The tree hashes of the lazy artifacts that hold the binaries of the JLL in `package_dir`
+# (those named after it, e.g. `Foo` in `Foo_jll`), for every platform.  The artifacts of a
+# BinaryBuilder (v1) JLL that augments its platform are lazy if its `julia` compat allows a
+# Julia older than v1.7: there, Pkg does not install them, and the JLL downloads the one
+# for its augmented platform when it is loaded.  The JLL under test was not uploaded
+# anywhere, so the depot must already hold whichever one that is.
+function lazy_main_artifacts(package_dir::String, artifact_dict::Dict)
+    jll_name = TOML.parsefile(joinpath(package_dir, "Project.toml"))["name"]
+    main_name = endswith(jll_name, "_jll") ? jll_name[1:end-4] : jll_name
+    entries = get(artifact_dict, main_name, [])
+    entries isa AbstractVector || (entries = [entries])
+    return String[e["git-tree-sha1"] for e in entries if get(e, "lazy", false)]
+end
+
 # The tree hashes of the artifacts that Pkg installs on the running Julia with the package
-# version in `package_dir`, selected as `Pkg.add()` selects them
+# version in `package_dir`, selected as `Pkg.add()` selects them; before Julia v1.7, also
+# the `lazy_main_artifacts()`
 function installed_artifacts(package_dir::String)
     if isdefined(Pkg.Operations, :collect_artifacts)
         return [meta["git-tree-sha1"] for (_, metas) in Pkg.Operations.collect_artifacts(package_dir)
@@ -239,6 +281,7 @@ function installed_artifacts(package_dir::String)
         artifacts_toml = joinpath(package_dir, file)
         isfile(artifacts_toml) || continue
         artifact_dict = TOML.parsefile(artifacts_toml)
+        append!(hashes, lazy_main_artifacts(package_dir, artifact_dict))
         for name in keys(artifact_dict)
             meta = Pkg.Artifacts.artifact_meta(name, artifact_dict, artifacts_toml)
             (meta === nothing || get(meta, "lazy", false)) && continue
@@ -246,7 +289,7 @@ function installed_artifacts(package_dir::String)
         end
         break
     end
-    return hashes
+    return unique(hashes)
 end
 
 if list_artifacts

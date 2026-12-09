@@ -92,6 +92,11 @@ function bb1_build_steps!(group_steps, project)
             plan_path = "$(YGGDRASIL_BASE)/$(project_basename).reuse.json"
             julia(`$(bb1_julia_project)/plan_reuse.jl $(project) $(jll_name) $(json_path) $(platforms_path) $(plan_path)`)
         end
+
+        if bb1_load_checked(project)
+            println("[$(project)] Planning the load check...")
+            julia(`$(bb1_julia_project)/load_check/plan.jl $(json_path) $(bb1_load_check_plan_path(project))`)
+        end
     end
 
     platforms = split(readchomp(joinpath(YGGDRASIL_BASE, "$(project_basename).platforms.list")))
@@ -103,6 +108,7 @@ function bb1_build_steps!(group_steps, project)
 
     should_skip_builds = contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
     steps = []
+    build_steps = BB1BuildStep[]
     for platform in platforms
         if !should_skip_builds
             println("[$(project)] $(platform): building")
@@ -111,9 +117,11 @@ function bb1_build_steps!(group_steps, project)
                 project,
                 platform,
             )
+            push!(build_steps, bs)
             push!(steps, render(bs))
         end
     end
+    bb1_load_checked(project) && bb1_load_check_steps!(steps, project, build_steps)
 
     # If this is not a pull request, we're going to register this project
     if SHOULD_REGISTER
@@ -131,6 +139,29 @@ function bb1_build_steps!(group_steps, project)
     # Group this project's full build under `project_name`
     if !isempty(steps)
         push!(group_steps, group_step(project_basename, steps))
+    end
+end
+
+# On pull requests, the JLL of a BinaryBuilder (v1) project is packaged, without deploying
+# it, from the builds that the load-check agents can load, then installed and loaded on the
+# oldest and the newest Julia that its `julia` compat allows, and on the LTS release (see
+# `.ci/bb1_project/load_check/plan.jl`).  The check waits only for those builds; if there
+# are none, e.g. for a Windows-only project, there is no check.  Neither is there one
+# without builds, nor for the projects that reuse tarballs of their previous release, whose
+# builds may not include the ones to load.
+bb1_load_checked(project) =
+    IS_PR && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE) && project ∉ REUSE_TARBALLS
+bb1_load_check_plan_path(project) = joinpath(YGGDRASIL_BASE, "$(basename(project)).load_check.toml")
+
+function bb1_load_check_steps!(steps, project, build_steps)
+    plan = Pkg.TOML.parsefile(bb1_load_check_plan_path(project))
+    loadable_builds = filter(bs -> bs.platform in plan["platforms"], build_steps)
+    isempty(loadable_builds) && return
+    println("[$(project)] load check on Julia $(join(plan["julia_versions"], ", "))")
+    ps = BB1PackageStep(project, loadable_builds)
+    push!(steps, render(ps))
+    for julia_version in plan["julia_versions"]
+        push!(steps, render(BB1LoadCheckStep(ps, julia_version)))
     end
 end
 
