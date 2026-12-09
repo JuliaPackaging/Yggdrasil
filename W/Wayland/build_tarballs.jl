@@ -65,8 +65,8 @@ dependencies = [
     Dependency("Expat_jll"; compat="2.6.5"),
     Dependency("Libffi_jll"; compat="~3.4.7"),
     Dependency("EpollShim_jll"; platforms=filter(Sys.isfreebsd, platforms)),
-    HostBuildDependency(PackageSpec("Expat_jll", v"2.6.5")),
-    HostBuildDependency(PackageSpec("Libffi_jll", v"3.4.7")),
+    HostBuildDependency("Expat_jll"),
+    HostBuildDependency("Libffi_jll"),
     HostBuildDependency("EpollShim_jll"; platforms=filter(Sys.isfreebsd, platforms)),
 ]
 
