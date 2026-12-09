@@ -67,17 +67,19 @@ in the trusted registration job.
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
   none, e.g. one for Windows only, gets no load-check steps at all.
-* **BinaryBuilder (v1) projects** are load-checked the same way, on PRs only:
-  once a project's x86_64 Linux (glibc) and `any` builds are done, a step
-  without secrets generates its JLL from their tarballs alone, as registration
-  would after a merge, but deploys nothing (see
-  `.ci/bb1_project/load_check/`).  The next steps install that JLL and load
-  it and its products (see `.ci/load_check/`) on every minor version of Julia
-  that its `julia` compat allows, with no floor, up to the latest release, as
-  General's AutoMerge installs it on all of them.  A JLL that fails on the
-  oldest ones should raise its `julia_compat`.  There is no check
-  for a project without such a build, for a `[skip build]` commit, or for the
-  projects in `REUSE_TARBALLS`.
+* **BinaryBuilder (v1) projects** are load-checked the same way, on PRs only,
+  on each platform in `BB1_LOAD_CHECK_PLATFORMS` (see [`utils.jl`](./utils.jl))
+  that they build for: once a project's builds for such a platform are done, a
+  step without secrets generates its JLL from their tarballs alone, as
+  registration would after a merge, but deploys nothing (see
+  `.ci/bb1_project/load_check/`).  The next steps, on agents of that platform,
+  install that JLL and load it and its products (see `.ci/load_check/`).  On
+  x86_64 Linux (glibc), which also checks the `any` JLLs, they do so on every
+  minor version of Julia that its `julia` compat allows, with no floor, up to
+  the latest release, as General's AutoMerge installs it on all of them; on the
+  other platforms, on the oldest and the newest of these.  A JLL that fails on
+  the oldest ones should raise its `julia_compat`.  There is no check for a
+  `[skip build]` commit, or for the projects in `REUSE_TARBALLS`.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.

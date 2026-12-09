@@ -371,61 +371,109 @@ function render(ls::BB2LoadCheckStep)
         :timeout_in_minutes => 60,
         :commands => [
             "buildkite-agent artifact download jll-depot.tar.gz . --step $(ls.package_key)",
-            ".ci/load_check/load_check.sh jll-depot.tar.gz$(ls.oldest_only ? " --oldest-julia-only" : "") $(join(ls.jlls, " "))",
+            "julia .ci/load_check/load_check.jl jll-depot.tar.gz$(ls.oldest_only ? " --oldest-julia-only" : "") $(join(ls.jlls, " "))",
         ],
         :env => merge(env(), Dict("LOAD_CHECK_PACKAGE_STEP" => ls.package_key)),
     )
 end
 
+# A platform that BinaryBuilder (v1) JLLs are load-checked on, on pull requests.
+struct LoadCheckPlatform
+    # The platform's base triplet, as `load_check_platform()` in
+    # `.ci/bb1_project/load_check/utils.jl` names it
+    triplet::String
+    # The agents that run Julia natively for this platform
+    agents::Dict{Symbol,String}
+    # Whether to check on every minor version of Julia that a JLL's `julia` compat allows,
+    # rather than on the oldest and the newest of them
+    every_julia::Bool
+    # The oldest Julia that was released for this platform
+    oldest_julia::VersionNumber
+end
+
+# Pkg resolves a JLL the same way on every platform, so only the first one, which also
+# checks the platform-independent (`any`) JLLs, goes through every Julia version; the others
+# are there for what depends on the platform: loading the binaries.
+#
+# The `yggdrasil` queue only has x86_64 Linux agents.  The others are the agents that test
+# Julia itself, with the tags of `pipelines/main/platforms/test_*.yml` in
+# JuliaCI/julia-buildkite; the Windows ones are virtual machines of the size requested.
+const BB1_LOAD_CHECK_PLATFORMS = [
+    LoadCheckPlatform("x86_64-linux-gnu", agent(), true, v"1.0"),
+    LoadCheckPlatform("aarch64-linux-gnu",
+        Dict(:queue => "test", :os => "linux", :arch => "aarch64", :sandbox_capable => "true"),
+        false, v"1.0"),
+    LoadCheckPlatform("x86_64-apple-darwin",
+        Dict(:queue => "test", :os => "macos", :arch => "x86_64"), false, v"1.0"),
+    LoadCheckPlatform("aarch64-apple-darwin",
+        Dict(:queue => "test", :os => "macos", :arch => "aarch64"), false, v"1.7"),
+    LoadCheckPlatform("x86_64-w64-mingw32",
+        Dict(:queue => "test", :os => "windows", :arch => "x86_64",
+             :sched_cpus => "3", :sched_cpus_limit => "6", :sched_mem_gib => "16"),
+        false, v"1.0"),
+]
+
+# The Julia versions to check on `lp`, of those that a JLL's `julia` compat allows
+function load_check_julia_versions(lp::LoadCheckPlatform, julia_versions::Vector{String})
+    versions = filter(v -> VersionNumber(v) >= lp.oldest_julia, julia_versions)
+    return lp.every_julia || isempty(versions) ? versions : unique([first(versions), last(versions)])
+end
+
 # On pull requests, the JLL of a BinaryBuilder (v1) project is packaged from the builds that
-# the load-check agents can load, `dependencies`, without deploying it anywhere, and
-# uploaded as the depot `jll-depot.tar.gz`, with its artifacts as
-# `jll-artifacts/<hash>.tar.gz` (see `.ci/bb1_project/load_check/package_jll.sh`).  This
-# runs the pull request's code, but without any secrets.
+# the load-check agents of `platform` can load, `dependencies` (those for
+# `check_platforms`), without deploying it anywhere, and uploaded as the depot
+# `jll-depot.tar.gz`, with its artifacts as `jll-artifacts/<hash>.tar.gz` (see
+# `.ci/bb1_project/load_check/package_jll.sh`).  This runs the pull request's code, but
+# without any secrets.
 struct BB1PackageStep <: AbstractStep
     project::String
+    platform::LoadCheckPlatform
+    check_platforms::Vector{String}
     dependencies::Vector{BB1BuildStep}
 end
-step_key(ps::BB1PackageStep) = limit_key_length("package-$(safe_name(ps.project))")
+step_key(ps::BB1PackageStep) =
+    limit_key_length("package-$(safe_name(ps.project))--$(safe_name(ps.platform.triplet))")
 
 function render(ps::BB1PackageStep)
     return Dict(
         :key => step_key(ps),
-        :label => ":package: package JLL locally -- $(ps.project)",
+        :label => ":package: package JLL locally -- $(ps.project) -- $(ps.platform.triplet)",
         :depends_on => step_key.(ps.dependencies),
         :agents => agent(),
         :plugins => plugins(BB1_JULIA_VERSION),
         :timeout_in_minutes => 90,
-        :commands => [".ci/bb1_project/load_check/package_jll.sh $(Base.shell_escape(ps.project))"],
+        :commands => [".ci/bb1_project/load_check/package_jll.sh $(Base.shell_escape(ps.project, ps.check_platforms...))"],
         :env => env(),
         :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
     )
 end
 
-# Installs the JLL from the depot that `package` uploaded on Julia `julia_version`, with
-# those of its artifacts that this Julia selects, next to a fresh `General`, and loads it
-# and its products (see `.ci/load_check/load_check.sh`).
+# Installs the JLL from the depot that `package` uploaded on Julia `julia_version`, on an
+# agent of the platform it was packaged for, with those of its artifacts that this Julia
+# selects, next to a fresh `General`, and loads it and its products (see
+# `.ci/load_check/load_check.jl`).
 struct BB1LoadCheckStep <: AbstractStep
     package::BB1PackageStep
     julia_version::String
 end
-step_key(ls::BB1LoadCheckStep) =
-    limit_key_length("load-check-$(safe_name(ls.package.project))-julia-$(safe_name(ls.julia_version))")
+step_key(ls::BB1LoadCheckStep) = limit_key_length(
+    "load-check-$(safe_name(ls.package.project))--$(safe_name(ls.package.platform.triplet))-julia-$(safe_name(ls.julia_version))")
 
 function render(ls::BB1LoadCheckStep)
     package_key = step_key(ls.package)
     return Dict(
         :key => step_key(ls),
-        :label => ":julia: load JLL -- $(ls.package.project) -- Julia $(ls.julia_version)",
+        :label => ":julia: load JLL -- $(ls.package.project) -- $(ls.package.platform.triplet) -- Julia $(ls.julia_version)",
         :depends_on => [package_key],
-        :agents => agent(),
+        :agents => ls.package.platform.agents,
         :plugins => [
-            "JuliaCI/julia#v1" => Dict("version" => ls.julia_version),
+            # The check uses its own depot, with its own copy of `General`
+            "JuliaCI/julia#v1" => Dict("version" => ls.julia_version, "update_registry" => false),
         ],
         :timeout_in_minutes => 60,
         :commands => [
             "buildkite-agent artifact download jll-depot.tar.gz . --step $(package_key)",
-            ".ci/load_check/load_check.sh jll-depot.tar.gz",
+            "julia .ci/load_check/load_check.jl jll-depot.tar.gz",
         ],
         :env => merge(env(), Dict("LOAD_CHECK_PACKAGE_STEP" => package_key)),
     )

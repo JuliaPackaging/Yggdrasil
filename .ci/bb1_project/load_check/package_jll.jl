@@ -1,8 +1,8 @@
 # Packages the JLL of a BinaryBuilder (v1) project from the tarballs of the builds that the
-# load-check agents can load (see `loadable_on_load_check_agent()`), without deploying it
-# anywhere, for `.ci/load_check/load_check.sh`.
+# load-check agents of some platforms can load (see `load_check_platform()`), without
+# deploying it anywhere, for `.ci/load_check/load_check.jl`.
 #
-#   julia package_jll.jl <meta.json> <products dir> <out dir>
+#   julia package_jll.jl <meta.json> <products dir> <out dir> <load-check platform>...
 #
 # `<meta.json>` is what `build_tarballs.jl --meta-json` wrote, and `<products dir>` holds
 # the tarballs of those builds.  Into `<out dir>` it writes
@@ -23,7 +23,7 @@ using TOML
 using Base: SHA1, UUID
 include(joinpath(@__DIR__, "utils.jl"))
 
-function generate_jll(objs, merged, products_dir::String)
+function generate_jll(objs, merged, products_dir::String, check_platforms)
     name = merged["name"]
     build_version = BinaryBuilder.get_next_wrapper_version(name, merged["version"])
     code_dir = joinpath(mktempdir(), "$(name)_jll")
@@ -33,7 +33,7 @@ function generate_jll(objs, merged, products_dir::String)
     # sources for different platforms; each call wrote one of `objs`.
     from_scratch = true
     for obj in objs
-        platforms = filter(loadable_on_load_check_agent, obj["platforms"])
+        platforms = filter(p -> load_check_platform(p) in check_platforms, obj["platforms"])
         isempty(platforms) && continue
         julia_compat = get(obj, "julia_compat", BinaryBuilder.DEFAULT_JULIA_VERSION_SPEC)
         augment_platform_block = get(obj, "augment_platform_block", "")
@@ -54,7 +54,7 @@ function generate_jll(objs, merged, products_dir::String)
         )
         from_scratch = false
     end
-    from_scratch && error("No platform of $(name) can be loaded on the load-check agents")
+    from_scratch && error("$(name) has no build for $(join(check_platforms, ", "))")
     return code_dir
 end
 
@@ -136,9 +136,9 @@ function export_artifacts(code_dir::String, products_dir::String, artifacts_dir:
     end
 end
 
-function main(meta_path, products_dir, out_dir)
+function main(meta_path, products_dir, out_dir, check_platforms...)
     objs, merged = read_meta(meta_path)
-    code_dir = generate_jll(objs, merged, abspath(products_dir))
+    code_dir = generate_jll(objs, merged, abspath(products_dir), check_platforms)
 
     project = TOML.parsefile(joinpath(code_dir, "Project.toml"))
     name, version = project["name"], project["version"]

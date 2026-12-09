@@ -13,10 +13,14 @@ function read_meta(path::AbstractString)
     return objs, merged
 end
 
-# Whether the load-check agents (x86_64 Linux, glibc) can load a build for platform `p`.
-# Only the architecture, OS and libc matter here: which of a platform's other variants
-# (C++ string ABI, libgfortran version, Julia version, ...) gets loaded depends on the Julia
-# that runs the check, so all of them are packaged.
-loadable_on_load_check_agent(::AnyPlatform) = true
-loadable_on_load_check_agent(p::AbstractPlatform) =
-    arch(p) == "x86_64" && os(p) == "linux" && libc(p) == "glibc"
+# The platform whose load-check agents can load a build for platform `p`, as the base
+# triplet that names it in `BB1_LOAD_CHECK_PLATFORMS` of `.buildkite/utils.jl`, e.g.
+# `x86_64-linux-gnu` or `aarch64-apple-darwin`; `any` for a platform-independent build.
+# Only the architecture, OS, libc and call ABI matter here: which of a platform's other
+# variants (C++ string ABI, libgfortran version, Julia version, ...) gets loaded depends on
+# the Julia that runs the check, so all of them are packaged.
+load_check_platform(::AnyPlatform) = "any"
+function load_check_platform(p::AbstractPlatform)
+    base = filter(((tag, value),) -> tag in ("libc", "call_abi"), tags(p))
+    return triplet(Platform(arch(p), os(p); (Symbol(tag) => value for (tag, value) in base)...))
+end

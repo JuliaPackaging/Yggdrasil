@@ -4,13 +4,13 @@
 #
 # From the metadata that `build_tarballs.jl --meta-json` wrote, it writes
 #
-#   platforms       the triplets of the platforms whose builds the load-check agents can
-#                   load (see `loadable_on_load_check_agent()`), as `generate_platforms.jl`
-#                   spells them; the JLL is packaged from these builds alone
+#   platforms       for each platform that load-check agents might run on (see
+#                   `load_check_platform()`), the triplets of the platforms whose builds
+#                   they can load, as `generate_platforms.jl` spells them
 #   julia_versions  the Julia versions to load the JLL on: every minor version that its
 #                   `julia` compat allows, up to the latest release
 #
-# for `.buildkite/generator.jl`.  Without such a platform, there is nothing to check.
+# for `.buildkite/generator.jl`, which knows the platforms that have such agents.
 
 using Downloads, TOML
 include(joinpath(@__DIR__, "utils.jl"))
@@ -47,10 +47,13 @@ end
 
 function main(meta_path, plan_path)
     _, merged = read_meta(meta_path)
-    platforms = filter(loadable_on_load_check_agent, merged["platforms"])
+    platforms = Dict{String,Vector{String}}()
+    for platform in merged["platforms"]
+        push!(get!(platforms, load_check_platform(platform), String[]), triplet(platform))
+    end
     plan = Dict(
-        "platforms" => triplet.(platforms),
-        "julia_versions" => isempty(platforms) ? String[] : julia_versions(merged["julia_compat"], latest_julia_minor()),
+        "platforms" => platforms,
+        "julia_versions" => julia_versions(merged["julia_compat"], latest_julia_minor()),
     )
     open(io -> TOML.print(io, plan), plan_path, "w")
 end

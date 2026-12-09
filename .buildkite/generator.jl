@@ -142,26 +142,32 @@ function bb1_build_steps!(group_steps, project)
     end
 end
 
-# On pull requests, the JLL of a BinaryBuilder (v1) project is packaged, without deploying
-# it, from the builds that the load-check agents can load, then installed and loaded on
-# every minor version of Julia that its `julia` compat allows (see
-# `.ci/bb1_project/load_check/plan.jl`).  The check waits only for those builds; if there
-# are none, e.g. for a Windows-only project, there is no check.  Neither is there one
-# without builds, nor for the projects that reuse tarballs of their previous release, whose
-# builds may not include the ones to load.
+# On pull requests, the JLL of a BinaryBuilder (v1) project is load-checked on each of the
+# `BB1_LOAD_CHECK_PLATFORMS` that it has builds for: it is packaged, without deploying it,
+# from those builds alone, then installed and loaded on agents of that platform, on the
+# Julia versions that its `julia` compat allows (see `.ci/bb1_project/load_check/plan.jl`
+# and `load_check_julia_versions()`).  The check of a platform waits only for its builds.
+# There is no check without builds, nor for the projects that reuse tarballs of their
+# previous release, whose builds may not include the ones to load.
 bb1_load_checked(project) =
     IS_PR && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE) && project ∉ REUSE_TARBALLS
 bb1_load_check_plan_path(project) = joinpath(YGGDRASIL_BASE, "$(basename(project)).load_check.toml")
 
 function bb1_load_check_steps!(steps, project, build_steps)
     plan = Pkg.TOML.parsefile(bb1_load_check_plan_path(project))
-    loadable_builds = filter(bs -> bs.platform in plan["platforms"], build_steps)
-    isempty(loadable_builds) && return
-    println("[$(project)] load check on Julia $(join(plan["julia_versions"], ", "))")
-    ps = BB1PackageStep(project, loadable_builds)
-    push!(steps, render(ps))
-    for julia_version in plan["julia_versions"]
-        push!(steps, render(BB1LoadCheckStep(ps, julia_version)))
+    for (i, lp) in enumerate(BB1_LOAD_CHECK_PLATFORMS)
+        # The first platform also checks the platform-independent JLLs
+        check_platforms = i == 1 ? [lp.triplet, "any"] : [lp.triplet]
+        triplets = reduce(vcat, [get(plan["platforms"], p, String[]) for p in check_platforms])
+        loadable_builds = filter(bs -> bs.platform in triplets, build_steps)
+        julia_versions = load_check_julia_versions(lp, Vector{String}(plan["julia_versions"]))
+        (isempty(loadable_builds) || isempty(julia_versions)) && continue
+        println("[$(project)] $(lp.triplet): load check on Julia $(join(julia_versions, ", "))")
+        ps = BB1PackageStep(project, lp, check_platforms, loadable_builds)
+        push!(steps, render(ps))
+        for julia_version in julia_versions
+            push!(steps, render(BB1LoadCheckStep(ps, julia_version)))
+        end
     end
 end
 
