@@ -18,14 +18,16 @@ BUILD_DIR="${WORKSPACE}/srcdir/build_sparseinv"
 
 mkdir -p "${BUILD_DIR}" "${libdir}" "${includedir}"
 
-cp "${SRC_DIR}/sparseinv.c" "${BUILD_DIR}/sparseinv.c"
-cp "${SRC_DIR}/sparseinv_sym.c" "${BUILD_DIR}/sparseinv_sym.c"
 cp "${SRC_DIR}/sparseinv.h" "${BUILD_DIR}/sparseinv.h"
+cp "${SRC_DIR}/sparseinv_sym.c" "${BUILD_DIR}/sparseinv_sym.c"
+cp "${SRC_DIR}/sparseinv_asym.c" "${BUILD_DIR}/sparseinv_asym.c"
+cp "${SRC_DIR}/sparseinv_block.c" "${BUILD_DIR}/sparseinv_block.c"
+
 
 cd "${BUILD_DIR}"
 
 gcc -O2 -std=c11 -Wall -Wextra -Wpedantic -fPIC -I. -shared \
-    sparseinv.c sparseinv_sym.c -lm \
+    sparseinv_sym.c sparseinv_asym.c sparseinv_block.c -lm \
     -o "${libdir}/libsparseinv.${dlext}"
 
 cp "${BUILD_DIR}/sparseinv.h" "${includedir}/sparseinv.h"
