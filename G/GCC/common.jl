@@ -383,6 +383,10 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
             mkdir -p $(dirname ${extract_dir}/${plugin_dir})
             mv ${extract_dir}/gcc_plugin ${extract_dir}/${plugin_dir}
         fi
+        # The link and LTO programs go into `GCC_link_tools`
+        for tool in collect2 lto-wrapper lto1 liblto_plugin; do
+            rm -rf ${extract_dir}/libexec/gcc/${target}/${gcc_version}/${tool}*
+        done
         """,
         [
             ExecutableProduct("\${target}-gcc", :gcc),
@@ -396,10 +400,12 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
         audit_config = host_audit_config,
     )
 
+    link_tools_spec = gcc_link_tools_spec(host_spec, platform, host_audit_config)
+
     # A Canadian cross builds no target libraries (see the build script)
     build_machine = get_target_spec_by_name(build, "build").platform.target
     if triplet(gcc_platform(platform.host)) != triplet(gcc_platform(build_machine))
-        return ExtractSpec[gcc_spec]
+        return ExtractSpec[gcc_spec, link_tools_spec]
     end
 
     return ExtractSpec[
@@ -454,7 +460,41 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
             platform = platform.target,
         ),
         gcc_spec,
+        link_tools_spec,
     ]
+end
+
+"""
+    gcc_link_tools_spec(host_spec, platform::CrossPlatform, audit_config)
+
+The `GCC_link_tools` extraction: the programs that the driver of every GCC language runs to
+link (`collect2`) and for link-time optimization (`lto-wrapper`, `lto1`, `liblto_plugin`),
+for the `CrossPlatform(host => target)`.  `GCC_jll` leaves them out, so that a compiler for
+another language (`GFortran_jll`) can be installed with them alone rather than all of GCC.
+The `lto1` and the driver must be of the same GCC version.
+"""
+function gcc_link_tools_spec(host_spec, platform::CrossPlatform, audit_config)
+    return ExtractSpec(
+        raw"""
+        for tool in collect2 lto-wrapper lto1 liblto_plugin; do
+            extract ${prefix}/libexec/gcc/${target}/${gcc_version}/${tool}*
+        done
+        """,
+        [
+            # A `FileProduct`, as the programs are not in `bin`; `.exe` for a Windows host.
+            # No product for `lto1`, which GCC 6 for macOS lacks.
+            FileProduct([
+                    raw"libexec/gcc/${target}/${gcc_version}/collect2",
+                    raw"libexec/gcc/${target}/${gcc_version}/collect2.exe",
+                ],
+                :collect2,
+            ),
+        ],
+        host_spec;
+        jll_name = "GCC_link_tools",
+        platform,
+        audit_config,
+    )
 end
 
 function libstdcxx_sanitized_extract_specs(build::BuildConfig, platform::AbstractPlatform)
