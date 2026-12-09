@@ -19,7 +19,7 @@ julia_compat = "1.9" # = FINUFFT.jl compat
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/flatironinstitute/finufft.git", commit_hash)
+    GitSource("https://github.com/flatironinstitute/finufft.git", commit_hash; tag="$(version)")
 ]
 
 # Build script: cufinufft, all possible archs available for each CUDA version
