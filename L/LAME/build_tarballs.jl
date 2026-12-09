@@ -13,6 +13,16 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/lame-*
 
+# LAME 3.101's experimental ID3 Unicode code passes UTF-16 strings where it
+# declares UTF-8 ones (libmp3lame/id3tag.c), and the frontend calls the *_ucs2
+# ID3 functions, which lame.h no longer declares but libmp3lame still exports
+# (frontend/parse.c). Newer GCC and Clang reject both; keep them warnings.
+export CFLAGS="-Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration"
+
+# The UTF-8 ID3 functions new in 3.101 are in lame.h and lame.def, but missing
+# from the export list for other platforms, so the frontend fails to link.
+printf '%s\n' id3tag_set_textinfo_utf8 id3tag_set_comment_utf8 >> include/libmp3lame.sym
+
 # LAME 3.101 no longer bundles the mpglib MP3 decoder; it decodes with libmpg123
 # instead. Without it, configure silently builds a library that cannot decode.
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} \
