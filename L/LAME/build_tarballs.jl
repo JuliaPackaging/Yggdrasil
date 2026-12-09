@@ -1,26 +1,48 @@
-# Note that this script can accept some limited command-line arguments, run
-# `julia build_tarballs.jl --help` to see a usage message.
-using BinaryBuilder
+using BinaryBuilder2
 
 name = "LAME"
-version_string = "3.100"
-version = v"3.100.3"
+version = v"3.101"
 
-# Collection of sources required to build liblame
+# Collection of sources required to complete build
 sources = [
-    ArchiveSource("https://downloads.sourceforge.net/project/lame/lame/$(version_string)/lame-$(version_string).tar.gz",
-                  "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"),
+    ArchiveSource("https://downloads.sourceforge.net/project/lame/lame/$(version.major).$(version.minor)/lame-$(version.major).$(version.minor).tar.gz",
+                  "7578af6eebd578b2bd64e468fac4ae1f03670a7e028166e67f855674b9b6aeac"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
-cd $WORKSPACE/srcdir/lame-*
-sed -i '2d' include/libmp3lame.sym
-apk add nasm
-if [[ $(uname -m) == i?86 ]]; then
-    sed -i -e 's/<xmmintrin.h/&.nouse/' configure
+cd ${WORKSPACE}/srcdir/lame-*
+
+# LAME 3.101's experimental ID3 Unicode code passes UTF-16 strings where it
+# declares UTF-8 ones (libmp3lame/id3tag.c), and the frontend calls the *_ucs2
+# ID3 functions, which lame.h no longer declares but libmp3lame still exports
+# (frontend/parse.c). Newer GCC and Clang reject both; keep them warnings.
+export CFLAGS="-Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration"
+
+# The frontend calls functions that the shared libmp3lame does not export, so
+# it fails to link without a static libmp3lame: the UTF-8 ID3 functions new in
+# 3.101 (in lame.h and lame.def, but missing from the export list for other
+# platforms), and, with the mpg123 decoder, the internal hip_finish_pinfo.
+printf '%s\n' id3tag_set_textinfo_utf8 id3tag_set_comment_utf8 hip_finish_pinfo >> include/libmp3lame.sym
+
+FLAGS=
+if [[ ${target} == *-apple-* ]]; then
+    # Don't link the frontend against the SDK's libncurses and libiconv, which
+    # BinaryBuilder2's auditor does not know as system libraries. This only
+    # drops terminal-width detection and the Unicode ID3 tag options of `lame`.
+    # langinfo.h is only used together with iconv, and parse.c fails to
+    # compile with it but without iconv.
+    FLAGS="ac_cv_lib_termcap_initscr=no ac_cv_lib_curses_initscr=no ac_cv_lib_ncurses_initscr=no"
+    FLAGS="${FLAGS} am_cv_func_iconv=no ac_cv_header_langinfo_h=no"
 fi
-./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} --disable-static
+
+# LAME 3.101 no longer bundles the mpglib MP3 decoder; it decodes with libmpg123
+# instead. Without it, configure silently builds a library that cannot decode.
+./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} \
+    --disable-static \
+    --enable-decoder \
+    ${FLAGS}
+grep -q '^#define HAVE_MPG123 1' config.h
 make -j${nproc}
 make install
 """
@@ -35,9 +57,19 @@ products = [
     LibraryProduct("libmp3lame", :libmp3lame),
 ]
 
-# Dependencies that must be installed before this package can be built
-dependencies = Dependency[
+# The first version built by BinaryBuilder2, whose audit can't resolve the
+# libraries of JLLs built by BinaryBuilder 1
+target_dependencies = [
+    JLLSource("mpg123_jll"; version=v"1.34.0"),
 ]
 
-# Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.6")
+build_tarballs(;
+    src_name = name,
+    src_version = version,
+    sources,
+    script,
+    platforms,
+    products,
+    target_dependencies,
+    julia_compat = "1.10",
+)
