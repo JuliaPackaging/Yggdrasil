@@ -15,11 +15,11 @@ name = "cufinufft"
 version = v"2.6.0"
 commit_hash = "dba30cc661af060250d1720f79e7828f0489976a" # 2.6.0
 preferred_gcc_version = v"13" # Will not build otherwise
-julia_compat = "1.9" # = FINUFFT.jl compat
+julia_compat = "1.10" # = FINUFFT.jl compat
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/flatironinstitute/finufft.git", commit_hash; tag="$(version)")
+    GitSource("https://github.com/flatironinstitute/finufft.git", commit_hash; tag="v$(version)")
 ]
 
 # Build script: cufinufft, all possible archs available for each CUDA version

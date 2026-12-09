@@ -14,11 +14,11 @@ commit_hash = "dba30cc661af060250d1720f79e7828f0489976a" # 2.6.0
 # compiler and how well it vectorizes code.
 preferred_gcc_version = v"13"
 preferred_llvm_version = v"13.0.1+1"
-julia_compat = "1.9" # = FINUFFT.jl compat
+julia_compat = "1.10" # = FINUFFT.jl compat
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/flatironinstitute/finufft.git", commit_hash; tag="$(version)")
+    GitSource("https://github.com/flatironinstitute/finufft.git", commit_hash; tag="v$(version)")
 ]
 
 # Bash recipe for building across all platforms
