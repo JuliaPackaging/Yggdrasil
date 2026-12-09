@@ -7,9 +7,11 @@ version = v"0.3.1"
 
 # Collection of sources required to complete the build
 sources = [
-    # Voro++ has no Yggdrasil recipe of its own and the wrapper links it
-    # statically.  Its only tag, v0.4.6, predates the CMake build system, so
-    # pin the last commit of master instead.
+    # Voro++ is compiled in this recipe rather than consumed as a JLL: there is
+    # no existing JLL, and upstream's only release tag (v0.4.6, 2013) predates its
+    # CMake build system, so a separate recipe would build an untagged commit
+    # under an invented version. The library is linked statically and only its license is
+    # shipped. Split this into BuildDependency once a JLL exists.
     GitSource("https://github.com/chr1shr/voro.git",
               "2cb6cefc690be1c653bfb8e65559ee8441c0b21f"),
     GitSource("https://github.com/vvpisarev/voropp-cxxwrap-julia.git",
@@ -17,11 +19,15 @@ sources = [
               tag="v$(version)"),
 ]
 
-# Bash recipe for building across all platforms
+#=
+Bash recipe for building across all platforms
+Voro++ static lib installed in a temporary directory which
+will not be included in the JLL package
+=#
 script = raw"""
 cd ${WORKSPACE}/srcdir/voro
 cmake -B build \
-    -DCMAKE_INSTALL_PREFIX=${prefix} \
+    -DCMAKE_INSTALL_PREFIX=${WORKSPACE}/voro \
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DCMAKE_BUILD_TYPE=Release \
@@ -30,10 +36,12 @@ cmake -B build \
     -DVORO_ENABLE_DOXYGEN=OFF
 cmake --build build --parallel ${nproc}
 cmake --install build
-install -Dvm 644 LICENSE ${prefix}/share/licenses/voro/LICENSE
+install -Dvm 644 LICENSE ${prefix}/share/licenses/${SRC_NAME}/LICENSE.voro
 
 cd ${WORKSPACE}/srcdir/voropp-cxxwrap-julia
 cmake -B build \
+    -DVORO_DIR=${WORKSPACE}/voro/lib/cmake/VORO
+    -DCMAKE_PREFIX_PATH=$CMAKE_PREFIX_PATH:${WORKSPACE}/voro
     -DCMAKE_INSTALL_PREFIX=${prefix} \
     -DCMAKE_FIND_ROOT_PATH=${prefix} \
     -DJulia_PREFIX=${prefix} \
