@@ -19,9 +19,11 @@ cd ${WORKSPACE}/srcdir/lame-*
 # (frontend/parse.c). Newer GCC and Clang reject both; keep them warnings.
 export CFLAGS="-Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration"
 
-# The UTF-8 ID3 functions new in 3.101 are in lame.h and lame.def, but missing
-# from the export list for other platforms, so the frontend fails to link.
-printf '%s\n' id3tag_set_textinfo_utf8 id3tag_set_comment_utf8 >> include/libmp3lame.sym
+# The frontend calls functions that the shared libmp3lame does not export, so
+# it fails to link without a static libmp3lame: the UTF-8 ID3 functions new in
+# 3.101 (in lame.h and lame.def, but missing from the export list for other
+# platforms), and, with the mpg123 decoder, the internal hip_finish_pinfo.
+printf '%s\n' id3tag_set_textinfo_utf8 id3tag_set_comment_utf8 hip_finish_pinfo >> include/libmp3lame.sym
 
 # LAME 3.101 no longer bundles the mpglib MP3 decoder; it decodes with libmpg123
 # instead. Without it, configure silently builds a library that cannot decode.
