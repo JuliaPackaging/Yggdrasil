@@ -72,10 +72,10 @@ in the trusted registration job.
   without secrets generates its JLL from their tarballs alone, as registration
   would after a merge, but deploys nothing (see
   `.ci/bb1_project/load_check/`).  The next steps install that JLL and load
-  it and its products (see `.ci/load_check/`) on the oldest Julia version that
-  its `julia` compat allows, with no floor, on the LTS release (if the compat
-  allows it), and on the newest one, usually the latest Julia release.  A JLL that fails on the oldest should raise its
-  `julia_compat`.  There is no check
+  it and its products (see `.ci/load_check/`) on every minor version of Julia
+  that its `julia` compat allows, with no floor, up to the latest release, as
+  General's AutoMerge installs it on all of them.  A JLL that fails on the
+  oldest ones should raise its `julia_compat`.  There is no check
   for a project without such a build, for a `[skip build]` commit, or for the
   projects in `REUSE_TARBALLS`.
 * The `build_step` and `trigger_registration_step` helpers live in

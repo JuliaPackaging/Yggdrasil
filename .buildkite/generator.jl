@@ -143,8 +143,8 @@ function bb1_build_steps!(group_steps, project)
 end
 
 # On pull requests, the JLL of a BinaryBuilder (v1) project is packaged, without deploying
-# it, from the builds that the load-check agents can load, then installed and loaded on the
-# oldest and the newest Julia that its `julia` compat allows, and on the LTS release (see
+# it, from the builds that the load-check agents can load, then installed and loaded on
+# every minor version of Julia that its `julia` compat allows (see
 # `.ci/bb1_project/load_check/plan.jl`).  The check waits only for those builds; if there
 # are none, e.g. for a Windows-only project, there is no check.  Neither is there one
 # without builds, nor for the projects that reuse tarballs of their previous release, whose

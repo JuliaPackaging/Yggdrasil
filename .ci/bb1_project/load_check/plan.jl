@@ -7,29 +7,42 @@
 #   platforms       the triplets of the platforms whose builds the load-check agents can
 #                   load (see `loadable_on_load_check_agent()`), as `generate_platforms.jl`
 #                   spells them; the JLL is packaged from these builds alone
-#   julia_versions  the Julia versions to load the JLL on: the oldest and the newest that
-#                   its `julia` compat allows, and the LTS release if it allows that
+#   julia_versions  the Julia versions to load the JLL on: every minor version that its
+#                   `julia` compat allows, up to the latest release
 #
 # for `.buildkite/generator.jl`.  Without such a platform, there is nothing to check.
 
-using TOML
+using Downloads, TOML
 include(joinpath(@__DIR__, "utils.jl"))
 
-# The current long-term support release of Julia
-const LTS_JULIA = v"1.10"
+# Where Julia's releases are listed
+const VERSIONS_URL = "https://julialang-s3.julialang.org/bin/versions.json"
 
-# The oldest and the newest Julia (as a version for the `JuliaCI/julia` Buildkite plugin)
-# that the `julia` compat specifier allows, and between them `LTS_JULIA` if it allows that.  There is no floor: a JLL that does not load on
-# the oldest Julia it claims to support should raise its `julia_compat`.
-function julia_versions(julia_compat::AbstractString)
+# The minor version of the latest stable release of Julia v1.  If the list of releases
+# cannot be downloaded, that of the Julia running this script, which the pipeline keeps
+# close to the latest.
+function latest_julia_minor()
+    try
+        versions = BinaryBuilder.JSON.parsefile(Downloads.download(VERSIONS_URL))
+        stable = [VersionNumber(v) for (v, info) in versions if get(info, "stable", false)]
+        return maximum(v.minor for v in stable if v.major == 1)
+    catch e
+        @warn("Cannot determine the latest Julia release from $(VERSIONS_URL)", exception=e)
+        return VERSION.minor
+    end
+end
+
+# Every minor version of Julia (as a version for the `JuliaCI/julia` Buildkite plugin) that
+# the `julia` compat specifier allows, up to the latest release `1.<latest_minor>`.  Each
+# of them ships other versions of the JLLs that are standard libraries, so the JLL may fail
+# to resolve on any one of them, as it then would when General's AutoMerge installs it on
+# all of them.  There is no floor: a JLL that does not load on the oldest Julia it claims to
+# support should raise its `julia_compat`.
+function julia_versions(julia_compat::AbstractString, latest_minor::Integer)
     spec = Pkg.Types.semver_spec(julia_compat)
-    allowed(minor) = VersionNumber(1, minor, 99) in spec
-    minors = filter(allowed, 0:99)
-    isempty(minors) && error("The julia compat \"$(julia_compat)\" allows no Julia v1")
-    # A compat without an upper bound within v1 is checked on the latest release
-    newest = allowed(99) ? "1" : "1.$(maximum(minors))"
-    lts = LTS_JULIA.minor in minors ? ["1.$(LTS_JULIA.minor)"] : String[]
-    return unique(["1.$(minimum(minors))"; lts; newest])
+    minors = filter(minor -> VersionNumber(1, minor, 99) in spec, 0:latest_minor)
+    isempty(minors) && error("The julia compat \"$(julia_compat)\" allows no Julia up to v1.$(latest_minor)")
+    return ["1.$(minor)" for minor in minors]
 end
 
 function main(meta_path, plan_path)
@@ -37,7 +50,7 @@ function main(meta_path, plan_path)
     platforms = filter(loadable_on_load_check_agent, merged["platforms"])
     plan = Dict(
         "platforms" => triplet.(platforms),
-        "julia_versions" => isempty(platforms) ? String[] : julia_versions(merged["julia_compat"]),
+        "julia_versions" => isempty(platforms) ? String[] : julia_versions(merged["julia_compat"], latest_julia_minor()),
     )
     open(io -> TOML.print(io, plan), plan_path, "w")
 end
