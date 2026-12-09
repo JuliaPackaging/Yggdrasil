@@ -1,19 +1,17 @@
-# Note that this script can accept some limited command-line arguments, run
-# `julia build_tarballs.jl --help` to see a usage message.
-using BinaryBuilder
+using BinaryBuilder2
 
 name = "mpg123"
-version = v"1.33.7"
+version = v"1.34.1"
 
-# Collection of sources required to build mpg123
+# Collection of sources required to complete build
 sources = [
     ArchiveSource("https://downloads.sourceforge.net/sourceforge/mpg123/mpg123-$(version).tar.bz2",
-                  "31d0e35a4ca567ec9b5ebda6c3062bb4435d6d3eacd6ef0d95cadd7854dc03ee"),
+                  "e96ff1978a60511fa2e23c06bcd056d81f57e2a11de7d3dcbbaca71975fcb0ad"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
-cd $WORKSPACE/srcdir/mpg123-*/
+cd ${WORKSPACE}/srcdir/mpg123-*/
 sed -i "s/ -ffast-math//" configure
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} --enable-int-quality
 make -j${nproc}
@@ -34,9 +32,12 @@ products = [
     ExecutableProduct("out123", :out123),
 ]
 
-# Dependencies that must be installed before this package can be built
-dependencies = [
-]
-
-# Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.6")
+build_tarballs(;
+    src_name = name,
+    src_version = version,
+    sources,
+    script,
+    platforms,
+    products,
+    julia_compat = "1.10",
+)
