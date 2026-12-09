@@ -8,10 +8,13 @@ version = v"0.3.1"
 # Collection of sources required to complete the build
 sources = [
     # Voro++ is compiled in this recipe rather than consumed as a JLL: there is
-    # no existing JLL, and upstream's only release tag (v0.4.6, 2013) predates its
+    # no existing JLL and no other projects depend on a Voro++ library.
+    # Upstream's only release tag (v0.4.6, 2013) predates its
     # CMake build system, so a separate recipe would build an untagged commit
-    # under an invented version. The library is linked statically and only its license is
-    # shipped. Split this into BuildDependency once a JLL exists.
+    # under an invented version.
+    # The dependency is built with the package and linked statically.
+    # Voro++ development files are not shipped with the artifact, only the license.
+    # This will split into BuildDependency once a Voro++ JLL is published.
     GitSource("https://github.com/chr1shr/voro.git",
               "2cb6cefc690be1c653bfb8e65559ee8441c0b21f"),
     GitSource("https://github.com/vvpisarev/voropp-cxxwrap-julia.git",
@@ -40,10 +43,8 @@ install -Dvm 644 LICENSE ${prefix}/share/licenses/${SRC_NAME}/LICENSE.voro
 
 cd ${WORKSPACE}/srcdir/voropp-cxxwrap-julia
 cmake -B build \
-    -DVORO_DIR=${WORKSPACE}/voro/lib/cmake/VORO
-    -DCMAKE_PREFIX_PATH=$CMAKE_PREFIX_PATH:${WORKSPACE}/voro
     -DCMAKE_INSTALL_PREFIX=${prefix} \
-    -DCMAKE_FIND_ROOT_PATH=${prefix} \
+    -DCMAKE_FIND_ROOT_PATH="${prefix};${WORKSPACE}/voro" \
     -DJulia_PREFIX=${prefix} \
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
     -DCMAKE_BUILD_TYPE=Release
