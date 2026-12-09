@@ -23,6 +23,9 @@ script = raw"""
 cd "${WORKSPACE}/srcdir"
 (cd SCTL && atomic_patch -p1 ../patches/SCTL-exact-near.patch)
 (cd pvfmm && atomic_patch -p1 ../patches/pvfmm-skip-ulist.patch)
+if [[ "${target}" == *-apple-darwin* ]]; then
+    (cd SCTL && atomic_patch -p1 ../patches/SCTL-macos-compat.patch)
+fi
 
 openmp_cxxflags="-fopenmp"
 openmp_ldflags="-fopenmp"
@@ -64,8 +67,8 @@ if [[ "${target}" == aarch64-* ]]; then
 fi
 """
 
-# SCTL uses std::aligned_alloc. Intel macOS needs the 10.15 SDK and deployment
-# target. The BinaryBuilder aarch64 macOS SDK is already new enough.
+# SCTL uses C++17 aligned new/delete. Keep Intel macOS deployment at 10.15,
+# above the 10.13 minimum for those operators.
 sources, script = require_macos_sdk("10.15", sources, script)
 
 # The BLAS adapter uses the 64-bit Fortran interface.
@@ -93,9 +96,8 @@ products = [LibraryProduct("libsctl_capi", :libsctl_capi)]
 dependencies = [
     # BLAS/LAPACK pointers are registered by the caller at runtime.
     Dependency("CompilerSupportLibraries_jll"; compat = "1.0.5", platforms = filter(Sys.islinux, platforms)),
-    # Use the verified build-time OpenMP version. Leave runtime compatibility
-    # unconstrained, since the generated JLL Project.toml resolves on every host.
-    Dependency("LLVMOpenMP_jll", v"18.1.7"; platforms = filter(Sys.isbsd, platforms)),
+    # Clang emits __kmpc_dispatch_deinit for OpenMP loops. libomp 18 lacks it.
+    Dependency("LLVMOpenMP_jll", v"19.1.7"; compat = "19.1.7 - 23", platforms = filter(Sys.isbsd, platforms)),
 ]
 
 # BinaryBuilder 0.6.6 can misclassify VEX vpgatherq* instructions in AVX2 builds
