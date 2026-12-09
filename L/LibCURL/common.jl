@@ -32,6 +32,7 @@ const curl_hashes = Dict(
     v"8.21.0" => "d9b327997999045a24cda50f3983e69e51c516bd8be6ef9842fc7f99135e33bb",
     v"8.22.0" => "d54dd598bf05927a726deb38df31c6a255ba83ff1de57c5d1464dac3ed8f44a1",
     v"8.23.0" => "e3de77cfa6367083c776a26647fc9f633b538c06c3baa73d931a252ac8f72b49",
+    v"8.24.0" => "879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4",
 )
 
 function build_libcurl(ARGS, name::String, version::VersionNumber; with_zstd=false)
