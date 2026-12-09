@@ -18,11 +18,10 @@ BUILD_DIR="${WORKSPACE}/srcdir/build_sparseinv"
 
 mkdir -p "${BUILD_DIR}" "${libdir}" "${includedir}"
 
-cp "${SRC_DIR}/sparseinv.h" "${BUILD_DIR}/sparseinv.h"
 cp "${SRC_DIR}/sparseinv_sym.c" "${BUILD_DIR}/sparseinv_sym.c"
 cp "${SRC_DIR}/sparseinv_asym.c" "${BUILD_DIR}/sparseinv_asym.c"
 cp "${SRC_DIR}/sparseinv_block.c" "${BUILD_DIR}/sparseinv_block.c"
-
+cp "${SRC_DIR}/sparseinv.h" "${BUILD_DIR}/sparseinv.h"
 
 cd "${BUILD_DIR}"
 
