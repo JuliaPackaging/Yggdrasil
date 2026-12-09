@@ -1,43 +1,34 @@
 using BinaryBuilder2
 
 name = "LAME"
-version = v"3.101"
+version = v"4.1"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://downloads.sourceforge.net/project/lame/lame/$(version.major).$(version.minor)/lame-$(version.major).$(version.minor).tar.gz",
-                  "7578af6eebd578b2bd64e468fac4ae1f03670a7e028166e67f855674b9b6aeac"),
+                  "9e429838b6f7d222c1c8b13aba22adf51a3dbb5e85ef835a1a9dc3d17967bb11"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd ${WORKSPACE}/srcdir/lame-*
 
-# LAME 3.101's experimental ID3 Unicode code passes UTF-16 strings where it
-# declares UTF-8 ones (libmp3lame/id3tag.c), and the frontend calls the *_ucs2
-# ID3 functions, which lame.h no longer declares but libmp3lame still exports
-# (frontend/parse.c). Newer GCC and Clang reject both; keep them warnings.
-export CFLAGS="-Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration"
-
-# The frontend calls functions that the shared libmp3lame does not export, so
-# it fails to link without a static libmp3lame: the UTF-8 ID3 functions new in
-# 3.101 (in lame.h and lame.def, but missing from the export list for other
-# platforms), and, with the mpg123 decoder, the internal hip_finish_pinfo.
-printf '%s\n' id3tag_set_textinfo_utf8 id3tag_set_comment_utf8 hip_finish_pinfo >> include/libmp3lame.sym
-
 FLAGS=
 if [[ ${target} == *-apple-* ]]; then
-    # Don't link the frontend against the SDK's libncurses and libiconv, which
-    # BinaryBuilder2's auditor does not know as system libraries. This only
-    # drops terminal-width detection and the Unicode ID3 tag options of `lame`.
-    # langinfo.h is only used together with iconv, and parse.c fails to
-    # compile with it but without iconv.
-    FLAGS="ac_cv_lib_termcap_initscr=no ac_cv_lib_curses_initscr=no ac_cv_lib_ncurses_initscr=no"
-    FLAGS="${FLAGS} am_cv_func_iconv=no ac_cv_header_langinfo_h=no"
+    # Don't link the frontend against the SDK's terminal library and libiconv,
+    # which BinaryBuilder2's auditor does not know as system libraries
+    # (https://github.com/JuliaPackaging/BinaryBuilder2.jl/issues/245). This
+    # only drops terminal-width detection and the Unicode ID3 tag options of
+    # `lame`. configure has no switch for the terminal library, so skip its
+    # search loop.
+    grep -q 'for lame_termcap_lib in termcap curses ncurses; do' configure
+    sed -i 's/for lame_termcap_lib in termcap curses ncurses; do/for lame_termcap_lib in; do/' configure
+    FLAGS="am_cv_func_iconv=no"
 fi
 
-# LAME 3.101 no longer bundles the mpglib MP3 decoder; it decodes with libmpg123
-# instead. Without it, configure silently builds a library that cannot decode.
+# Since 3.101, LAME no longer bundles the mpglib MP3 decoder; it decodes with
+# libmpg123 instead. Without it, configure silently builds a library that
+# cannot decode.
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} \
     --disable-static \
     --enable-decoder \
