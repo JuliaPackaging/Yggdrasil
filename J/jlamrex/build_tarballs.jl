@@ -9,6 +9,10 @@ include("../../L/libjulia/common.jl")
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
+# Limit to Julia 1.13–1.14 (dropping < 1.13 and 1.15-DEV) to keep the number of
+# release assets below GitHub's secondary rate limit during registration.
+filter!(v -> v"1.13" <= v < v"1.15", julia_versions)
+
 name = "jlamrex"
 version = v"0.1.0"
 
