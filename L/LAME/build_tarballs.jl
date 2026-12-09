@@ -25,11 +25,23 @@ export CFLAGS="-Wno-error=incompatible-pointer-types -Wno-error=implicit-functio
 # platforms), and, with the mpg123 decoder, the internal hip_finish_pinfo.
 printf '%s\n' id3tag_set_textinfo_utf8 id3tag_set_comment_utf8 hip_finish_pinfo >> include/libmp3lame.sym
 
+FLAGS=
+if [[ ${target} == *-apple-* ]]; then
+    # Don't link the frontend against the SDK's libncurses and libiconv, which
+    # BinaryBuilder2's auditor does not know as system libraries. This only
+    # drops terminal-width detection and the Unicode ID3 tag options of `lame`.
+    # langinfo.h is only used together with iconv, and parse.c fails to
+    # compile with it but without iconv.
+    FLAGS="ac_cv_lib_termcap_initscr=no ac_cv_lib_curses_initscr=no ac_cv_lib_ncurses_initscr=no"
+    FLAGS="${FLAGS} am_cv_func_iconv=no ac_cv_header_langinfo_h=no"
+fi
+
 # LAME 3.101 no longer bundles the mpglib MP3 decoder; it decodes with libmpg123
 # instead. Without it, configure silently builds a library that cannot decode.
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} \
     --disable-static \
-    --enable-decoder
+    --enable-decoder \
+    ${FLAGS}
 grep -q '^#define HAVE_MPG123 1' config.h
 make -j${nproc}
 make install
