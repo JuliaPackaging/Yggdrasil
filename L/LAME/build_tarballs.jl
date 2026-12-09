@@ -25,6 +25,14 @@ if [[ ${target} == *-apple-* ]]; then
     sed -i 's/for lame_termcap_lib in termcap curses ncurses; do/for lame_termcap_lib in; do/' configure
     FLAGS="am_cv_func_iconv=no"
 fi
+if [[ ${target} == *-mingw* || ${target} == i686-linux-musl ]]; then
+    # LAME's default hardening includes -fstack-protector-strong (and
+    # _FORTIFY_SOURCE), which on Windows links libssp-0.dll, which we don't
+    # ship, and on i686-linux-musl needs __stack_chk_fail_local, which the
+    # toolchain lacks. configure's probe links a program without any stack
+    # buffer and so accepts the flag anyway.
+    FLAGS="--disable-hardening"
+fi
 
 # Since 3.101, LAME no longer bundles the mpglib MP3 decoder; it decodes with
 # libmpg123 instead. Without it, configure silently builds a library that
