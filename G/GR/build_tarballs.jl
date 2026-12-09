@@ -10,7 +10,7 @@ version = v"0.73.28"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/sciapp/gr.git", tag="v0.73.28"),
+    GitSource("https://github.com/sciapp/gr.git", "83f3656604b1713f88619e76ee3e550fdcce469d"; tag="v0.73.28"),
     FileSource("https://github.com/sciapp/gr/releases/download/v$version/gr-$version.js",
                "5bf8075c567f01806c25f123159ddd2c11d3c41c588ce1adabc8a4fd1f7c8ff7", "gr.js"),
     ArchiveSource("https://github.com/roblabla/MacOSX-SDKs/releases/download/macosx14.0/MacOSX14.0.sdk.tar.xz",
