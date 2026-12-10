@@ -35,9 +35,8 @@ install -Dvm 755 "${deno_dir}/${deno_exe}" "${bindir}/${deno_exe}"
 platforms = [
     Platform("x86_64", "linux"; libc="glibc"),
     Platform("aarch64", "linux"; libc="glibc"),
-    # Upstream's binaries need macOS 12 (Darwin 21)
-    Platform("x86_64", "macos"; os_version="21"),
-    Platform("aarch64", "macos"; os_version="21"),
+    Platform("x86_64", "macos"),
+    Platform("aarch64", "macos"),
     Platform("x86_64", "windows"),
 ]
 
@@ -56,8 +55,9 @@ build_tarballs(;
     host_toolchains = [HostToolsToolchain()],
     target_toolchains = [],
     audit_config = platform -> AuditConfig(;
-        # Upstream's Linux binaries need glibc 2.27, newer than BinaryBuilder2's floor
-        check_runtime_requirements = !Sys.islinux(platform),
+        # Upstream's binaries need glibc 2.27 on Linux and macOS 12 on macOS, newer than
+        # BinaryBuilder2's glibc floor and its macOS 11.1 SDK allow
+        check_runtime_requirements = Sys.iswindows(platform),
         # Upstream's macOS binaries link against the system's /usr/lib/libiconv.2.dylib
         extra_system_libraries = Sys.isapple(platform) ? ["libiconv.2.dylib"] : String[],
     ),
