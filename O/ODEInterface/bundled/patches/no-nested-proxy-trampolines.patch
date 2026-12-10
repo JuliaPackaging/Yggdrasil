@@ -1,0 +1,390 @@
+Avoid nested procedure trampolines in bvp_m_proxy to keep the stack non-executable.
+See https://github.com/JuliaPackaging/Yggdrasil/issues/15896
+
+diff --git a/src/bvp_m_proxy.f90 b/src/bvp_m_proxy.f90
+index 47f0fc0..f139a75 100644
+--- a/src/bvp_m_proxy.f90
++++ b/src/bvp_m_proxy.f90
+@@ -410,6 +410,26 @@ module bvp_m_proxy
+     integer       :: state
+   end type bvp_sol_wrapper
+ 
++  ! Module-level state for C callback proxies (BVP_M-2 itself is non-reentrant
++  ! and uses module globals, so lifting proxies out of init_guess3_c / solve_c
++  ! avoids GCC nested-procedure stack trampolines without changing semantics).
++  integer(c_int64_t), save :: g_guess_no_odes = 0_c_int64_t
++  type(c_ptr), save :: g_guess_pthrough = C_NULL_PTR
++  procedure(guess_callback_c), pointer, save :: g_guess_fcn => null()
++
++  integer(c_int64_t), save :: g_solve_no_odes = 0_c_int64_t
++  integer(c_int64_t), save :: g_solve_no_par = 0_c_int64_t
++  integer(c_int64_t), save :: g_solve_no_left_bc = 0_c_int64_t
++  type(c_ptr), save :: g_solve_pthrough = C_NULL_PTR
++  procedure(f_callback_c), pointer, save :: g_f_fcn => null()
++  procedure(fpar_callback_c), pointer, save :: g_fpar_fcn => null()
++  procedure(Df_callback_c), pointer, save :: g_Df_fcn => null()
++  procedure(Dfpar_callback_c), pointer, save :: g_Dfpar_fcn => null()
++  procedure(bc_callback_c), pointer, save :: g_bc_fcn => null()
++  procedure(bcpar_callback_c), pointer, save :: g_bcpar_fcn => null()
++  procedure(Dbc_callback_c), pointer, save :: g_Dbc_fcn => null()
++  procedure(Dbcpar_callback_c), pointer, save :: g_Dbcpar_fcn => null()
++
+ contains
+ 
+   ! take sol_wrapper-pointer and generate a "handle" which can
+@@ -805,12 +825,19 @@ contains
+     !
+     double precision, dimension(x_len)         :: x_arr
+     double precision, dimension(p_len)         :: p_arr
+-    procedure(guess_callback_c), pointer       :: guess_fcn
++    integer(c_int64_t)                         :: prev_guess_no_odes
++    type(c_ptr)                                :: prev_guess_pthrough
++    procedure(guess_callback_c), pointer       :: prev_guess_fcn
+     type(bvp_sol_wrapper), pointer :: p_wrapper 
+     !
+     p_wrapper => handle_to_sol_wrapper(handle)
+     x_arr = x
+-    call c_f_procpointer(guess_fcn_ptr, guess_fcn)
++    prev_guess_no_odes = g_guess_no_odes
++    prev_guess_pthrough = g_guess_pthrough
++    prev_guess_fcn => g_guess_fcn
++    g_guess_no_odes = no_odes
++    g_guess_pthrough = guess_pthrough
++    call c_f_procpointer(guess_fcn_ptr, g_guess_fcn)
+ 
+     if (p_len > 0) then
+       p_arr = p
+@@ -821,19 +848,10 @@ contains
+       p_wrapper%sol = bvp_init(no_odes, no_left_bc, x_arr, guess_fcn_proxy, &
+                                max_num_subintervals=max_num_subintervals)
+     end if
++    g_guess_no_odes = prev_guess_no_odes
++    g_guess_pthrough = prev_guess_pthrough
++    g_guess_fcn => prev_guess_fcn
+     p_wrapper%state = 1
+-
+-    contains
+-      ! nested subroutine to make it possible to pass-through the
+-      ! guess_pthrough pointer to the caller.
+-      subroutine guess_fcn_proxy(x_point, guess_vector)
+-        ! In
+-        double precision,               intent(in)        :: x_point
+-        ! Out
+-        double precision, dimension(no_odes), intent(out) :: guess_vector
+-        !
+-        call guess_fcn(x_point, no_odes, guess_vector, guess_pthrough)
+-      end subroutine guess_fcn_proxy
+   end subroutine init_guess3_c
+ 
+   ! si_dim == 0  => si_matrix not given 
+@@ -964,6 +982,18 @@ contains
+       if (error == 0) then
+         error_ret(1:5) = -1.0d0
+         p_out => create_sol_wrapper()
++        g_solve_no_odes = int(no_odes, c_int64_t)
++        g_solve_no_par = int(no_par, c_int64_t)
++        g_solve_no_left_bc = int(no_left_bc, c_int64_t)
++        g_solve_pthrough = calls_pthrough
++        g_f_fcn => f_fcn
++        g_fpar_fcn => fpar_fcn
++        g_Df_fcn => Df_fcn
++        g_Dfpar_fcn => Dfpar_fcn
++        g_bc_fcn => bc_fcn
++        g_bcpar_fcn => bcpar_fcn
++        g_Dbc_fcn => Dbc_fcn
++        g_Dbcpar_fcn => Dbcpar_fcn
+         select case (fcn_flags)
+           case (0)        ! [pa][db][df][si] = [  ][  ][  ][  ]
+             p_out%sol = bvp_solver( sol_init=sol_init, &
+@@ -1136,6 +1166,9 @@ contains
+           case default
+             error = -100
+         end select
++        nullify(g_f_fcn, g_fpar_fcn, g_Df_fcn, g_Dfpar_fcn)
++        nullify(g_bc_fcn, g_bcpar_fcn, g_Dbc_fcn, g_Dbcpar_fcn)
++        g_solve_pthrough = C_NULL_PTR
+         error_ret(1) = cond
+         error_ret(2) = cerror
+         error_ret(3) = reerror
+@@ -1148,135 +1181,6 @@ contains
+       error = -1
+     end if
+ 
+-    contains 
+-      ! nested subroutines to make it possible to pass-through the
+-      ! calls_pthrough pointer to the caller.
+-
+-      ! RHS proxies
+-        subroutine f_fcn_proxy(x_point, y_state, f_values)
+-          ! In
+-          double precision,                     intent(in)  :: x_point
+-          double precision, dimension(no_odes), intent(in)  :: y_state
+-          ! Out
+-          double precision, dimension(no_odes), intent(out) :: f_values
+-          !
+-          call f_fcn(x_point, no_odes, y_state, &
+-                     no_odes, f_values, calls_pthrough)
+-        end subroutine f_fcn_proxy
+-
+-        subroutine fpar_fcn_proxy(x_point, y_state, params, f_values)
+-          ! In
+-          double precision,                     intent(in)  :: x_point
+-          double precision, dimension(no_odes), intent(in)  :: y_state
+-          double precision, dimension(no_par),  intent(in)  :: params
+-          ! Out
+-          double precision, dimension(no_odes), intent(out) :: f_values
+-          !
+-          ! write(*,*) "fpar_fcn_proxy xpoint=", x_point, " y_state=", y_state, &
+-          !            " params=", params
+-          call fpar_fcn(x_point, no_odes, y_state, &
+-                     no_par, params, &
+-                     no_odes, f_values, calls_pthrough)
+-        end subroutine fpar_fcn_proxy
+-
+-      ! DRHS proxies
+-        subroutine Df_fcn_proxy(x_point, y_state, dfdy_values)
+-          ! In
+-          double precision,                     intent(in)  :: x_point
+-          double precision, dimension(no_odes), intent(in)  :: y_state
+-          ! Out
+-          double precision, dimension(no_odes, no_odes), &
+-                                                intent(out) :: dfdy_values
+-          call Df_fcn(x_point, no_odes, y_state, &
+-                      no_odes, no_odes, dfdy_values, calls_pthrough)
+-        end subroutine Df_fcn_proxy
+-
+-        subroutine Dfpar_fcn_proxy(x_point, y_state, params, &
+-                                   dfdy_values, dfdp_values)
+-          ! In
+-          double precision,                     intent(in)  :: x_point
+-          double precision, dimension(no_odes), intent(in)  :: y_state
+-          double precision, dimension(no_par),  intent(in)  :: params
+-          ! Out
+-          double precision, dimension(no_odes, no_odes), &
+-                                                intent(out) :: dfdy_values
+-          double precision, dimension(no_odes, no_par), &
+-                                                intent(out) :: dfdp_values
+-          call Dfpar_fcn(x_point, no_odes, y_state, &
+-                      no_par, params, no_odes, no_odes, dfdy_values, &
+-                      no_odes, no_par, dfdp_values, calls_pthrough)
+-        end subroutine Dfpar_fcn_proxy
+-
+-      ! BC proxies
+-        subroutine bc_fcn_proxy(ya, yb, bca, bcb)
+-          ! In
+-          double precision, dimension(no_odes), intent(in)  :: ya
+-          double precision, dimension(no_odes), intent(in)  :: yb
+-          ! Out
+-          double precision, dimension(no_left_bc), intent(out) :: bca
+-          double precision, dimension(no_odes+no_par-no_left_bc), &
+-                                                   intent(out) :: bcb
+-          !
+-          call bc_fcn(no_odes, ya, no_odes, yb, no_left_bc, bca, &
+-            no_odes+no_par-no_left_bc, bcb, calls_pthrough)
+-        end subroutine bc_fcn_proxy
+-
+-        subroutine bcpar_fcn_proxy(ya, yb, params, bca, bcb)
+-          ! In
+-          double precision, dimension(no_odes), intent(in)  :: ya
+-          double precision, dimension(no_odes), intent(in)  :: yb
+-          double precision, dimension(no_par),  intent(in)  :: params
+-          ! Out
+-          double precision, dimension(no_left_bc), intent(out) :: bca
+-          double precision, dimension(no_odes+no_par-no_left_bc), &
+-                                                   intent(out) :: bcb
+-          !
+-          call bcpar_fcn(no_odes, ya, no_odes, yb, &
+-            no_par, params,  no_left_bc, bca, &
+-            no_odes+no_par-no_left_bc, bcb, calls_pthrough)
+-        end subroutine bcpar_fcn_proxy
+-
+-      ! DBC proxies
+-        subroutine Dbc_fcn_proxy(ya, yb, dya, dyb)
+-          ! In
+-          double precision, dimension(no_odes), intent(in)  :: ya
+-          double precision, dimension(no_odes), intent(in)  :: yb
+-          ! Out
+-          double precision, dimension(no_left_bc, no_odes), &
+-                                                intent(out) :: dya
+-          double precision, dimension(no_odes+no_par-no_left_bc, no_odes), &
+-                                                intent(out) :: dyb
+-          !
+-          call Dbc_fcn(no_odes, ya, no_odes, yb, &
+-                       no_left_bc, no_odes, dya, &
+-                       no_odes+no_par-no_left_bc, no_odes, dyb, &
+-                       calls_pthrough)
+-        end subroutine Dbc_fcn_proxy
+-
+-        subroutine Dbcpar_fcn_proxy(ya, yb, dya, dyb, p, dpa, dpb)
+-          ! In
+-          double precision, dimension(no_odes), intent(in)  :: ya
+-          double precision, dimension(no_odes), intent(in)  :: yb
+-          double precision, dimension(no_par),  intent(in)  :: p
+-          ! Out
+-          double precision, dimension(no_left_bc, no_odes), &
+-                                                intent(out) :: dya
+-          double precision, dimension(no_odes+no_par-no_left_bc, no_odes), &
+-                                                intent(out) :: dyb
+-          double precision, dimension(no_left_bc, no_par), &
+-                                                intent(out) :: dpa
+-          double precision, dimension(no_odes+no_par-no_left_bc, no_par), &
+-                                                intent(out) :: dpb
+-          !
+-          call Dbcpar_fcn(no_odes, ya, no_odes, yb, &
+-                       no_par, p, &
+-                       no_left_bc, no_odes, dya, &
+-                       no_odes+no_par-no_left_bc, no_odes, dyb, &
+-                       no_left_bc, no_par, dpa, &
+-                       no_odes+no_par-no_left_bc, no_par, dpb, &
+-                       calls_pthrough)
+-        end subroutine Dbcpar_fcn_proxy
+-
+   end function solve_c
+ 
+   ! error
+@@ -1495,6 +1399,145 @@ contains
+     end if
+   end function extend_sol_e_c
+ 
++  subroutine guess_fcn_proxy(x_point, guess_vector)
++    ! In
++    double precision, intent(in) :: x_point
++    ! Out
++    double precision, dimension(g_guess_no_odes), intent(out) :: guess_vector
++    !
++    call g_guess_fcn(x_point, g_guess_no_odes, guess_vector, g_guess_pthrough)
++  end subroutine guess_fcn_proxy
++
++  ! RHS proxies
++  subroutine f_fcn_proxy(x_point, y_state, f_values)
++    ! In
++    double precision, intent(in) :: x_point
++    double precision, dimension(g_solve_no_odes), intent(in) :: y_state
++    ! Out
++    double precision, dimension(g_solve_no_odes), intent(out) :: f_values
++    !
++    call g_f_fcn(x_point, g_solve_no_odes, y_state, &
++                 g_solve_no_odes, f_values, g_solve_pthrough)
++  end subroutine f_fcn_proxy
++
++  subroutine fpar_fcn_proxy(x_point, y_state, params, f_values)
++    ! In
++    double precision, intent(in) :: x_point
++    double precision, dimension(g_solve_no_odes), intent(in) :: y_state
++    double precision, dimension(g_solve_no_par), intent(in) :: params
++    ! Out
++    double precision, dimension(g_solve_no_odes), intent(out) :: f_values
++    !
++    call g_fpar_fcn(x_point, g_solve_no_odes, y_state, &
++                    g_solve_no_par, params, &
++                    g_solve_no_odes, f_values, g_solve_pthrough)
++  end subroutine fpar_fcn_proxy
++
++  ! DRHS proxies
++  subroutine Df_fcn_proxy(x_point, y_state, dfdy_values)
++    ! In
++    double precision, intent(in) :: x_point
++    double precision, dimension(g_solve_no_odes), intent(in) :: y_state
++    ! Out
++    double precision, dimension(g_solve_no_odes, g_solve_no_odes), &
++                                              intent(out) :: dfdy_values
++    call g_Df_fcn(x_point, g_solve_no_odes, y_state, &
++                  g_solve_no_odes, g_solve_no_odes, dfdy_values, &
++                  g_solve_pthrough)
++  end subroutine Df_fcn_proxy
++
++  subroutine Dfpar_fcn_proxy(x_point, y_state, params, &
++                             dfdy_values, dfdp_values)
++    ! In
++    double precision, intent(in) :: x_point
++    double precision, dimension(g_solve_no_odes), intent(in) :: y_state
++    double precision, dimension(g_solve_no_par), intent(in) :: params
++    ! Out
++    double precision, dimension(g_solve_no_odes, g_solve_no_odes), &
++                                              intent(out) :: dfdy_values
++    double precision, dimension(g_solve_no_odes, g_solve_no_par), &
++                                              intent(out) :: dfdp_values
++    call g_Dfpar_fcn(x_point, g_solve_no_odes, y_state, &
++                     g_solve_no_par, params, &
++                     g_solve_no_odes, g_solve_no_odes, dfdy_values, &
++                     g_solve_no_odes, g_solve_no_par, dfdp_values, &
++                     g_solve_pthrough)
++  end subroutine Dfpar_fcn_proxy
++
++  ! BC proxies
++  subroutine bc_fcn_proxy(ya, yb, bca, bcb)
++    ! In
++    double precision, dimension(g_solve_no_odes), intent(in) :: ya
++    double precision, dimension(g_solve_no_odes), intent(in) :: yb
++    ! Out
++    double precision, dimension(g_solve_no_left_bc), intent(out) :: bca
++    double precision, dimension(g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc), &
++                                                 intent(out) :: bcb
++    !
++    call g_bc_fcn(g_solve_no_odes, ya, g_solve_no_odes, yb, &
++                  g_solve_no_left_bc, bca, &
++                  g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc, bcb, &
++                  g_solve_pthrough)
++  end subroutine bc_fcn_proxy
++
++  subroutine bcpar_fcn_proxy(ya, yb, params, bca, bcb)
++    ! In
++    double precision, dimension(g_solve_no_odes), intent(in) :: ya
++    double precision, dimension(g_solve_no_odes), intent(in) :: yb
++    double precision, dimension(g_solve_no_par), intent(in) :: params
++    ! Out
++    double precision, dimension(g_solve_no_left_bc), intent(out) :: bca
++    double precision, dimension(g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc), &
++                                                 intent(out) :: bcb
++    !
++    call g_bcpar_fcn(g_solve_no_odes, ya, g_solve_no_odes, yb, &
++                     g_solve_no_par, params, g_solve_no_left_bc, bca, &
++                     g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc, bcb, &
++                     g_solve_pthrough)
++  end subroutine bcpar_fcn_proxy
++
++  ! DBC proxies
++  subroutine Dbc_fcn_proxy(ya, yb, dya, dyb)
++    ! In
++    double precision, dimension(g_solve_no_odes), intent(in) :: ya
++    double precision, dimension(g_solve_no_odes), intent(in) :: yb
++    ! Out
++    double precision, dimension(g_solve_no_left_bc, g_solve_no_odes), &
++                                              intent(out) :: dya
++    double precision, dimension(g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc, &
++                                g_solve_no_odes), intent(out) :: dyb
++    !
++    call g_Dbc_fcn(g_solve_no_odes, ya, g_solve_no_odes, yb, &
++                   g_solve_no_left_bc, g_solve_no_odes, dya, &
++                   g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc, &
++                   g_solve_no_odes, dyb, g_solve_pthrough)
++  end subroutine Dbc_fcn_proxy
++
++  subroutine Dbcpar_fcn_proxy(ya, yb, dya, dyb, p, dpa, dpb)
++    ! In
++    double precision, dimension(g_solve_no_odes), intent(in) :: ya
++    double precision, dimension(g_solve_no_odes), intent(in) :: yb
++    double precision, dimension(g_solve_no_par), intent(in) :: p
++    ! Out
++    double precision, dimension(g_solve_no_left_bc, g_solve_no_odes), &
++                                              intent(out) :: dya
++    double precision, dimension(g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc, &
++                                g_solve_no_odes), intent(out) :: dyb
++    double precision, dimension(g_solve_no_left_bc, g_solve_no_par), &
++                                              intent(out) :: dpa
++    double precision, dimension(g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc, &
++                                g_solve_no_par), intent(out) :: dpb
++    !
++    call g_Dbcpar_fcn(g_solve_no_odes, ya, g_solve_no_odes, yb, &
++                      g_solve_no_par, p, &
++                      g_solve_no_left_bc, g_solve_no_odes, dya, &
++                      g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc, &
++                      g_solve_no_odes, dyb, &
++                      g_solve_no_left_bc, g_solve_no_par, dpa, &
++                      g_solve_no_odes+g_solve_no_par-g_solve_no_left_bc, &
++                      g_solve_no_par, dpb, g_solve_pthrough)
++  end subroutine Dbcpar_fcn_proxy
++
+ end module bvp_m_proxy
+ 
+ ! vim:cc=79:fdm=indent:

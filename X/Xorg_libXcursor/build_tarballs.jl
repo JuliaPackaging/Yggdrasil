@@ -16,7 +16,13 @@ sources = [
 # Bash recipe for building across all platforms
 script = raw"""
 cd $WORKSPACE/srcdir/libXcursor-*
-./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target}
+
+# We set the runtime cursor search path to avoid baking in the sandbox's
+# /workspace/destdir paths.
+./configure --prefix=${prefix} \
+            --with-cursorpath='~/.local/share/icons:~/.icons:/usr/local/share/icons:/usr/share/icons:/usr/share/pixmaps' \
+            --build=${MACHTYPE} \
+            --host=${target}
 make -j${nproc}
 make install
 """

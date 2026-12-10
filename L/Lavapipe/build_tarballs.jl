@@ -9,6 +9,7 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "Lavapipe"
 version = v"26.2.2"
+ygg_version = v"26.2.6"  # New JLL version: dropped Expat_jll.
 
 # Lavapipe is Mesa's software Vulkan driver: the `swrast` Vulkan driver, i.e. the Vulkan
 # frontend of the llvmpipe gallium driver, which JITs shaders with LLVM. Mesa's meson
@@ -65,7 +66,8 @@ python3 -c "import mako, yaml; from packaging.version import Version; print('mak
 
 cd ${WORKSPACE}/srcdir/mesa-*
 
-for patch in ${WORKSPACE}/srcdir/patches/000[1-4]-*.patch; do
+# 0005 is macOS-only and applied below.
+for patch in ${WORKSPACE}/srcdir/patches/000[1-4]-*.patch ${WORKSPACE}/srcdir/patches/000[67]-*.patch; do
     atomic_patch -p1 ${patch}
 done
 
@@ -141,6 +143,8 @@ MESA_FLAGS=(
     -D egl=disabled
     -D gbm=disabled
     -D xmlconfig=disabled
+    # Only xmlconfig would link expat, so make sure meson does not look for it.
+    -D expat=disabled
     -D spirv-tools=disabled
     -D gallium-va=disabled
     -D video-codecs=[]
@@ -176,7 +180,7 @@ ninja -C build install
 icd_dir=${prefix}/share/vulkan/icd.d
 mv ${icd_dir}/lvp_icd.*.json ${icd_dir}/lvp_icd.json
 if [[ "${target}" == *-mingw* ]]; then
-    lib_path=../../../bin/vulkan_lvp.dll
+    lib_path='..\..\..\bin\vulkan_lvp.dll'
 else
     lib_path=../../../lib/libvulkan_lvp.${dlext}
 fi
@@ -233,10 +237,12 @@ products = [
 # VK_DRIVER_FILES, so a real GPU stays enumerable alongside this one. The loader reads it at
 # vkCreateInstance, so setting it in __init__ is early enough.
 init_block = raw"""
-let sep = Sys.iswindows() ? ';' : ':',
-    found = split(get(ENV, "VK_ADD_DRIVER_FILES", ""), sep; keepempty=false)
-    if !(lvp_icd in found)
-        ENV["VK_ADD_DRIVER_FILES"] = join(vcat(found, lvp_icd), sep)
+let sep = Sys.iswindows() ? ";" : ":",
+    found = get(ENV, "VK_ADD_DRIVER_FILES", "")
+    if isempty(found)
+        ENV["VK_ADD_DRIVER_FILES"] = lvp_icd
+    elseif !occursin(sep * lvp_icd * sep, sep * found * sep)
+        ENV["VK_ADD_DRIVER_FILES"] = found * sep * lvp_icd
     end
 end
 """
@@ -252,7 +258,6 @@ dependencies = [
     BuildDependency(PackageSpec(name="DirectX_Headers_jll", version=v"1.619.5+0");
                     platforms=windows_platforms),
     Dependency("Zlib_jll"; compat="1.2.12"),
-    Dependency("Expat_jll"; compat="2.6.5"),
     Dependency("Zstd_jll"; compat="1.5.7"), # the LLVM 22 build has LLVM_ENABLE_ZSTD=ON
     Dependency("CompilerSupportLibraries_jll"; compat="1.0.5"),
 ]
@@ -279,10 +284,10 @@ append!(dependencies, [
 # x86_64-apple-darwin cannot have GCC 15: that shard's ld64 needs a libdispatch.so that
 # ships in no shard. Hence two builds over disjoint platform sets.
 if any(should_build_platform.(triplet.(windows_platforms)))
-    build_tarballs(ARGS, name, version, sources, script, windows_platforms, products, dependencies;
-                   julia_compat="1.6", preferred_gcc_version=v"15", init_block)
+    build_tarballs(ARGS, name, ygg_version, sources, script, windows_platforms, products, dependencies;
+                   julia_compat="1.10", preferred_gcc_version=v"15", init_block)
 end
 if any(should_build_platform.(triplet.(other_platforms)))
-    build_tarballs(ARGS, name, version, sources, script, other_platforms, products, dependencies;
-                   julia_compat="1.6", preferred_gcc_version=v"12", init_block)
+    build_tarballs(ARGS, name, ygg_version, sources, script, other_platforms, products, dependencies;
+                   julia_compat="1.10", preferred_gcc_version=v"12", init_block)
 end

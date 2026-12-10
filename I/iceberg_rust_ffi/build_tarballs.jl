@@ -1,10 +1,10 @@
 using BinaryBuilder
 
 name = "iceberg_rust_ffi"
-version = v"0.9.4"
+version = v"0.9.9"
 
 sources = [
-    GitSource("https://github.com/RelationalAI/RustyIceberg.jl.git", "6ccdd364323dec21beafa6561138f49c78567048"),
+    GitSource("https://github.com/RelationalAI/RustyIceberg.jl.git", "9437f191eea66d2e60895b98765f8baf920d4bae"),
 ]
 
 # Bash recipe for building across all platforms
@@ -48,7 +48,7 @@ dependencies = Dependency[
     Dependency("OpenSSL_jll"; compat="3.0.14")
 ]
 
-# iceberg-rust's MSRV is 1.94; pin explicitly rather than relying on
+# iceberg-rust's MSRV is 1.95; pin explicitly rather than relying on
 # BinaryBuilder's default (the single newest Rust version known across all
 # toolchain shards), which isn't necessarily published for every platform yet.
 #
@@ -65,5 +65,5 @@ dependencies = Dependency[
 build_tarballs(
     ARGS, name, version, sources, script, platforms, products, dependencies;
     compilers=[:c, :rust], julia_compat="1.10", preferred_gcc_version=v"12.1.0", dont_dlopen=true,
-    preferred_rust_version=v"1.94", lock_microarchitecture=false,
+    preferred_rust_version=v"1.97.0", lock_microarchitecture=false,
 )

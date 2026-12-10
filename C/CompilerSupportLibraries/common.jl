@@ -97,7 +97,7 @@ if [[ ${target} == *mingw* ]]; then
         for lib in libadvapi32.a libdbghelp.a libgcc.a libgcc_s.a libiphlpapi.a libkernel32.a libmingwex.a \
                    libmingw32.a libmsvcrt.a libmsvcrt-os.a libmoldname.a libntdll.a libole32.a libpsapi.a libsecur32.a \
                    libshell32.a libssp.a libsynchronization.a libuser32.a libuserenv.a libuuid.a libwinmm.a libws2_32.a \
-                   libpthread.dll.a libssp.dll.a dllcrt2.o crt2.o crt2u.o crtbegin.o crtend.o; do
+                   libatomic.dll.a libpthread.dll.a libssp.dll.a dllcrt2.o crt2.o crt2u.o crtbegin.o crtend.o; do
             qfind "/opt/${target}" -name "${lib}" -exec install -Dvm 0644 '{}' "${destdir}/${lib}" \;
         done
     fi
@@ -177,7 +177,8 @@ install_license /usr/share/licenses/GPL-3.0+
                 FileSource(tarball_path, tarball_hash),
             ]
             # Windows and aarch64 Linux don't have a libatomic on older GCC's
-            products = if libgfortran_version(platform).major != 3 || !(Sys.iswindows(platform) || arch(platform) == "aarch64")
+            has_libatomic = libgfortran_version(platform).major != 3 || !(Sys.iswindows(platform) || arch(platform) == "aarch64")
+            products = if has_libatomic
                 # Don't push to the common products, otherwise we'll keep
                 # accumulating libatomic into it when looping over all platforms.
                 vcat(common_products, LibraryProduct("libatomic", :libatomic))
@@ -218,6 +219,9 @@ install_license /usr/share/licenses/GPL-3.0+
                                  FileProduct("$(destdir)/crtbegin.o", :crtbegin_o),
                                  FileProduct("$(destdir)/crtend.o", :crtend_o),
                                  ])
+                if has_libatomic
+                    products = vcat(products, [FileProduct("$(destdir)/libatomic.dll.a", :libatomic_dll_a)])
+                end
             end
             if unix_staticlibs && !Sys.iswindows(platform)
                 destdir = version >= v"1.1.0" ? "lib/gcc/$(aatriplet(platform))/$(preferred_gcc_version.major)" : "lib"

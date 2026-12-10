@@ -3,14 +3,14 @@
 using BinaryBuilder, Pkg
 
 name = "CUDA_Tile"
-version = v"13.4.0"
+version = v"13.4.3"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/NVIDIA/cuda-tile",
-              "7e8e2e68fa219716103824c01f7303367cf7df8d"),
+              "0192668c0315a21013846641dfaa369aa53ed8a3"),
     GitSource("https://github.com/llvm/llvm-project.git",
-              "9ebb067a8a2b4b0705f06d59c77d36dfab98333f")    # see cmake/IncludeLLVM.cmake
+              "d6a4b2ad0b90fad43565a25f1cbcbac6e6857dde")    # see cmake/IncludeLLVM.cmake
 ]
 
 # Bash recipe for building across all platforms
@@ -178,6 +178,17 @@ make -j${nproc} install
 
 # XXX: remove third-party tools that aren't needed at run time
 rm -rf ${prefix}/third_party
+
+# the products are statically linked executables: the static libraries, objects and
+# TableGen/C headers that the install rules add are only of use for building against
+# CUDA Tile, which nothing does
+rm -rf ${prefix}/lib ${prefix}/include
+
+# the executables keep their symbol tables otherwise. on macOS, stripping would invalidate
+# the linker's ad-hoc code signature.
+if [[ ${target} != *-apple-* ]]; then
+    strip ${bindir}/*
+fi
 """
 
 # These are the platforms we will build for by default, unless further

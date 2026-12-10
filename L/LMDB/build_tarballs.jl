@@ -1,11 +1,12 @@
 using BinaryBuilder
 
 name = "LMDB"
-version = v"1.0.0"
+version = v"1.0.4"
 
 sources = [
     GitSource("https://git.openldap.org/openldap/openldap.git",
-              "2562c3297402d82bbc049c7e645515edb4079eba"),  # LMDB_1.0.0
+              "a2a8fb6c51ecbabae051ed2bf0c0230cc3bf9e5a";
+              tag="LMDB_$(version)"),
     DirectorySource("./bundled"),
 ]
 

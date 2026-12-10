@@ -29,12 +29,12 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "Musica"
-version = v"0.17.1"
+version = v"0.19.0"
 
 # Collection of sources required to build Musica
 sources = [
     GitSource("https://github.com/NCAR/musica.git",
-              "1e2de376005dc4faac74364c586f5ea3a517a2f9")
+              "964d3d95d3103ec076d068394f5475c675bda24d"; tag="v$(version)")
 ]
 
 # Bash recipe for building across all platforms
@@ -126,8 +126,8 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    BuildDependency("libjulia_jll"),
-    Dependency("libcxxwrap_julia_jll"; compat="~0.14.9"),
+    BuildDependency(PackageSpec(;name="libjulia_jll", version="1.11.6")),
+    Dependency("libcxxwrap_julia_jll"; compat="~0.14.12"),
     HostBuildDependency(PackageSpec(name="CMake_jll", version="3.31.9")),
     HostBuildDependency(PackageSpec(name="Ninja_jll", uuid="76642167-d241-5cee-8c94-7a494e8cb7b7")),
     Dependency(PackageSpec(name="NetCDF_jll", uuid="7243133f-43d8-5620-bbf4-c2c921802cf3"); compat="401.1000.101"),
