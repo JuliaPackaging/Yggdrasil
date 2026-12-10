@@ -12,7 +12,9 @@ SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 YGGDRASIL_BASE="$( cd -- "${SCRIPT_DIR}/../../.." &> /dev/null && pwd )"
 export JULIA_PROJECT="${YGGDRASIL_BASE}/.ci/bb1_project"
 export JULIA_PKG_GC_AUTO=0
-PROJECT="${1%/}"
+# Exported for BinaryBuilder, which reads it on Yggdrasil's CI (`YGGDRASIL=true`) to link the
+# recipe in the README of the JLL, as it does when registering
+export PROJECT="${1%/}"
 shift
 TRIPLETS=("$@")
 
