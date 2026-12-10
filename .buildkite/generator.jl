@@ -95,7 +95,12 @@ function bb1_build_steps!(group_steps, project)
 
         if bb1_load_checked(project)
             println("[$(project)] Planning the load check...")
-            julia(`$(bb1_julia_project)/load_check/plan.jl $(json_path) $(bb1_load_check_plan_path(project))`)
+            # The builds must not depend on this: without a plan, there is no load check
+            plan_cmd = `$(Base.julia_cmd()) --project=$(bb1_julia_project) $(bb1_julia_project)/load_check/plan.jl $(json_path) $(bb1_load_check_plan_path(project))`
+            if !success(pipeline(plan_cmd; stdout, stderr))
+                @error("Cannot plan the load check", project)
+                annotate("Cannot plan the load check of `$(project)`, which is skipped"; style="warning", context="load-check")
+            end
         end
     end
 
@@ -154,6 +159,7 @@ bb1_load_checked(project) =
 bb1_load_check_plan_path(project) = joinpath(YGGDRASIL_BASE, "$(basename(project)).load_check.toml")
 
 function bb1_load_check_steps!(steps, project, build_steps)
+    isfile(bb1_load_check_plan_path(project)) || return
     plan = Pkg.TOML.parsefile(bb1_load_check_plan_path(project))
     for (i, lp) in enumerate(BB1_LOAD_CHECK_PLATFORMS)
         # The first platform also checks the platform-independent JLLs

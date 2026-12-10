@@ -76,8 +76,10 @@ in the trusted registration job.
   install that JLL and load it and its products (see `.ci/load_check/`).  On
   x86_64 Linux (glibc), which also checks the `any` JLLs, they do so on every
   minor version of Julia that its `julia` compat allows, with no floor, up to
-  the latest release, as General's AutoMerge installs it on all of them; on the
-  other platforms, on the oldest and the newest of these.  A JLL that fails on
+  the latest release, since each ships other versions of the JLLs that are
+  standard libraries (General's AutoMerge installs a registered JLL on the
+  oldest and the newest); on the other platforms, on the oldest and the newest
+  of these.  A JLL that fails on
   the oldest ones should raise its `julia_compat`.  There is no check for a
   `[skip build]` commit, or for the projects in `REUSE_TARBALLS`.
 * The `build_step` and `trigger_registration_step` helpers live in

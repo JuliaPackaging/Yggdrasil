@@ -10,6 +10,13 @@ archive/
 # Ignore meta.json files
 *.meta.json
 *.platform.list
+*.platforms.list
+*.reuse.json
+*.load_check.toml
+
+# Ignore what the load check packages
+/jll-depot.tar.gz
+/jll-artifacts/
 
 .DS_Store
 

@@ -106,7 +106,9 @@ function main(args)
     write(registry_toml, join(lines, "\n") * "\n")
 
     isempty(check_jlls) && (check_jlls = jlls)
-    code = run(ignorestatus(load_jlls([flags; check_jlls]))).exitcode
+    checks = run(ignorestatus(load_jlls([flags; check_jlls])))
+    # Killed by a signal, its exit code is 0
+    code = success(checks) ? 0 : max(checks.exitcode, 1)
     # Read-only files, e.g. of the clone, cannot be removed on every platform
     try
         rm(work_dir; recursive=true, force=true)

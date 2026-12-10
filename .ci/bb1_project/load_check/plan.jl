@@ -33,15 +33,16 @@ function latest_julia_minor()
 end
 
 # Every minor version of Julia (as a version for the `JuliaCI/julia` Buildkite plugin) that
-# the `julia` compat specifier allows, up to the latest release `1.<latest_minor>`.  Each
-# of them ships other versions of the JLLs that are standard libraries, so the JLL may fail
-# to resolve on any one of them, as it then would when General's AutoMerge installs it on
-# all of them.  There is no floor: a JLL that does not load on the oldest Julia it claims to
-# support should raise its `julia_compat`.
-function julia_versions(julia_compat::AbstractString, latest_minor::Integer)
-    spec = Pkg.Types.semver_spec(julia_compat)
-    minors = filter(minor -> VersionNumber(1, minor, 99) in spec, 0:latest_minor)
-    isempty(minors) && error("The julia compat \"$(julia_compat)\" allows no Julia up to v1.$(latest_minor)")
+# the `julia` compat specifiers allow, up to the latest release `1.<latest_minor>`.  Each of
+# them ships other versions of the JLLs that are standard libraries, so the JLL may fail to
+# resolve on any one of them.  (General's AutoMerge installs a registered JLL on the oldest
+# and the newest of them.)  There is no floor: a JLL that does not load on the oldest Julia
+# it claims to support should raise its `julia_compat`.  There are several specifiers if
+# the recipe calls `build_tarballs()` with different ones, and no versions if they only
+# allow a Julia that is not released yet.
+function julia_versions(julia_compats::Vector{<:AbstractString}, latest_minor::Integer)
+    specs = Pkg.Types.semver_spec.(julia_compats)
+    minors = filter(minor -> any(spec -> VersionNumber(1, minor, 99) in spec, specs), 0:latest_minor)
     return ["1.$(minor)" for minor in minors]
 end
 
@@ -53,7 +54,7 @@ function main(meta_path, plan_path)
     end
     plan = Dict(
         "platforms" => platforms,
-        "julia_versions" => julia_versions(merged["julia_compat"], latest_julia_minor()),
+        "julia_versions" => julia_versions(String[vcat(merged["julia_compat"])...], latest_julia_minor()),
     )
     open(io -> TOML.print(io, plan), plan_path, "w")
 end

@@ -1,4 +1,4 @@
-# Installs and loads JLLs on the running Julia, which may be any version from v1.3 on, so
+# Installs and loads JLLs on the running Julia, which may be any version from v1.0 on, so
 # this script only uses the standard library.  It expects a fresh `JULIA_DEPOT_PATH` whose
 # registries hold the JLLs; `General` is added unless the depot already holds it.
 #
@@ -7,8 +7,8 @@
 #
 # With `--list-artifacts`, it only prints the tree hash of each artifact that the running
 # Julia's Pkg installs with the JLL versions in the depot's `packages` directory, one per
-# line, so that only those need to be put into the depot.  Before Julia v1.7, these include
-# the lazy artifacts with a JLL's binaries (see `lazy_main_artifacts()`).
+# line, so that only those need to be put into the depot.  These include the lazy
+# artifacts with a JLL's binaries (see `lazy_main_artifacts()`).
 #
 # With `--oldest-julia-only`, it skips the JLLs whose `julia` compat allows an older Julia
 # than the running one (counting from v1.3), reading it from each JLL version in the
@@ -187,18 +187,19 @@ function check_products(mod::Module, pkgdir::String, jll_toml::Dict)
             # Executables cannot be `dlopen()`'ed, so let the dynamic loader resolve
             # their libraries in the environment that the JLL runs them in.
             exe = getfield(mod, Symbol(name))
-            out = IOBuffer()
-            if Base.invokelatest(hasmethod, exe, Tuple{})
+            # `ldd` reports the libraries it cannot find on its standard output
+            ldd(cmd) = read(pipeline(ignorestatus(cmd); stderr=devnull), String)
+            out = if Base.invokelatest(hasmethod, exe, Tuple{})
                 cmd = Base.invokelatest(exe)
-                success(pipeline(Cmd(`ldd $(path)`; env=cmd.env); stdout=out, stderr=out))
+                ldd(Cmd(`ldd $(path)`; env=cmd.env))
             else
                 # Before Julia v1.6, a JLL only runs its executables in a `do` block,
                 # which sets that environment for the duration of the block
                 Base.invokelatest(exe) do exe_path
-                    success(pipeline(`ldd $(exe_path)`; stdout=out, stderr=out))
+                    ldd(`ldd $(exe_path)`)
                 end
             end
-            missing_libs = filter(l -> occursin("not found", l), split(String(take!(out)), "\n"))
+            missing_libs = filter(l -> occursin("not found", l), split(out, "\n"))
             if !isempty(missing_libs)
                 push!(problems, "executable $(name): the dynamic loader cannot satisfy $(path):\n        " * join(strip.(missing_libs), "\n        "))
             end
@@ -254,12 +255,16 @@ function check_jll(name::String, version::VersionNumber)
 end
 
 # The tree hashes of the lazy artifacts that hold the binaries of the JLL in `package_dir`
-# (those named after it, e.g. `Foo` in `Foo_jll`), for every platform.  The artifacts of a
-# BinaryBuilder (v1) JLL that augments its platform are lazy if its `julia` compat allows a
-# Julia older than v1.7: there, Pkg does not install them, and the JLL downloads the one
-# for its augmented platform when it is loaded.  The JLL under test was not uploaded
+# (those named after it, e.g. `Foo` in `Foo_jll`), for every platform.  A BinaryBuilder
+# (v1) JLL has lazy artifacts if its recipe asks for them, or if it augments its platform
+# and its `julia` compat allows a Julia older than v1.7.  Pkg only installs them where it
+# runs the JLL's platform augmentation (from Julia v1.7 on); otherwise the JLL downloads
+# the one for its platform when it is loaded.  The JLL under test was not uploaded
 # anywhere, so the depot must already hold whichever one that is.
-function lazy_main_artifacts(package_dir::String, artifact_dict::Dict)
+function lazy_main_artifacts(package_dir::String)
+    artifacts_toml = joinpath(package_dir, "Artifacts.toml")
+    isfile(artifacts_toml) || return String[]
+    artifact_dict = TOML.parsefile(artifacts_toml)
     jll_name = TOML.parsefile(joinpath(package_dir, "Project.toml"))["name"]
     main_name = endswith(jll_name, "_jll") ? jll_name[1:end-4] : jll_name
     entries = get(artifact_dict, main_name, [])
@@ -268,20 +273,21 @@ function lazy_main_artifacts(package_dir::String, artifact_dict::Dict)
 end
 
 # The tree hashes of the artifacts that Pkg installs on the running Julia with the package
-# version in `package_dir`, selected as `Pkg.add()` selects them; before Julia v1.7, also
-# the `lazy_main_artifacts()`
+# version in `package_dir`, selected as `Pkg.add()` selects them, and the
+# `lazy_main_artifacts()`
 function installed_artifacts(package_dir::String)
+    hashes = lazy_main_artifacts(package_dir)
     if isdefined(Pkg.Operations, :collect_artifacts)
-        return [meta["git-tree-sha1"] for (_, metas) in Pkg.Operations.collect_artifacts(package_dir)
-                for meta in values(metas)]
+        for (_, metas) in Pkg.Operations.collect_artifacts(package_dir), meta in values(metas)
+            push!(hashes, meta["git-tree-sha1"])
+        end
+        return unique(hashes)
     end
     # Before Julia v1.7, as `Pkg.Artifacts.ensure_all_artifacts_installed()` does
-    hashes = String[]
     for file in Pkg.Artifacts.artifact_names
         artifacts_toml = joinpath(package_dir, file)
         isfile(artifacts_toml) || continue
         artifact_dict = TOML.parsefile(artifacts_toml)
-        append!(hashes, lazy_main_artifacts(package_dir, artifact_dict))
         for name in keys(artifact_dict)
             meta = Pkg.Artifacts.artifact_meta(name, artifact_dict, artifacts_toml)
             (meta === nothing || get(meta, "lazy", false)) && continue

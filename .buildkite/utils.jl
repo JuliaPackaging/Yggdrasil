@@ -367,6 +367,8 @@ function render(ls::BB2LoadCheckStep)
         :agents => agent(),
         :plugins => [
             "JuliaCI/julia#v1" => Dict("version" => ls.julia_version),
+            # The scripts of the merge commit, as the package step ran them
+            "JuliaCI/merge-commit" => nothing,
         ],
         :timeout_in_minutes => 60,
         :commands => [
@@ -469,15 +471,22 @@ function render(ls::BB1LoadCheckStep)
         :plugins => [
             # The check uses its own depot, with its own copy of `General`
             "JuliaCI/julia#v1" => Dict("version" => ls.julia_version, "update_registry" => false),
+            # The scripts of the merge commit, as the package step ran them
+            "JuliaCI/merge-commit" => nothing,
         ],
         :timeout_in_minutes => 60,
         :commands => [
             "buildkite-agent artifact download jll-depot.tar.gz . --step $(package_key)",
             "julia .ci/load_check/load_check.jl jll-depot.tar.gz",
         ],
-        :env => merge(env(), Dict("LOAD_CHECK_PACKAGE_STEP" => package_key)),
+        :env => merge(env(), load_check_env(ls.julia_version), Dict("LOAD_CHECK_PACKAGE_STEP" => package_key)),
     )
 end
+
+# Julia v1.9 bundles a libopenlibm that asks for an executable stack, which glibc 2.41 and
+# later refuse to load unless told otherwise; General's CI sets the same.
+load_check_env(julia_version::String) =
+    julia_version == "1.9" ? Dict("GLIBC_TUNABLES" => "glibc.rtld.execstack=2") : Dict{String,String}()
 
 exec(cmd; stdout=Base.stdout, stderr=Base.stderr) = @assert success(pipeline(cmd; stderr, stdout))
 
