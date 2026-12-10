@@ -1,9 +1,9 @@
 using BinaryBuilder, Pkg
 
 name = "blockSQP2"
-version = v"0.2.1"
+version = v"0.2.2"
 sources = [
-    GitSource("https://github.com/ReWittmann/blockSQP2.git", "038875c2e6aeae521e4009996b8408907f12382a"),
+    GitSource("https://github.com/ReWittmann/blockSQP2.git", "686c461fe89a468c51b2ed8989933c04750dfdaa"),
 ]
 
 
@@ -45,6 +45,8 @@ cp ${WORKSPACE}/srcdir/blockSQP2/blockSQP2/LICENSE ${prefix}/share/licenses/bloc
 mkdir ${prefix}/share/licenses/qpOASES 
 cp ${WORKSPACE}/srcdir/blockSQP2/blockSQP2/dep/modified_qpOASES/LICENSE ${prefix}/share/licenses/qpOASES/LICENSE
 """
+    # -DBLASFEO_LIBRARY="${libdir}/libblasfeo.${dlext}" \
+    # -DBLASFEO_INCLUDE_DIR="${includedir}/../blasfeo/include" \
 
 sources, script = require_macos_sdk("26.1", sources, script)
 #Macos sdk 15.0+ is too large to fit in the 1G space available, so mount more.
@@ -64,6 +66,9 @@ filter!(p -> !(libc(p) == "musl"), platforms)
 filter!(p -> !(arch(p) == "riscv64"), platforms)
 filter!(p -> !(os(p) == "freebsd"), platforms)
 
+# Testing
+# platforms = Platform[Platform("x86_64", "linux"; libc = "glibc", cxxstring_abi = "cxx11")]
+
 
 products = [
     LibraryProduct("libblockSQP2_jl", :libblockSQP2_jl)
@@ -81,7 +86,10 @@ dependencies = [
     #              but link libblastrampoline.
     Dependency(PackageSpec(name="OpenBLAS32_jll",
                 uuid="656ef2d0-ae68-5445-9ca0-591084a874a2"),
-                compat="0.3.30"),
+                compat="0.3.34"),
+    # Dependency(PackageSpec(name="blasfeo_jll",
+    #             uuid="6b574d4a-bb57-5a4b-b7e6-1c794c903646"),
+    #             compat="v0.1.4"),
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll",
                 uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")),
     HostBuildDependency(PackageSpec(; name="CMake_jll"))
@@ -89,4 +97,4 @@ dependencies = [
 
 
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-        julia_compat="1.9", preferred_gcc_version=v"11")
+        julia_compat="1.11", preferred_gcc_version=v"13")
