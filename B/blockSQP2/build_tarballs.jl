@@ -95,6 +95,6 @@ dependencies = [
     HostBuildDependency(PackageSpec(; name="CMake_jll"))
     ]
 
-
+# OpenBLAS32 is built with GCC 13 on powerpc64le.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
         julia_compat="1.11", preferred_gcc_version=v"13")
