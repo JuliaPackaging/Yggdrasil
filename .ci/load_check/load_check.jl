@@ -6,9 +6,13 @@
 #   julia load_check.jl <jll-depot.tar.gz> [--oldest-julia-only] [<Name>_jll@<version>...]
 #
 # Into the depot, it unpacks the artifacts that this Julia's Pkg installs with the JLLs,
-# from `jll-artifacts/<hash>.tar.gz` next to the depot's tarball.  With
-# `LOAD_CHECK_PACKAGE_STEP` set, those that are not there yet are first downloaded from that
-# Buildkite step.
+# from where the depot's packaging put them:
+#  - `jll-artifacts/<hash>.tar.gz` next to the depot's tarball (BinaryBuilder2).  With
+#    `LOAD_CHECK_PACKAGE_STEP` set, those that are not there yet are first downloaded from
+#    that Buildkite step.
+#  - the tarball of a build, at the path next to the depot's tarball that the depot's
+#    `artifacts.toml` gives for the artifact's tree hash (BinaryBuilder v1).  On Buildkite,
+#    those that are not there yet are first downloaded from the step that built them.
 #
 # This runs on any Julia from v1.0 on and on any of its platforms, so it only uses the
 # standard library, `git` and, before Julia v1.3, `tar`.  The checks themselves are in
@@ -18,7 +22,7 @@ import Pkg
 
 const LOAD_JLLS = joinpath(@__DIR__, "load_jlls.jl")
 
-# Unpacks a gzipped tarball as Pkg unpacks artifacts, e.g. copying symbolic links where the
+# Unpacks a compressed tarball as Pkg unpacks artifacts, e.g. copying symbolic links where the
 # file system has none
 function unpack(tarball::String, dest::String)
     mkpath(dest)
@@ -33,7 +37,26 @@ function unpack(tarball::String, dest::String)
             println(stderr, "Pkg cannot unpack $(tarball), trying tar: ", sprint(showerror, e))
         end
     end
-    run(`tar -xzf $(tarball) -C $(dest)`)
+    run(`tar -xf $(tarball) -C $(dest)`)
+end
+
+# The explanation that a recipe's author needs when the check runs on a Julia that no JLL
+# with binaries supports
+function explain_unsupported_julia()
+    println("+++ JLLs do not load on Julia v$(VERSION.major).$(VERSION.minor)")
+    println("""
+    This check runs on every Julia version that the recipe's `julia_compat` allows, and that
+    includes Julia v$(VERSION.major).$(VERSION.minor).  A JLL with binaries needs Julia v1.3 or later, so users of
+    this Julia could install the JLL but never load it.
+
+    To fix this, pass the oldest Julia version that the JLL should support to
+    `build_tarballs()` in the recipe, e.g.
+
+        build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
+                       julia_compat="1.6")
+
+    Without it, `julia_compat` is "1.0".  Yggdrasil's recipes usually support Julia v1.6
+    and later, and BinaryBuilder requires as much for most platforms.""")
 end
 
 # A section of the Buildkite log, written before the output of the commands that follow
@@ -43,6 +66,11 @@ function main(args)
     bundle = abspath(args[1])
     flags = filter(a -> startswith(a, "--"), args[2:end])
     check_jlls = filter(a -> !startswith(a, "--"), args[2:end])
+
+    if VERSION < v"1.3"
+        explain_unsupported_julia()
+        exit(1)
+    end
 
     work_dir = mktempdir()
     unpack(bundle, work_dir)
@@ -71,13 +99,17 @@ function main(args)
     header("--- Unpacking the artifacts that this Julia installs")
     bundle_dir = dirname(bundle)
     hashes = filter(!isempty, split(read(load_jlls(["--list-artifacts"]; color="no"), String), r"\r?\n"))
+    build_tarballs_toml = joinpath(depot, "artifacts.toml")
+    build_tarballs = isfile(build_tarballs_toml) ? Pkg.TOML.parsefile(build_tarballs_toml) : Dict{String,Any}()
+    # The agent takes forward slashes on every platform
+    download(args) = success(pipeline(`buildkite-agent artifact download $(args)`; stdout=stdout, stderr=stderr))
     for hash in hashes
         tarball = joinpath(bundle_dir, "jll-artifacts", "$(hash).tar.gz")
-        if !isfile(tarball) && haskey(ENV, "LOAD_CHECK_PACKAGE_STEP")
-            step = ENV["LOAD_CHECK_PACKAGE_STEP"]
-            # The agent takes forward slashes on every platform
-            success(pipeline(`buildkite-agent artifact download jll-artifacts/$(hash).tar.gz $(bundle_dir) --step $(step)`;
-                             stdout=stdout, stderr=stderr))
+        if haskey(build_tarballs, hash)
+            tarball = joinpath(bundle_dir, split(build_tarballs[hash], '/')...)
+            isfile(tarball) || !haskey(ENV, "BUILDKITE") || download([build_tarballs[hash], bundle_dir])
+        elseif !isfile(tarball) && haskey(ENV, "LOAD_CHECK_PACKAGE_STEP")
+            download(["jll-artifacts/$(hash).tar.gz", bundle_dir, "--step", ENV["LOAD_CHECK_PACKAGE_STEP"]])
         end
         if isfile(tarball)
             unpack(tarball, joinpath(depot, "artifacts", hash))
@@ -85,7 +117,7 @@ function main(args)
             flush(stdout)
         else
             # Then Pkg fails to install it, and the check of its JLL fails
-            println(stderr, "$(hash): no jll-artifacts/$(hash).tar.gz")
+            println(stderr, "$(hash): no $(tarball)")
         end
     end
 

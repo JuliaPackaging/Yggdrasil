@@ -13,15 +13,43 @@
 #     packages/<Name>_jll/<slug>/       the JLL, where Pkg looks for it
 #     products/<Name>_jll.toml          the JLL's products, as `load_jlls.jl` reads them
 #     jlls.txt                          `<Name>_jll@<version>`
-#   jll-artifacts/<hash>.tar.gz       the contents of each of the JLL's artifacts
+#     artifacts.toml                    for each of the JLL's artifacts, by tree hash, the
+#                                       tarball that holds it, as `<products dir>/<file>`
 #
 # The JLL is the one that registration would generate after a merge (see
 # `../register_package.jl`), except that it only has the platforms above, and that its
-# artifacts cannot be downloaded: the load check unpacks them into the depot instead.
+# artifacts cannot be downloaded: the load check unpacks the tarballs of the builds into
+# the depot instead, as Pkg would unpack them after downloading them.
+#
+# A recipe may call `build_tarballs()` several times, e.g. with other sources or
+# dependencies for some platforms.  Registration then generates the JLL call by call, so
+# that its `Project.toml` is that of the last call, and registers it with the dependencies
+# of all calls; so does this.  It also fails where registration would: if the calls differ
+# in their `julia_compat`, `lazy_artifacts` or `augment_platform_block`.
 
 using TOML
 using Base: SHA1, UUID
 include(joinpath(@__DIR__, "utils.jl"))
+
+# The `Project.toml` that BinaryBuilder writes, or registers, for the metadata `obj` of a
+# call of `build_tarballs()`, or of all calls merged
+function project_dict(name, build_version, obj)
+    for key in ("julia_compat", "lazy_artifacts", "augment_platform_block")
+        if get(obj, key, nothing) isa AbstractVector
+            error("The calls of `build_tarballs()` differ in `$(key)`, which registration cannot handle: $(obj[key])")
+        end
+    end
+    julia_compat = get(obj, "julia_compat", BinaryBuilder.DEFAULT_JULIA_VERSION_SPEC)
+    augment_platform_block = get(obj, "augment_platform_block", "")
+    return BinaryBuilder.build_project_dict(
+        name, build_version,
+        BinaryBuilderBase.AbstractDependency[d for d in obj["dependencies"] if BinaryBuilderBase.is_runtime_dependency(d)],
+        julia_compat;
+        jllwrappers_compat = BinaryBuilder.DEFAULT_JLLWRAPPERS_VERSION_SPEC,
+        augment_platform_block,
+        lazy_artifacts = get(obj, "lazy_artifacts", !isempty(augment_platform_block) && BinaryBuilder.minimum_compat(julia_compat) < v"1.7"),
+    )
+end
 
 function generate_jll(objs, merged, products_dir::String, check_platforms)
     name = merged["name"]
@@ -55,6 +83,11 @@ function generate_jll(objs, merged, products_dir::String, check_platforms)
         from_scratch = false
     end
     from_scratch && error("$(name) has no build for $(join(check_platforms, ", "))")
+
+    # The last call wrote the `Project.toml`, whether or not it has a platform to check
+    open(joinpath(code_dir, "Project.toml"), "w") do io
+        TOML.print(io, project_dict(name, build_version, last(objs)))
+    end
     return code_dir
 end
 
@@ -65,9 +98,9 @@ function registry_ranges(compat::AbstractString)
     return length(ranges) == 1 ? only(ranges) : ranges
 end
 
-# A registry that holds only the JLL in `code_dir`, whose tree hash is `tree_hash`
-function write_registry(registry_dir::String, code_dir::String, tree_hash::String)
-    project = TOML.parsefile(joinpath(code_dir, "Project.toml"))
+# A registry that holds only the JLL whose tree hash is `tree_hash`, registered with
+# `project`
+function write_registry(registry_dir::String, project::Dict, tree_hash::String)
     name, uuid = project["name"], project["uuid"]
     version = VersionNumber(project["version"])
     # Registries key dependencies and compat by version ranges, which ignore build numbers
@@ -114,31 +147,24 @@ function products_toml(objs)
     return Dict("builds" => builds)
 end
 
-# Packs the contents of each artifact of the JLL into `<artifacts_dir>/<hash>.tar.gz`,
-# from its tarball in `products_dir`
-function export_artifacts(code_dir::String, products_dir::String, artifacts_dir::String)
-    mkpath(artifacts_dir)
+# The tarball in `products_dir` that holds each artifact of the JLL, by tree hash
+function artifact_tarballs(code_dir::String, products_dir::String)
+    tarballs = Dict{String,String}()
     for (_, entries) in TOML.parsefile(joinpath(code_dir, "Artifacts.toml"))
         for entry in (entries isa AbstractVector ? entries : [entries])
-            dest = joinpath(artifacts_dir, "$(entry["git-tree-sha1"]).tar.gz")
-            isfile(dest) && continue
-            tarball = joinpath(products_dir, basename(only(entry["download"])["url"]))
-            if endswith(tarball, ".tar.gz")
-                cp(tarball, dest)
-            else
-                mktempdir() do dir
-                    BinaryBuilderBase.unpack(tarball, dir)
-                    run(`tar -czf $(dest) -C $(dir) .`)
-                    Base.Filesystem.prepare_for_deletion(dir)
-                end
-            end
+            tarball = basename(only(entry["download"])["url"])
+            isfile(joinpath(products_dir, tarball)) || error("$(tarball) is not in $(products_dir)")
+            tarballs[entry["git-tree-sha1"]] = "$(rstrip(products_dir, '/'))/$(tarball)"
         end
     end
+    return tarballs
 end
 
 function main(meta_path, products_dir, out_dir, check_platforms...)
     objs, merged = read_meta(meta_path)
     code_dir = generate_jll(objs, merged, abspath(products_dir), check_platforms)
+    build_version = VersionNumber(TOML.parsefile(joinpath(code_dir, "Project.toml"))["version"])
+    registered_project = project_dict(merged["name"], build_version, merged)
 
     project = TOML.parsefile(joinpath(code_dir, "Project.toml"))
     name, version = project["name"], project["version"]
@@ -148,11 +174,11 @@ function main(meta_path, products_dir, out_dir, check_platforms...)
     depot = joinpath(out_dir, "jll-depot")
     mkpath(joinpath(depot, "packages", name))
     cp(code_dir, joinpath(depot, "packages", name, slug))
-    write_registry(joinpath(depot, "registries", "YggdrasilLoadCheck"), code_dir, tree_hash)
+    write_registry(joinpath(depot, "registries", "YggdrasilLoadCheck"), registered_project, tree_hash)
     mkpath(joinpath(depot, "products"))
     open(io -> TOML.print(io, products_toml(objs)), joinpath(depot, "products", "$(name).toml"), "w")
     write(joinpath(depot, "jlls.txt"), "$(name)@$(version)\n")
-    export_artifacts(code_dir, abspath(products_dir), joinpath(out_dir, "jll-artifacts"))
+    open(io -> TOML.print(io, artifact_tarballs(code_dir, products_dir)), joinpath(depot, "artifacts.toml"), "w")
     @info("Packaged $(name) v$(version)", tree_hash)
 end
 

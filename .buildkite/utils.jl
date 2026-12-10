@@ -424,8 +424,8 @@ end
 # On pull requests, the JLL of a BinaryBuilder (v1) project is packaged from the builds that
 # the load-check agents of `platform` can load, `dependencies` (those for
 # `check_platforms`), without deploying it anywhere, and uploaded as the depot
-# `jll-depot.tar.gz`, with its artifacts as `jll-artifacts/<hash>.tar.gz` (see
-# `.ci/bb1_project/load_check/package_jll.sh`).  This runs the pull request's code, but
+# `jll-depot.tar.gz` (see `.ci/bb1_project/load_check/package_jll.sh`).  Its artifacts are
+# the tarballs that the build steps uploaded.  This runs the pull request's code, but
 # without any secrets.
 struct BB1PackageStep <: AbstractStep
     project::String
@@ -446,7 +446,7 @@ function render(ps::BB1PackageStep)
         :timeout_in_minutes => 90,
         :commands => [".ci/bb1_project/load_check/package_jll.sh $(Base.shell_escape(ps.project, ps.check_platforms...))"],
         :env => env(),
-        :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
+        :artifacts => ["jll-depot.tar.gz"],
     )
 end
 
@@ -479,7 +479,7 @@ function render(ls::BB1LoadCheckStep)
             "buildkite-agent artifact download jll-depot.tar.gz . --step $(package_key)",
             "julia .ci/load_check/load_check.jl jll-depot.tar.gz",
         ],
-        :env => merge(env(), load_check_env(ls.julia_version), Dict("LOAD_CHECK_PACKAGE_STEP" => package_key)),
+        :env => merge(env(), load_check_env(ls.julia_version)),
     )
 end
 
