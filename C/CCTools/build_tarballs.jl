@@ -48,7 +48,9 @@ host_platforms = [
     Platform("aarch64", "linux"),
     Platform("aarch64", "macos"),
 ]
-mac_platforms = filter(Sys.isapple, supported_platforms())
+# BinaryBuilder2 looks this JLL up at the macOS SDK's `os_version` (darwin20), whatever
+# the deployment target, so build it for that rather than each architecture's default
+mac_platforms = map(BinaryBuilderToolchains.macos_sdk_platform, filter(Sys.isapple, supported_platforms()))
 platforms = [CrossPlatform(host => target) for host in host_platforms, target in mac_platforms][:]
 
 products = [
