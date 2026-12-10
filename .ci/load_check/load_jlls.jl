@@ -150,7 +150,10 @@ function check_products(mod::Module, pkgdir::String, jll_toml::Dict)
             # Which build it needs is up to tags that only the JLL knows how to set
             println("    no build for this platform as the JLL augments it; its products are not checked")
         else
-            push!(problems, "no build for this platform ($(host_triplet()))")
+            # It installs and loads, as General's AutoMerge checks, but is of no use here
+            push!(problems, "no build for this platform ($(host_triplet())), although the JLL's " *
+                "`julia` compat allows Julia v$(VERSION.major).$(VERSION.minor): build for it (e.g. for its " *
+                "libgfortran version), or raise `julia_compat` to the oldest Julia with a build")
         end
         return problems, 0
     end
