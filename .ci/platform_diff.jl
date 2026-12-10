@@ -8,9 +8,10 @@
 #
 # Adding a platform is fine.  Dropping one breaks whoever uses the JLL there, so it is an
 # error unless the version being built is a breaking release with respect to the previous
-# one: a new major version.  Pkg also treats a new minor version of v0.x and a new patch
-# version of v0.0.x as breaking, but those are not enough here: BinaryBuilder2 uses the
-# patch version to count builds, so every rebuild of a v0.0.x JLL would be breaking.
+# one: a new major version, or any v0.x version, which promises no stability.  This is
+# simpler than Pkg's rules for v0.x (a new minor version, or a new patch version of
+# v0.0.x), which version numbers here don't follow: BinaryBuilder2 uses the patch version
+# to count builds.
 #
 # This file only uses standard libraries, so that both BinaryBuilder environments and
 # `.buildkite/generator.jl` can include it.
@@ -92,8 +93,10 @@ function previous_version(versions, version::VersionNumber)
     return isempty(candidates) ? nothing : maximum(candidates)
 end
 
-# Whether `version` may drop platforms that `previous` had: only a new major version
-is_breaking(previous::VersionNumber, version::VersionNumber) = previous.major != version.major
+# Whether `version` may drop platforms that `previous` had: a new major version, or any
+# v0.x version
+is_breaking(previous::VersionNumber, version::VersionNumber) =
+    version.major == 0 || previous.major != version.major
 
 # The TOML file at `url`, or `nothing` if there is no such file.  Any other failure throws,
 # so that a release is never compared by the wrong file, and the time limit keeps an
