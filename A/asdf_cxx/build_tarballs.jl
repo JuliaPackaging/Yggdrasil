@@ -6,11 +6,14 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 # ASDF - Advanced Scientific Data Format, a C++ implementation
 
 name = "asdf_cxx"
-version = v"8.0.1"
+version = v"8.0.2"
+# Blosc2_jll moved to a new major version (302); a compat change needs a new JLL version
+ygg_version = v"8.0.3"
 
 # Collection of sources required to build asdf-cxx
 sources = [
-    GitSource("https://github.com/eschnett/asdf-cxx", "abaa4a92d41c10e5c16ccbfbd7857a0a8bc19533"),
+    GitSource("https://github.com/eschnett/asdf-cxx", "41b233e6a32cb99d3aba0f6ad641ccfc4f8f5586";
+              tag="version/$(version)"),
 ]
 
 # Bash recipe for building across all platforms
@@ -35,7 +38,7 @@ platforms = expand_cxxstring_abis(platforms)
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("Blosc2_jll"; compat="301.300.300"),
+    Dependency("Blosc2_jll"; compat="302.500.0"),
     Dependency("Blosc_jll"; compat="1.21.7"),
     Dependency("Bzip2_jll"; compat="1.0.9"),
     Dependency("Lz4_jll"; compat="1.10.1"),
@@ -57,5 +60,5 @@ products = [
 ]
 
 # C++17 requires a new-ish GCC
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
+build_tarballs(ARGS, name, ygg_version, sources, script, platforms, products, dependencies;
                julia_compat="1.6", preferred_gcc_version=v"8")

@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "CUTEst"
-version = v"2.7.0"
+version = v"2.7.2"
 
 # Collection of sources required to build CUTEst
 sources = [
-    GitSource("https://github.com/ralna/CUTEst.git", "5e7633a0eefcb3f9c0143181daba7cd5538c7f17"),
+    GitSource("https://github.com/ralna/CUTEst.git", "b6f8bcf2b3c830c49146d8178cf5a78b3159a7a7"),
 ]
 
 # Bash recipe for building across all platforms

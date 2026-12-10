@@ -6,22 +6,35 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libdeflate"
-version = v"1.26"
+version_str = "1.27"
+version = VersionNumber(version_str)
 
 # Collection of sources required to complete build
 sources = [
     GitSource(
         "https://github.com/ebiggers/libdeflate",
-        "92e6a0db9fa848d742f9eb286c92afc60f2c3dda"
+        "d168ceba9e89e6db03f463dfb0b05e1cf5dd2cf3";
+        tag="v$(version_str)"
     ),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd $WORKSPACE/srcdir/libdeflate
-cmake -DCMAKE_INSTALL_PREFIX=$prefix -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} -DCMAKE_BUILD_TYPE=Release
+cmake_args=(
+    -DCMAKE_INSTALL_PREFIX=${prefix}
+    -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN}
+    -DCMAKE_BUILD_TYPE=Release
+    -DLIBDEFLATE_BUILD_STATIC_LIB=OFF
+)
+cmake "${cmake_args[@]}"
 make -j${nproc}
 make install
+# Upstream installs libdeflate-gunzip as a hard link to libdeflate-gzip. The auditor patches
+# both concurrently under per-path locks, which corrupts the shared inode, so make it a copy.
+# Remove this once BinaryBuilder's `with_patchelf_lock` locks per inode rather than per path.
+rm -v ${bindir}/libdeflate-gunzip${exeext}
+cp -v ${bindir}/libdeflate-gzip${exeext} ${bindir}/libdeflate-gunzip${exeext}
 install_license ${WORKSPACE}/srcdir/libdeflate/COPYING
 """
 

@@ -2,12 +2,13 @@ using BinaryBuilder, Pkg
 
 name = "HiGHS"
 
-version = v"1.15.1"
+version = v"1.16.1"
 
 sources = [
     GitSource(
         "https://github.com/ERGO-Code/HiGHS.git",
-        "04024d701f79feb8e2f18bc3df0dffc04ef05088",
+        "ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da";
+        tag = "v$(version)",
     ),
     DirectorySource("./bundled"),
 ]
@@ -23,7 +24,6 @@ script = raw"""
 cd $WORKSPACE/srcdir/HiGHS
 
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/fix-cli11.patch
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/fix-destroy.patch
 
 # Remove system CMake to use the jll version
 apk del cmake

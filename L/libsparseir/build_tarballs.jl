@@ -4,14 +4,14 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libsparseir"
-version = v"0.13.0"
+version = v"0.16.1"
 
 # Collection of sources required to complete build
 sources = [
-    # sparse-ir-rs v0.13.0
     GitSource(
         "https://github.com/SpM-lab/sparse-ir-rs.git",
-        "396c1b02380f3af310d016572363decbc72fc4e7",
+        "13ddd273ee0b151788f31008b7692e6b10574808";
+        tag = "v$(version)",
     ),
 ]
 
@@ -39,12 +39,12 @@ export CARGO_BUILD_JOBS=2
 
 if [[ "${target}" == *mingw* ]]; then
     export RUSTFLAGS="-C target-feature=+fma -C link-arg=-L${libdir} -C link-arg=-lblastrampoline-5"
-    cargo build --release --features system-blas
+    cargo build --release --features system-blas,bundled-libm
     install -D -m 755 "target/${rust_target}/release/sparse_ir_capi.${dlext}" \
         "${libdir}/libsparse_ir_capi.${dlext}"
 else
     export RUSTFLAGS="-C target-feature=+fma -C link-arg=-lblastrampoline"
-    cargo build --release --features system-blas
+    cargo build --release --features system-blas,bundled-libm
     install -D -m 755 "target/${rust_target}/release/libsparse_ir_capi.${dlext}" \
         "${libdir}/libsparse_ir_capi.${dlext}"
 fi

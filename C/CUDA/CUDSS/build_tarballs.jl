@@ -8,8 +8,10 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "CUDSS"
-version = v"0.8.0"
-full_version = "0.8.0.10"
+version = v"1.0.0"
+# A new JLL version for the CUDA_Runtime_jll compat bound below, which a rebuild cannot add
+ygg_version = v"1.0.1"
+full_version = "1.0.0.35"
 
 script = raw"""
 mkdir -p ${libdir} ${prefix}/include
@@ -19,6 +21,7 @@ if [[ ${target} == *-linux-gnu ]]; then
 
     cd libcudss-*
     install_license LICENSE
+    # Only the shared libraries; this skips libcudss_static.a and lib/cmake.
     mv lib/libcudss*.so* ${libdir}
     mv include/* ${prefix}/include
 
@@ -40,12 +43,25 @@ augment_platform_block = CUDA.augment
 
 products = [
     LibraryProduct(["libcudss", "cudss64_$(version.major)"], :libcudss),
-    # LibraryProduct("libcudss_mtlayer_gomp", :libcudss_mtlayer),
 ]
 
+# The GNU OpenMP threading layer of cuDSS's multi-threaded mode. cuDSS loads it itself from the
+# path given to `cudssSetThreadingLayer`, so the JLL only provides that path. Windows gets no
+# product: its archive ships an MSVC OpenMP layer instead, which imports VCOMP140.DLL from the
+# Visual C++ Redistributable.
+linux_products = [
+    products...,
+    LibraryProduct("libcudss_mtlayer_gomp", :libcudss_mtlayer; dont_dlopen=true),
+]
+
+# libcudss 1.x also needs libnvrtc (and libnvrtc-builtins) at load time, next to
+# libcublas. Both are provided by CUDA_Runtime_jll.
 dependencies = [
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll", uuid="e66e0078-7015-5450-92f7-15fbd957f2ae"));
-    RuntimeDependency(PackageSpec(name="CUDA_Runtime_jll", uuid="76a88914-d11a-5bdc-97e0-2f5a05c973a2"))
+    # The first CUDA_Runtime_jll with `augment_dependent!`, which `CUDA.augment` hands the artifact
+    # selection to. With an older one, the JLL selects no artifact.
+    RuntimeDependency(PackageSpec(name="CUDA_Runtime_jll", uuid="76a88914-d11a-5bdc-97e0-2f5a05c973a2");
+                      compat=CUDA.runtime_compat)
 ]
 
 builds = []
@@ -68,7 +84,8 @@ for cuda_version in [v"12", v"13"]
         sources = get_sources("cudss", ["libcudss"]; version=version, platform=augmented_platform,
                               variant="cuda$(cuda_version.major)")
 
-        push!(builds, (; platforms=[augmented_platform], sources))
+        push!(builds, (; platforms=[augmented_platform], sources,
+                         products=Sys.islinux(platform) ? linux_products : products))
     end
 end
 
@@ -81,7 +98,7 @@ non_reg_ARGS = filter(arg -> arg != "--register", non_platform_ARGS)
 
 for (i, build) in enumerate(builds)
     build_tarballs(i == lastindex(builds) ? non_platform_ARGS : non_reg_ARGS,
-                   name, version, build.sources, script,
-                   build.platforms, products, dependencies;
-                   julia_compat="1.6", augment_platform_block, dont_dlopen=true)
+                   name, ygg_version, build.sources, script,
+                   build.platforms, build.products, dependencies;
+                   julia_compat="1.10", augment_platform_block, dont_dlopen=true)
 end

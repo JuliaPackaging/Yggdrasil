@@ -1,0 +1,18 @@
+Only test O_TMPFILE where it is defined; glibc before 2.19 lacks it
+
+diff --git a/include/linux/osd.h b/include/linux/osd.h
+index 4b23f21..ab13430 100644
+--- a/include/linux/osd.h
++++ b/include/linux/osd.h
+@@ -115,7 +115,11 @@ static inline int ofi_open(const char* path, int flags, ...)
+ 
+ 	// open takes a variadic argument 'mode_t mode', but not a va_list
+ 	// extract mode if required, as indicated by flags O_CREAT and O_TMPFILE
++#ifdef O_TMPFILE
+ 	if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
++#else
++	if ((flags & O_CREAT) != 0) {
++#endif
+ 		va_start(arg, flags);
+ 		mode = (mode_t)va_arg(arg, int);
+ 		va_end(arg);

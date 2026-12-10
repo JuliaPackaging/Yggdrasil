@@ -4,11 +4,11 @@ using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
 
 name = "MAGEMin"
-version = v"2.0.7"
+version = v"2.1.1"
 
 # Collection of sources required to complete build
 sources = [GitSource("https://github.com/ComputationalThermodynamics/MAGEMin", 
-                    "2edf657db9d8a9b60a75d76ba0a0a7756e69028e")                 ]
+                    "d173111225ed9859a998de023a4e73d856af3f88")                 ]
 
 # Bash recipe for building across all platforms
 script = raw"""

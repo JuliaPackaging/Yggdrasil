@@ -1,12 +1,13 @@
 using BinaryBuilder, Pkg
 
 name = "lwbgt"
-version = v"1.1.0"
+version = v"1.3.0"
 
 sources = [
     GitSource(
         "https://github.com/zyf0717/lwbgt.git",
-        "b6c49eff1d34738ae40f1d6b51a62cc3a5d0e83d",
+        "dbd4c41e2d345523be431fca62e0d946f9115cbe";
+        tag="v$(version)",
     ),
 ]
 

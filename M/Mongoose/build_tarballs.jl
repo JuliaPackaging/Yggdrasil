@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "Mongoose"
-version = v"7.23.1"
+version = v"7.24"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/cesanta/mongoose.git", "02bdbb9ed6f0a8f7c42228c6e7cb35d748b60551"),
+    GitSource("https://github.com/cesanta/mongoose.git", "91b87a6bd8568f101680d4fc0db3d8773f74eb6c"),
     DirectorySource("./bundled"),
 ]
 

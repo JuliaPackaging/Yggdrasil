@@ -3,23 +3,24 @@
 using BinaryBuilder, Pkg
 
 name = "mimalloc"
-version = v"3.3.2"
+version = v"3.7.2"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/microsoft/mimalloc.git",
-              "30b2d9d89099bee08e9f67a1ffb3e12e7ba45227"),
+              "d152301e379fd5040408a9a1f60b4b0db9811ab4";
+              tag="v$(version)"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 if [[ "${target}" == *-linux-musl* ]]; then
     # Musl doesn't support init-exec TLS
-    CMAKE_FLAGS=(-DMI_LOCAL_DYNAMIC_TLS=ON)
+    CMAKE_FLAGS=(-DMI_TLS_MODEL=LOCAL_DYNAMIC)
 fi
 
 CMAKE_FLAGS+=(-DMI_NO_OPT_ARCH=ON) # who doesn't love a double negative
-CMAKE_FLAGS+=(-DMI_WIN_REDIRECT=OFF) 
+CMAKE_FLAGS+=(-DMI_WIN_REDIRECT=OFF)
 
 cd $WORKSPACE/srcdir/mimalloc
 cmake -B build -G Ninja \

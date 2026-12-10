@@ -3,22 +3,22 @@
 using BinaryBuilder
 
 name = "alsa"
-upstream_version = "1.2.15.3"
-version = v"1.2.15"
+upstream_version = "1.2.16.1"
+version = v"1.2.16"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://www.alsa-project.org/files/pub/lib/alsa-lib-$(upstream_version).tar.bz2",
-                  "7b079d614d582cade7ab8db2364e65271d0877a37df8757ac4ac0c8970be861e"),
+                  "f740db7f488255944ffd4428416ee3390a96742856916433df468c281436480e"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd $WORKSPACE/srcdir/alsa-lib*
-autoreconf -fiv
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target}
 make -j${nproc}
 make install
+install_license COPYING
 """
 
 # These are the platforms we will build for by default, unless further
