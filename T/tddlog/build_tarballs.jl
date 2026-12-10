@@ -1,18 +1,16 @@
 using BinaryBuilder, Pkg
 
 name = "tddlog"
-version = v"0.1.1"
+version = v"0.2.0"
 
 sources = [
     GitSource("https://github.com/Tractables/tddlog.git",
-              "bda693d57b21d0182bc710eef3fff7d38e7b96fb";
+              "d7a9f0d3a221db0fc15b56785967bb33e2561750";
               tag="v$(version)"),
-    DirectorySource("./bundled"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/tddlog
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/jemalloc-windows.patch
 cd bindings/c
 # bindings/c is a cargo workspace of its own without a Cargo.lock: build with
 # the dependency versions the crate's Cargo.lock pins.
