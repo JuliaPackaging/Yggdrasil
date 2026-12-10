@@ -45,8 +45,7 @@ cp ${WORKSPACE}/srcdir/blockSQP2/blockSQP2/LICENSE ${prefix}/share/licenses/bloc
 mkdir ${prefix}/share/licenses/qpOASES 
 cp ${WORKSPACE}/srcdir/blockSQP2/blockSQP2/dep/modified_qpOASES/LICENSE ${prefix}/share/licenses/qpOASES/LICENSE
 """
-    # -DBLASFEO_LIBRARY="${libdir}/libblasfeo.${dlext}" \
-    # -DBLASFEO_INCLUDE_DIR="${includedir}/../blasfeo/include" \
+
 
 sources, script = require_macos_sdk("26.1", sources, script)
 #Macos sdk 15.0+ is too large to fit in the 1G space available, so mount more.
@@ -66,9 +65,6 @@ filter!(p -> !(libc(p) == "musl"), platforms)
 filter!(p -> !(arch(p) == "riscv64"), platforms)
 filter!(p -> !(os(p) == "freebsd"), platforms)
 
-# Testing
-# platforms = Platform[Platform("x86_64", "linux"; libc = "glibc", cxxstring_abi = "cxx11")]
-
 
 products = [
     LibraryProduct("libblockSQP2_jl", :libblockSQP2_jl)
@@ -87,9 +83,6 @@ dependencies = [
     Dependency(PackageSpec(name="OpenBLAS32_jll",
                 uuid="656ef2d0-ae68-5445-9ca0-591084a874a2"),
                 compat="0.3.34"),
-    # Dependency(PackageSpec(name="blasfeo_jll",
-    #             uuid="6b574d4a-bb57-5a4b-b7e6-1c794c903646"),
-    #             compat="v0.1.4"),
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll",
                 uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")),
     HostBuildDependency(PackageSpec(; name="CMake_jll"))
