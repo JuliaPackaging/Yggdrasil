@@ -137,5 +137,8 @@ function glibc_build_tarballs(version)
         products = glibc_products(version),
         host_toolchains = [CToolchain(; vendor=:bootstrap), HostToolsToolchain()],
         target_toolchains = [CToolchain(; vendor=:bootstrap)],
+        # This is the C library itself: its newer versions necessarily need more than the
+        # oldest glibc that the platform's binaries must run on.
+        audit_config = AuditConfig(; check_runtime_requirements = false),
     )
 end
