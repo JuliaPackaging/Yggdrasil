@@ -82,12 +82,20 @@ in the trusted registration job.
   {"project": "A/Avro", "jlls": [{"jll": "Avro_jll", "version": "1.11.5",
     "previous": {"version": "1.11.3+0", "tag": "Avro-v1.11.3+0", "source": "Artifacts.toml"},
     "platforms": ["aarch64-apple-darwin", "..."], "added": ["aarch64-unknown-freebsd"],
-    "removed": [], "same": false, "breaking": false, "error": false, "reason": ""}]}
+    "removed": [], "variants_added": [], "variants_removed": [],
+    "same": false, "breaking": false, "error": false, "reason": ""}]}
   ```
+
+  `added` and `removed` list base platforms: architecture, OS, libc and call
+  ABI.  A base platform is provided as long as any artifact is built for it.
+  Its other tags (`julia_version`, `libgfortran_version`, `cxxstring_abi`,
+  `mpi`, ...) make variants; those that come or go on a base platform that
+  stays are listed in `variants_added` and `variants_removed`, and are never an
+  error, as they follow shared infrastructure rather than the recipe.
 
   `previous` and `same` are `null`, and `reason` says why, when there is
   nothing to compare with, e.g. for a new JLL.  A difference is also annotated
-  on the build.  Adding a platform is fine.  Dropping one is an error (`"error":
+  on the build.  Adding a base platform is fine.  Dropping one is an error (`"error":
   true`), unless the release is breaking with respect to the previous one
   (`"breaking": true`: a new major version, or any v0.x version): the builds are launched all the same, but the
   job that launched them fails.  `[drop platforms]` in the message of the pull

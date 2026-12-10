@@ -6,12 +6,19 @@
 # provides, as BinaryBuilder evaluated them, against those of the release that it follows,
 # the highest registered version that is not above the one being built.
 #
-# Adding a platform is fine.  Dropping one breaks whoever uses the JLL there, so it is an
-# error unless the version being built is a breaking release with respect to the previous
-# one: a new major version, or any v0.x version, which promises no stability.  This is
-# simpler than Pkg's rules for v0.x (a new minor version, or a new patch version of
-# v0.0.x), which version numbers here don't follow: BinaryBuilder2 uses the patch version
-# to count builds.
+# What counts is the base platform: architecture, OS, libc and call ABI.  A base platform
+# is provided as long as any artifact is built for it.  Its other tags (`julia_version`,
+# `libgfortran_version`, `cxxstring_abi`, `mpi`, `cuda`, ...) make variants, which are
+# reported but never an error: they follow shared infrastructure, such as the Julia
+# versions that libjulia_jll supports or the libgfortran versions that BinaryBuilder
+# expands to, rather than the recipe.
+#
+# Adding a base platform is fine.  Dropping one breaks whoever uses the JLL there, so it
+# is an error unless the version being built is a breaking release with respect to the
+# previous one: a new major version, or any v0.x version, which promises no stability.
+# This is simpler than Pkg's rules for v0.x (a new minor version, or a new patch version
+# of v0.0.x), which version numbers here don't follow: BinaryBuilder2 uses the patch
+# version to count builds.
 #
 # This file only uses standard libraries, so that both BinaryBuilder environments and
 # `.buildkite/generator.jl` can include it.
@@ -28,13 +35,33 @@ const PLATFORM_DIFF_IGNORED_TAGS = ("os_version", "target_os_version")
 const ANY_PLATFORM_KEY = "any"
 
 struct ComparedPlatform
-    key::String      # identifies the platform
+    key::String      # identifies the platform, a variant of its base platform
     name::String     # how it is shown
+    base::String     # identifies the base platform
+    base_name::String
+end
+
+# The tags of a base platform.  Only Linux has several libcs, and BinaryBuilder2 alone
+# records the one of Windows.
+function base_tags(tags::AbstractDict)
+    names = get(tags, "os", "") == "linux" ? ("arch", "os", "libc", "call_abi") : ("arch", "os", "call_abi")
+    return Dict{String,String}(k => tags[k] for k in names if haskey(tags, k))
+end
+
+tags_key(tags::AbstractDict) = join(sort!(["$(k)=$(v)" for (k, v) in tags]), ",")
+
+function tags_triplet(tags::AbstractDict)
+    return try
+        triplet(Platform(tags["arch"], tags["os"], filter(((k, _),) -> k ∉ ("arch", "os"), tags)))
+    catch
+        tags_key(tags)
+    end
 end
 
 function ComparedPlatform(tags::AbstractDict, name)
-    pairs = ["$(k)=$(v)" for (k, v) in tags if k ∉ PLATFORM_DIFF_IGNORED_TAGS]
-    return ComparedPlatform(join(sort!(pairs), ","), name)
+    base = base_tags(tags)
+    key = tags_key(filter(((k, _),) -> k ∉ PLATFORM_DIFF_IGNORED_TAGS, tags))
+    return ComparedPlatform(key, name, tags_key(base), tags_triplet(base))
 end
 
 # A platform given as a triplet, as in `meta.json` and `JLL.toml`
@@ -43,9 +70,9 @@ function ComparedPlatform(triplet::AbstractString)
         parse(Platform, triplet)
     catch
         # `any`, or something Julia doesn't know
-        return ComparedPlatform(String(triplet), String(triplet))
+        return ComparedPlatform(String(triplet), String(triplet), String(triplet), String(triplet))
     end
-    return ComparedPlatform(tags(platform), String(triplet))
+    return ComparedPlatform(Dict{String,String}(tags(platform)), String(triplet))
 end
 
 # The platforms of the artifact `name` in an `Artifacts.toml`
@@ -58,13 +85,7 @@ function artifacts_toml_platforms(artifacts::AbstractDict, name)
                                    if k ∉ ("git-tree-sha1", "download", "lazy"))
         # An artifact for `AnyPlatform()` has no platform tags
         isempty(tags) && return ComparedPlatform(ANY_PLATFORM_KEY)
-        shown = try
-            triplet(Platform(tags["arch"], tags["os"],
-                             filter(((k, _),) -> k ∉ ("arch", "os"), tags)))
-        catch
-            join(sort!(["$(k)=$(v)" for (k, v) in tags]), ",")
-        end
-        ComparedPlatform(tags, shown)
+        ComparedPlatform(tags, tags_triplet(tags))
     end
 end
 
@@ -134,11 +155,14 @@ provides, with the platforms of its previous release.  Returns a `Dict` with
 * `platforms`: the platforms it provides
 * `previous`: the `version`, `tag` and `source` (the file that lists the platforms) of the
   release it was compared with, or `nothing` if there was no comparison
-* `added`, `removed`: the platforms that only this build, or only that release, provides
-* `same`: whether there are none of those, or `nothing` if there was no comparison
+* `added`, `removed`: the base platforms (architecture, OS, libc, call ABI) that only this
+  build, or only that release, provides
+* `variants_added`, `variants_removed`: the same for the platforms with all their tags, on
+  the base platforms that both provide
+* `same`: whether there are none of those four, or `nothing` if there was no comparison
 * `breaking`: whether this is a breaking release with respect to `previous` (see
   `is_breaking()`), or `nothing` if there was no comparison
-* `error`: whether platforms were removed in a release that is not breaking
+* `error`: whether base platforms were removed in a release that is not breaking
 * `reason`: why there was no comparison, otherwise empty
 """
 function platform_diff(name, version::VersionNumber, platforms;
@@ -148,6 +172,7 @@ function platform_diff(name, version::VersionNumber, platforms;
         "jll" => "$(name)_jll", "version" => string(version),
         "platforms" => sort!([p.name for p in built]),
         "previous" => nothing, "added" => String[], "removed" => String[],
+        "variants_added" => String[], "variants_removed" => String[],
         "same" => nothing, "breaking" => nothing, "error" => false, "reason" => "",
     )
     previous = previous_version(versions, version)
@@ -165,13 +190,17 @@ function platform_diff(name, version::VersionNumber, platforms;
         "version" => string(previous), "tag" => "$(name)-v$(previous)", "source" => source,
     )
     built_keys, released_keys = Set(p.key for p in built), Set(p.key for p in released)
-    result["added"] = sort!([p.name for p in built if p.key ∉ released_keys])
+    built_bases, released_bases = Set(p.base for p in built), Set(p.base for p in released)
+    names(platforms) = sort!(unique!(collect(String, platforms)))
+    result["added"] = names(p.base_name for p in built if p.base ∉ released_bases)
+    result["variants_added"] = names(p.name for p in built if p.key ∉ released_keys && p.base ∈ released_bases)
     # An artifact for `any` serves every platform the release had, e.g. when a header-only
     # JLL stops building the same files once per platform
     if ANY_PLATFORM_KEY ∉ built_keys
-        result["removed"] = sort!(unique!([p.name for p in released if p.key ∉ built_keys]))
+        result["removed"] = names(p.base_name for p in released if p.base ∉ built_bases)
+        result["variants_removed"] = names(p.name for p in released if p.key ∉ built_keys && p.base ∈ built_bases)
     end
-    result["same"] = isempty(result["added"]) && isempty(result["removed"])
+    result["same"] = all(isempty(result[k]) for k in ("added", "removed", "variants_added", "variants_removed"))
     result["breaking"] = is_breaking(previous, version)
     result["error"] = !isempty(result["removed"]) && !result["breaking"]
     return result
@@ -185,7 +214,8 @@ function try_platform_diff(name, version, platforms; kwargs...)
         @error "Could not compare the platforms of $(name)" exception=(err, catch_backtrace())
         Dict{String,Any}(
             "jll" => "$(name)_jll", "version" => string(version), "platforms" => sort(String.(platforms)),
-            "previous" => nothing, "added" => String[], "removed" => String[], "same" => nothing,
+            "previous" => nothing, "added" => String[], "removed" => String[],
+            "variants_added" => String[], "variants_removed" => String[], "same" => nothing,
             "breaking" => nothing, "error" => false,
             "reason" => "comparison failed: $(first(sprint(showerror, err), 200))",
         )
@@ -209,10 +239,19 @@ end
 function platform_diff_message(project, diff)
     diff["same"] === false || return nothing
     list(platforms) = join(("`$(p)`" for p in platforms), ", ")
+    # Variants are many, and all of them are in the uploaded file
+    function variants(platforms; limit = 6)
+        length(platforms) <= limit && return list(platforms)
+        return "$(list(first(platforms, limit))) and $(length(platforms) - limit) more"
+    end
     previous = diff["previous"]["tag"]
     lines = ["**$(project)**: `$(diff["jll"])` v$(diff["version"]) does not provide the same platforms as `$(previous)`."]
     isempty(diff["removed"]) || push!(lines, "- no longer provided: $(list(diff["removed"]))")
     isempty(diff["added"]) || push!(lines, "- newly provided: $(list(diff["added"]))")
+    isempty(diff["variants_removed"]) ||
+        push!(lines, "- $(length(diff["variants_removed"])) variants no longer provided, of platforms that still are: $(variants(diff["variants_removed"]))")
+    isempty(diff["variants_added"]) ||
+        push!(lines, "- $(length(diff["variants_added"])) variants newly provided, of platforms that already were: $(variants(diff["variants_added"]))")
     if diff["error"]
         push!(lines, "", "Dropping platforms needs a new major version, which v$(diff["version"]) is not " *
                          "with respect to v$(diff["previous"]["version"]).  Keep the platforms, bump the " *
@@ -221,7 +260,8 @@ function platform_diff_message(project, diff)
     end
     return join(lines, "\n") * "\n\n"
 end
-platform_diff_style(diff) = diff["error"] ? "error" : isempty(diff["removed"]) ? "info" : "warning"
+platform_diff_style(diff) = diff["error"] ? "error" :
+    isempty(diff["removed"]) && isempty(diff["variants_removed"]) ? "info" : "warning"
 
 # In the commit message, this lets a release that is not breaking drop platforms
 const PLATFORM_DIFF_COOKIE = "[drop platforms]"
