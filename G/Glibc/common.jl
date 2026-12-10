@@ -43,6 +43,13 @@ done
 
 GLIBC_CONFIGURE_OVERRIDES=( libc_cv_forced_unwind=yes libc_cv_c_cleanup=yes BUILD_CC=${HOSTCC} )
 
+# GCC 10 and later call libgcc's `__aarch64_*` outline-atomics helpers by default, which the
+# libgcc of older GCCs lacks.  CToolchain links this sysroot with every GCC it offers.
+GLIBC_EXTRA_CFLAGS=""
+if [[ ${target} == aarch64-* ]]; then
+    GLIBC_EXTRA_CFLAGS="-mno-outline-atomics"
+fi
+
 # We have problems with libssp on ppc64le
 if [[ ${target} == powerpc64le-* ]]; then
     GLIBC_CONFIGURE_OVERRIDES+=( libc_cv_ssp=no libc_cv_ssp_strong=no )
@@ -54,7 +61,7 @@ GLIBC_CONFIGURE_OVERRIDES+=( libc_cv_slibdir=/lib libdir=/lib )
 # Newer compilers balk at this old code: `-Wno-implicit-int` fixes configure tests
 # declaring `__start()` without a return type, and `-fcommon` restores the GCC <= 10
 # behavior of merging the multiple definitions of `__cache_line_size`.
-GLIBC_CONFIGURE_OVERRIDES+=( CFLAGS="-g -O2 -fcommon -Wno-implicit-int -Wno-implicit-function-declaration -Wno-builtin-declaration-mismatch -Wno-array-parameter -Wno-int-conversion" )
+GLIBC_CONFIGURE_OVERRIDES+=( CFLAGS="-g -O2 ${GLIBC_EXTRA_CFLAGS} -fcommon -Wno-implicit-int -Wno-implicit-function-declaration -Wno-builtin-declaration-mismatch -Wno-array-parameter -Wno-int-conversion" )
 
 mkdir -p ${WORKSPACE}/srcdir/glibc_build
 cd ${WORKSPACE}/srcdir/glibc_build
