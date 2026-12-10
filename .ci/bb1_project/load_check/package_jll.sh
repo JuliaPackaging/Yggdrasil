@@ -1,11 +1,11 @@
 #!/bin/bash
-# Packages the JLL of a BinaryBuilder (v1) project from the tarballs of the builds that the
-# load-check agents of the given platforms can load (e.g. `x86_64-linux-gnu any`), without
-# deploying it anywhere, into a depot, `jll-depot.tar.gz` (see `package_jll.jl`), for
-# `.ci/load_check/load_check.jl`.  On Buildkite, those tarballs are first downloaded from
-# the build steps; otherwise they must be in `<project>/products`.
+# Packages the JLL of a BinaryBuilder (v1) project from the tarballs of its builds for the
+# platforms with the given triplets (e.g. `x86_64-linux-gnu-cxx03 x86_64-linux-gnu-cxx11`),
+# without deploying it anywhere, into a depot, `jll-depot.tar.gz` (see `package_jll.jl`),
+# for `.ci/load_check/load_check.jl`.  On Buildkite, those tarballs are first downloaded
+# from the build steps; otherwise they must be in `<project>/products`.
 #
-#   package_jll.sh <project> <load-check platform>...
+#   package_jll.sh <project> <triplet>...
 set -euo pipefail
 
 SCRIPT_DIR="$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
@@ -14,7 +14,7 @@ export JULIA_PROJECT="${YGGDRASIL_BASE}/.ci/bb1_project"
 export JULIA_PKG_GC_AUTO=0
 PROJECT="${1%/}"
 shift
-CHECK_PLATFORMS=("$@")
+TRIPLETS=("$@")
 
 echo "--- Setup Julia packages"
 julia --color=yes -e 'import Pkg; Pkg.instantiate(); Pkg.precompile()'
@@ -25,11 +25,10 @@ rm -rf jll-depot.tar.gz
 if [[ -n "${BUILDKITE:-}" ]]; then
     echo "--- Downloading the build products"
     rm -rf "${PROJECT}/products"
-    # Only the builds that those agents can load; a project has no `any` build if it has
-    # others, so some of these match nothing
-    for PLATFORM in "${CHECK_PLATFORMS[@]}"; do
-        if [[ "${PLATFORM}" == "any" ]]; then PLATFORM="any."; fi
-        buildkite-agent artifact download "${PROJECT}/products/*.${PLATFORM}*" "${YGGDRASIL_BASE}" || true
+    # The tarball of each build, and its metadata.  A tarball may name its platform with an
+    # OS version, and one that is missing is reported below.
+    for TRIPLET in "${TRIPLETS[@]}"; do
+        buildkite-agent artifact download "${PROJECT}/products/*.${TRIPLET}*" "${YGGDRASIL_BASE}" || true
     done
 fi
 
@@ -41,7 +40,7 @@ echo "--- Generating meta.json"
 
 echo "--- Packaging the JLL of ${PROJECT}"
 # BinaryBuilder bounds concurrent tarball inspection to avoid exhausting TMPDIR.
-julia --color=yes --threads "${BINARYBUILDER_NPROC:-8}" "${SCRIPT_DIR}/package_jll.jl" "${WORK_DIR}/meta.json" "${PROJECT}/products" "${WORK_DIR}" "${CHECK_PLATFORMS[@]}"
+julia --color=yes --threads "${BINARYBUILDER_NPROC:-8}" "${SCRIPT_DIR}/package_jll.jl" "${WORK_DIR}/meta.json" "${PROJECT}/products" "${WORK_DIR}" "${TRIPLETS[@]}"
 tar -czf jll-depot.tar.gz -C "${WORK_DIR}" jll-depot
 echo "Wrote ${YGGDRASIL_BASE}/jll-depot.tar.gz, for:"
 cat "${WORK_DIR}/jll-depot/jlls.txt"

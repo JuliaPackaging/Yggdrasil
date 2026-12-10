@@ -85,7 +85,7 @@ function bb1_build_steps!(group_steps, project)
 
         # Generate platforms
         platforms_path = "$(YGGDRASIL_BASE)/$(project_basename).platforms.list"
-        julia(`$(bb1_julia_project)/generate_platforms.jl "$(json_path)" $(platforms_path)`)
+        julia(`$(bb1_julia_project)/generate_platforms.jl "$(json_path)" $(platforms_path) $(bb1_julia_compat_path(project))`)
 
         if project in REUSE_TARBALLS && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
             println("[$(project)] Determining which tarballs can be reused...")
@@ -93,15 +93,6 @@ function bb1_build_steps!(group_steps, project)
             julia(`$(bb1_julia_project)/plan_reuse.jl $(project) $(jll_name) $(json_path) $(platforms_path) $(plan_path)`)
         end
 
-        if bb1_load_checked(project)
-            println("[$(project)] Planning the load check...")
-            # The builds must not depend on this: without a plan, there is no load check
-            plan_cmd = `$(Base.julia_cmd()) --project=$(bb1_julia_project) $(bb1_julia_project)/load_check/plan.jl $(json_path) $(bb1_load_check_plan_path(project))`
-            if !success(pipeline(plan_cmd; stdout, stderr))
-                @error("Cannot plan the load check", project)
-                annotate("Cannot plan the load check of `$(project)`, which is skipped"; style="warning", context="load-check")
-            end
-        end
     end
 
     platforms = split(readchomp(joinpath(YGGDRASIL_BASE, "$(project_basename).platforms.list")))
@@ -150,29 +141,28 @@ end
 # On pull requests, the JLL of a BinaryBuilder (v1) project is load-checked on each of the
 # `BB1_LOAD_CHECK_PLATFORMS` that it has builds for: it is packaged, without deploying it,
 # from those builds alone, then installed and loaded on agents of that platform, on the
-# Julia versions that its `julia` compat allows (see `.ci/bb1_project/load_check/plan.jl`
-# and `load_check_julia_versions()`).  The check of a platform waits only for its builds.
+# oldest and the newest Julia that its `julia` compat allows (see
+# `load_check_julia_versions()`).  The check of a platform waits only for its builds.
 # There is no check without builds, nor for the projects that reuse tarballs of their
 # previous release, whose builds may not include the ones to load.
 bb1_load_checked(project) =
     IS_PR && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE) && project ∉ REUSE_TARBALLS
-bb1_load_check_plan_path(project) = joinpath(YGGDRASIL_BASE, "$(basename(project)).load_check.toml")
+bb1_julia_compat_path(project) = joinpath(YGGDRASIL_BASE, "$(basename(project)).julia_compat")
 
 function bb1_load_check_steps!(steps, project, build_steps)
-    isfile(bb1_load_check_plan_path(project)) || return
-    plan = Pkg.TOML.parsefile(bb1_load_check_plan_path(project))
+    julia_compats = readlines(bb1_julia_compat_path(project))
     for (i, lp) in enumerate(BB1_LOAD_CHECK_PLATFORMS)
         # The first platform also checks the platform-independent JLLs
-        check_platforms = i == 1 ? [lp.triplet, "any"] : [lp.triplet]
-        triplets = reduce(vcat, [get(plan["platforms"], p, String[]) for p in check_platforms])
-        loadable_builds = filter(bs -> bs.platform in triplets, build_steps)
-        julia_versions = load_check_julia_versions(lp, Vector{String}(plan["julia_versions"]))
+        loadable_builds = filter(build_steps) do bs
+            is_build_for(lp.triplet, bs.platform) || (i == 1 && bs.platform == "any")
+        end
+        julia_versions = load_check_julia_versions(julia_compats, lp.oldest_julia)
         (isempty(loadable_builds) || isempty(julia_versions)) && continue
         println("[$(project)] $(lp.triplet): load check on Julia $(join(julia_versions, ", "))")
-        ps = BB1PackageStep(project, lp, check_platforms, loadable_builds)
+        ps = BB1PackageStep(project, lp, loadable_builds)
         push!(steps, render(ps))
         for julia_version in julia_versions
-            push!(steps, render(BB1LoadCheckStep(ps, julia_version)))
+            push!(steps, render(bb1_load_check_step(ps, julia_version)))
         end
     end
 end
@@ -313,9 +303,9 @@ function bb2_load_check_steps!(group_steps, groups, build_steps)
     jlls = ["$(p["name"])_jll@$(p["version"])" for (_, p) in checked]
     oldest_julias = unique(oldest_julia(p["julia_compat"]) for (_, p) in checked)
     for julia_version in sort(oldest_julias; by=VersionNumber)
-        push!(steps, render(BB2LoadCheckStep(julia_version, true, jlls, step_key(ps))))
+        push!(steps, render(bb2_load_check_step(julia_version, true, jlls, step_key(ps))))
     end
-    push!(steps, render(BB2LoadCheckStep("1", false, jlls, step_key(ps))))
+    push!(steps, render(bb2_load_check_step("1", false, jlls, step_key(ps))))
     push!(group_steps, group_step("Package Tests", steps))
 end
 

@@ -1,8 +1,8 @@
-# Packages the JLL of a BinaryBuilder (v1) project from the tarballs of the builds that the
-# load-check agents of some platforms can load (see `load_check_platform()`), without
-# deploying it anywhere, for `.ci/load_check/load_check.jl`.
+# Packages the JLL of a BinaryBuilder (v1) project from the tarballs of its builds for the
+# platforms with the given triplets, which the load-check agents of one platform can load,
+# without deploying it anywhere, for `.ci/load_check/load_check.jl`.
 #
-#   julia package_jll.jl <meta.json> <products dir> <out dir> <load-check platform>...
+#   julia package_jll.jl <meta.json> <products dir> <out dir> <triplet>...
 #
 # `<meta.json>` is what `build_tarballs.jl --meta-json` wrote, and `<products dir>` holds
 # the tarballs of those builds.  Into `<out dir>` it writes
@@ -27,9 +27,19 @@
 # of all calls; so does this.  It also fails where registration would: if the calls differ
 # in their `julia_compat`, `lazy_artifacts` or `augment_platform_block`.
 
-using TOML
+using BinaryBuilder, BinaryBuilderBase, Pkg, TOML
 using Base: SHA1, UUID
-include(joinpath(@__DIR__, "utils.jl"))
+using Base.BinaryPlatforms
+
+# The build metadata that `build_tarballs.jl --meta-json` wrote, one JSON object per line:
+# each object on its own, and all of them merged.
+function read_meta(path::AbstractString)
+    objs = [BinaryBuilder.JSON.parse(line; dicttype=Dict) for line in eachline(path) if !isempty(strip(line))]
+    merged = BinaryBuilder.merge_json_objects(deepcopy(objs))
+    BinaryBuilder.cleanup_merged_object!(merged)
+    BinaryBuilder.cleanup_merged_object!.(objs)
+    return objs, merged
+end
 
 # The `Project.toml` that BinaryBuilder writes, or registers, for the metadata `obj` of a
 # call of `build_tarballs()`, or of all calls merged
@@ -51,7 +61,7 @@ function project_dict(name, build_version, obj)
     )
 end
 
-function generate_jll(objs, merged, products_dir::String, check_platforms)
+function generate_jll(objs, merged, products_dir::String, triplets)
     name = merged["name"]
     build_version = BinaryBuilder.get_next_wrapper_version(name, merged["version"])
     code_dir = joinpath(mktempdir(), "$(name)_jll")
@@ -61,7 +71,7 @@ function generate_jll(objs, merged, products_dir::String, check_platforms)
     # sources for different platforms; each call wrote one of `objs`.
     from_scratch = true
     for obj in objs
-        platforms = filter(p -> load_check_platform(p) in check_platforms, obj["platforms"])
+        platforms = filter(p -> triplet(p) in triplets, obj["platforms"])
         isempty(platforms) && continue
         julia_compat = get(obj, "julia_compat", BinaryBuilder.DEFAULT_JULIA_VERSION_SPEC)
         augment_platform_block = get(obj, "augment_platform_block", "")
@@ -82,7 +92,7 @@ function generate_jll(objs, merged, products_dir::String, check_platforms)
         )
         from_scratch = false
     end
-    from_scratch && error("$(name) has no build for $(join(check_platforms, ", "))")
+    from_scratch && error("$(name) has no build for $(join(triplets, ", "))")
 
     # The last call wrote the `Project.toml`, whether or not it has a platform to check
     open(joinpath(code_dir, "Project.toml"), "w") do io
@@ -160,9 +170,9 @@ function artifact_tarballs(code_dir::String, products_dir::String)
     return tarballs
 end
 
-function main(meta_path, products_dir, out_dir, check_platforms...)
+function main(meta_path, products_dir, out_dir, triplets...)
     objs, merged = read_meta(meta_path)
-    code_dir = generate_jll(objs, merged, abspath(products_dir), check_platforms)
+    code_dir = generate_jll(objs, merged, abspath(products_dir), triplets)
     build_version = VersionNumber(TOML.parsefile(joinpath(code_dir, "Project.toml"))["version"])
     registered_project = project_dict(merged["name"], build_version, merged)
 

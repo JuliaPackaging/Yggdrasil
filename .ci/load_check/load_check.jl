@@ -45,8 +45,8 @@ end
 function explain_unsupported_julia()
     println("+++ JLLs do not load on Julia v$(VERSION.major).$(VERSION.minor)")
     println("""
-    This check runs on every Julia version that the recipe's `julia_compat` allows, and that
-    includes Julia v$(VERSION.major).$(VERSION.minor).  A JLL with binaries needs Julia v1.3 or later, so users of
+    This check runs on the oldest Julia version that the recipe's `julia_compat` allows,
+    which is Julia v$(VERSION.major).$(VERSION.minor).  A JLL with binaries needs Julia v1.3 or later, so users of
     this Julia could install the JLL but never load it.
 
     To fix this, pass the oldest Julia version that the JLL should support to
