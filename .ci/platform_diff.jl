@@ -8,8 +8,9 @@
 #
 # Adding a platform is fine.  Dropping one breaks whoever uses the JLL there, so it is an
 # error unless the version being built is a breaking release with respect to the previous
-# one, as Pkg understands compatibility: a new major version, a new minor version of
-# v0.x, or a new patch version of v0.0.x.
+# one: a new major version.  Pkg also treats a new minor version of v0.x and a new patch
+# version of v0.0.x as breaking, but those are not enough here: BinaryBuilder2 uses the
+# patch version to count builds, so every rebuild of a v0.0.x JLL would be breaking.
 #
 # This file only uses standard libraries, so that both BinaryBuilder environments and
 # `.buildkite/generator.jl` can include it.
@@ -91,24 +92,23 @@ function previous_version(versions, version::VersionNumber)
     return isempty(candidates) ? nothing : maximum(candidates)
 end
 
-# Whether Pkg treats `version` as incompatible with `previous` by default
-function is_breaking(previous::VersionNumber, version::VersionNumber)
-    previous.major != version.major && return true
-    previous.major != 0 && return false
-    previous.minor != version.minor && return true
-    previous.minor != 0 && return false
-    return previous.patch != version.patch
+# Whether `version` may drop platforms that `previous` had: only a new major version
+is_breaking(previous::VersionNumber, version::VersionNumber) = previous.major != version.major
+
+# The TOML file at `url`, or `nothing` if there is no such file.  Any other failure throws,
+# so that a release is never compared by the wrong file, and the time limit keeps an
+# unresponsive server from holding up the builds, which are launched after the comparison.
+function fetch_toml(url; timeout = 30)
+    io = IOBuffer()
+    response = Downloads.request(url; output = io, timeout, throw = false)
+    response isa Downloads.Response || throw(response)
+    response.status == 404 && return nothing
+    response.status == 200 || error("HTTP status $(response.status) for $(url)")
+    return TOML.parse(String(take!(io)))
 end
 
-function fetch_toml(url)
-    return try
-        TOML.parse(String(take!(Downloads.download(url, IOBuffer()))))
-    catch
-        nothing
-    end
-end
-
-# The platforms of release `version` of `name`, and the file that lists them.
+# The platforms of release `version` of `name`, and the file that lists them.  `fetch`
+# returns the parsed file at a URL, or `nothing` if it doesn't exist.
 # BinaryBuilder2's JLLs list all sorts of artifacts in their `Artifacts.toml`, but have a
 # `JLL.toml` with one build per platform.
 function released_platforms(name, version; fetch = fetch_toml)
@@ -211,9 +211,9 @@ function platform_diff_message(project, diff)
     isempty(diff["removed"]) || push!(lines, "- no longer provided: $(list(diff["removed"]))")
     isempty(diff["added"]) || push!(lines, "- newly provided: $(list(diff["added"]))")
     if diff["error"]
-        push!(lines, "", "Dropping platforms needs a breaking release, which v$(diff["version"]) is not " *
+        push!(lines, "", "Dropping platforms needs a new major version, which v$(diff["version"]) is not " *
                          "with respect to v$(diff["previous"]["version"]).  Keep the platforms, bump the " *
-                         "version accordingly, or put `$(PLATFORM_DIFF_COOKIE)` into the commit message " *
+                         "major version, or put `$(PLATFORM_DIFF_COOKIE)` into the commit message " *
                          "if they must go regardless.")
     end
     return join(lines, "\n") * "\n\n"

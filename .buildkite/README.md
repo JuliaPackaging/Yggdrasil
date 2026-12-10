@@ -89,8 +89,7 @@ in the trusted registration job.
   nothing to compare with, e.g. for a new JLL.  A difference is also annotated
   on the build.  Adding a platform is fine.  Dropping one is an error (`"error":
   true`), unless the release is breaking with respect to the previous one
-  (`"breaking": true`: a new major version, a new minor version of v0.x, or a
-  new patch version of v0.0.x): the builds are launched all the same, but the
+  (`"breaking": true`: a new major version, also for v0.x): the builds are launched all the same, but the
   job that launched them fails.  `[drop platforms]` in the message of the pull
   request's last commit allows it regardless.  Builds of `master` don't compare
   anything.
