@@ -69,7 +69,8 @@ in the trusted registration job.
   none, e.g. one for Windows only, gets no load-check steps at all.
 * **BinaryBuilder (v1) projects** are load-checked the same way, on PRs only,
   on each platform in `BB1_LOAD_CHECK_PLATFORMS` (see [`utils.jl`](./utils.jl))
-  that they build for: once a project's builds for such a platform are done, a
+  that they build for, which is only x86_64 Linux (glibc) as this Buildkite
+  cluster has no other agents: once a project's builds for such a platform are done, a
   step without secrets generates its JLL from their tarballs alone, as
   registration would after a merge, but deploys nothing (see
   `.ci/bb1_project/load_check/`).  The next steps, on agents of that platform,

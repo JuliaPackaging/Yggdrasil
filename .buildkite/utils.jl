@@ -412,20 +412,12 @@ end
 
 # The first platform also checks the platform-independent (`any`) JLLs.
 #
-# The `yggdrasil` queue only has x86_64 Linux agents.  The others are the agents that test
-# Julia itself, with the tags of `pipelines/main/platforms/test_*.yml` in
-# JuliaCI/julia-buildkite; the Windows ones are virtual machines of the size requested.
+# The agents of this pipeline's Buildkite cluster all run x86_64 Linux, and a step that asks
+# for a queue that the cluster does not have makes Buildkite reject the whole pipeline.  The
+# macOS, Windows and aarch64 Linux agents that test Julia itself are in another cluster; a
+# platform can be added here once this cluster has agents that run Julia natively for it.
 const BB1_LOAD_CHECK_PLATFORMS = [
     LoadCheckPlatform("x86_64-linux-gnu", agent(), v"1.0"),
-    LoadCheckPlatform("aarch64-linux-gnu",
-        Dict(:queue => "test", :os => "linux", :arch => "aarch64", :sandbox_capable => "true"), v"1.0"),
-    LoadCheckPlatform("x86_64-apple-darwin",
-        Dict(:queue => "test", :os => "macos", :arch => "x86_64"), v"1.0"),
-    LoadCheckPlatform("aarch64-apple-darwin",
-        Dict(:queue => "test", :os => "macos", :arch => "aarch64"), v"1.7"),
-    LoadCheckPlatform("x86_64-w64-mingw32",
-        Dict(:queue => "test", :os => "windows", :arch => "x86_64",
-             :sched_cpus => "3", :sched_cpus_limit => "6", :sched_mem_gib => "16"), v"1.0"),
 ]
 
 # Whether `triplet` names a build for the platform with the base triplet `base`: that one,
