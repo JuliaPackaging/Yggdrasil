@@ -49,3 +49,5 @@ build_tarballs(;
     products,
     julia_compat = "1.10",
 )
+
+# Build trigger: 1
