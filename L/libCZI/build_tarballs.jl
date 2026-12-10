@@ -41,6 +41,11 @@ if [[ "${target}" == riscv64-* ]]; then
 	atomic_libraries="atomic"
 fi
 
+if [[ "${target}" == *-freebsd* ]]; then
+    # FreeBSD Zstd_jll artifacts can ship libzstd.pc under libdata/pkgconfig.
+    export PKG_CONFIG_PATH="${prefix}/libdata/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+fi
+
 cmake -S . -B build \
 	-DCMAKE_TOOLCHAIN_FILE="${CMAKE_TARGET_TOOLCHAIN}" \
 	-DCMAKE_BUILD_TYPE=Release \
