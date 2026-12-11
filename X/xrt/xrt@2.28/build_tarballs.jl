@@ -4,17 +4,17 @@ using BinaryBuilder
 using Pkg
 
 name = "xrt"
-version = v"2.26.0"
+version = v"2.28.0"
 
 # Collection of sources required to complete build
 #
-# Bumped from 2.17 to the XRT the AMD XDNA (RyzenAI NPU) stack pins --
-# 202610.2.23.0, the commit the xdna-driver submodule tracks. This is the XRT
-# whose xclbinutil packages the AIE_PARTITION/PDI sections mlir-aie's aiecc emits
-# for AIE2p (npu2), and whose runtime (libxrt_coreutil) a Python-free host drives.
+# The XRT the AMD XDNA (RyzenAI NPU) stack pins: the commit the xdna-driver `xrt`
+# submodule tracks. This is the XRT whose xclbinutil packages the
+# AIE_PARTITION/PDI sections mlir-aie's aiecc emits for AIE2p (npu2), and whose
+# runtime (libxrt_coreutil) a Python-free host drives.
 sources = [
-    GitSource("https://github.com/Xilinx/XRT.git", "b4bbf24c54b355b585d59f15264aba47d9aa54b9"),
-    GitSource("https://github.com/amd/xdna-driver.git", "0697b1720fc539f57bdc8d5854ddf7c7014ae160"),
+    GitSource("https://github.com/Xilinx/XRT.git", "157ff0a5e0904bc78fbebc210d368782a968bc89"),
+    GitSource("https://github.com/amd/xdna-driver.git", "92eef497bf6fefe93926adffa130db1cd001f88d"),
     DirectorySource("./bundled")
 ]
 
@@ -38,12 +38,9 @@ fi
 # Quiet by default
 atomic_patch -p1 ../patches/quiet-verbosity.patch
 
-# fix "bad any_cast" in xrt::device::get_info's kdma case
-atomic_patch -p1 ../patches/kdma_any_cast.patch
-
-# don't call external grep, it spams warnings due to it picking up Julia's libpcre
-# through LD_LIBRARY_PATH
-atomic_patch -p1 ../patches/no-external-grep-in-wrappers.patch
+# don't call external grep in the loader script, it spams warnings due to it picking
+# up Julia's libpcre through LD_LIBRARY_PATH
+atomic_patch -p1 ../patches/no-external-grep-in-loader.patch
 
 if [[ "${target}" == *-w64-* ]]; then
     atomic_patch -p1 ../patches/windows/aligned_malloc.patch
@@ -51,9 +48,7 @@ if [[ "${target}" == *-w64-* ]]; then
     atomic_patch -p1 ../patches/windows/disable_trace.patch
     atomic_patch -p1 ../patches/windows/remove_duplicate_type_defs.patch
     atomic_patch -p1 ../patches/windows/fix_aie-pdi-transform.patch
-    atomic_patch -p1 ../patches/windows/fix_aiebu_cmake.patch
     atomic_patch -p1 ../patches/windows/fix_XRT_CORE_COMMON_EXPORT.patch
-    atomic_patch -p1 ../patches/windows/fix_aiebu_metrics.patch
     atomic_patch -p1 ../patches/windows/export_all_symbols.patch
     atomic_patch -p1 ../patches/windows/no_dupenv.patch
     atomic_patch -p1 ../patches/windows/fix_smi_symbols_export.patch
@@ -67,12 +62,17 @@ fi
 export XRT_BOOST_INSTALL=${WORKSPACE}/destdir
 
 # 1. BUILD XRT
+#
+# The HIP bindings are left out: none of the products is one of them, and their
+# sources include <Windows.h>, which does not exist under that name in MinGW.
 cd src
 cmake -S . -B build \
     -DCMAKE_INSTALL_PREFIX=${prefix} \
     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
     -DCMAKE_CXX_FLAGS="${ADDITIONAL_CMAKE_CXX_FLAGS}" \
-    -DXRT_RC_VERSION=202610.2.23.0 \
+    -DXRT_RC_VERSION=202710.2.28.0 \
+    -DAIEBU_BUILD_TESTS=OFF \
+    -DXRT_ENABLE_HIP=OFF \
     -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel ${nproc}
 cmake --install build
@@ -125,6 +125,8 @@ if [[ "${target}" == *-linux-* ]]; then
         -DCMAKE_CXX_STANDARD=17 \
         -DCMAKE_CXX_STANDARD_REQUIRED=ON \
         -DSKIP_KMOD=1 \
+        -DAIEBU_BUILD_TESTS=OFF \
+        -DXRT_ENABLE_HIP=OFF \
         -DCMAKE_BUILD_TYPE=Release
 
     cmake --build build --parallel ${nproc}
