@@ -47,8 +47,9 @@ install_license ${LLVM_SRCDIR}/LICENSE.TXT
 #   those handlers are fatal.
 # - NVPTX_LLVM_Backend: lowering allocas to the local address space, escaped
 #   debug strings, ordered atomics and loads/stores before sm_70, atomic fsub as
-#   fadd, and two inlined-function line info fixes. Its
-#   allow-ftz-atomics-by-default patch is part of 23.1.4.
+#   fadd, two inlined-function line info fixes, and copying byval kernel
+#   arguments with uses it doesn't handle. Its allow-ftz-atomics-by-default
+#   patch is part of 23.1.4.
 # - AMDGPU_LLVM_Backend: the i128 datalayout default (which changes the default
 #   for every target, not only AMDGPU), the si-pre-emit-peephole and usub_sat
 #   fixes, endpgm in divergent code, and the `i128:64` ABI name.
@@ -57,7 +58,8 @@ cd ${LLVM_SRCDIR}
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/no-process-wide-handlers.patch
 for f in lower-allocas-to-local-as escape-debug-str-comments \
          pre-sm70-ordered-atomics pre-sm70-ordered-loads-stores atomic-fsub-to-fadd \
-         reemit-inlined-at-parents line0-reinstate-inlined-at; do
+         reemit-inlined-at-parents line0-reinstate-inlined-at \
+         byval-unhandled-uses; do
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/nvptx/${f}.patch
 done
 for f in avoid_builtin_available minmax_i1 nested_aggregate_insertvalue \
