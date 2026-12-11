@@ -98,11 +98,11 @@ for license in Vulkan-Utility-Libraries/LICENSE.md SPIRV-Headers/LICENSE SPIRV-T
 done
 """
 
-# No expand_cxxstring_abis: the layer exports only its C entry points to the loader.
 platforms = supported_platforms()
 # The layer calls pthread_getname_np, which musl has only since 1.2.3; BinaryBuilder builds
 # musl targets against an older musl.
 filter!(p -> libc(p) != "musl", platforms)
+platforms = expand_cxxstring_abis(platforms)
 
 products = [
     LibraryProduct(["libVkLayer_khronos_validation", "VkLayer_khronos_validation"],
