@@ -4,8 +4,10 @@ name = "Emscripten"
 version = v"6.0.9"
 
 # Upstream's prebuilt release, as emsdk installs it: LLVM, Binaryen and Emscripten.
-# Building from source would need upstream's pinned LLVM snapshot, Binaryen, and
-# Emscripten's node_modules build. Build ID of each release:
+# Not built from source: each release pins an unreleased LLVM snapshot (stable LLVM is
+# unsupported: https://github.com/emscripten-core/emscripten/issues/11362). A source build
+# needs clang and lld at llvm_revision, Binaryen at binaryen_revision, and `npm ci`.
+# Build ID of each release:
 # https://github.com/emscripten-core/emsdk/blob/main/emscripten-releases-tags.json
 releases_build = "f04ea239d533260dd1db760dd2d668d5f9a88d6b"
 # From the build's DEPS file, only for the LLVM and Binaryen licenses the archives lack
