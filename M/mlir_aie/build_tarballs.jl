@@ -3,10 +3,10 @@
 using BinaryBuilder, Pkg
 
 name = "mlir_aie"
-version = v"1.3.5"
+version = v"1.5.0"
 
 # mlir-aie pins a commit of the ROCm llvm-project fork rather than tracking a
-# release (utils/clone-llvm.sh), and that LLVM calls itself 23.0.0-dev, so no
+# release (utils/clone-llvm.sh), and that LLVM calls itself 24.0.0-dev, so no
 # LLVM_full_jll matches it. MLIR's C++ API is not stable between releases, and
 # mlir-aie uses plenty of it, so the pinned commit is built here rather than
 # substituting whichever LLVM Yggdrasil happens to carry. This follows
@@ -14,12 +14,14 @@ version = v"1.3.5"
 sources = [
     GitSource(
         "https://github.com/Xilinx/mlir-aie.git",
-        "54777cfabfe42908b10da7cc1b31224f8865cb31",
+        "a08e3aba76a1232724acee81e4436e57110f695f";
+        tag = "v$(version)",
     ),
     GitSource(
         "https://github.com/ROCm/llvm-project.git",
-        "46fcb339fb61119b337f973c7ca9e710a319fdd0",   # see utils/clone-llvm.sh
+        "22f299a62c1e91f23bef9aad84e4ff23ea5a393b",   # see utils/clone-llvm.sh
     ),
+    DirectorySource("./bundled"),
 ]
 
 script = raw"""
@@ -54,6 +56,10 @@ CMAKE_FLAGS+=(-DLLVM_ENABLE_ASSERTIONS=OFF)
 CMAKE_FLAGS+=(-DMLIR_ENABLE_BINDINGS_PYTHON=OFF)
 CMAKE_FLAGS+=(-DLLVM_ENABLE_ZSTD=OFF)
 CMAKE_FLAGS+=(-DLLVM_ENABLE_LIBXML2=OFF)
+# The host prefix carries a musl liblzma (a dependency of Python_jll) that neither
+# the target build nor LLVM's native tablegen sub-build can load.
+CMAKE_FLAGS+=(-DLLVM_ENABLE_LZMA=OFF)
+CMAKE_FLAGS+=(-DCROSS_TOOLCHAIN_FLAGS_LLVM_NATIVE=-DLLVM_ENABLE_LZMA=OFF)
 
 cmake -B build -S llvm -GNinja ${CMAKE_FLAGS[@]}
 ninja -C build -j${nproc} install
@@ -70,6 +76,10 @@ chmod +x utils/*.py
 chmod +x utils/*.sh
 
 install_license LICENSE
+
+# GCC 10 parses `uint64_t{*x}` inside this function template as a call to a binary
+# `operator*`.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/gcc10-braced-optional-deref.patch
 
 CMAKE_FLAGS=()
 CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
@@ -88,6 +98,8 @@ CMAKE_FLAGS+=(-DLLVM_ENABLE_ASSERTIONS=OFF)
 CMAKE_FLAGS+=(-DAIE_ENABLE_BINDINGS_PYTHON=OFF)
 CMAKE_FLAGS+=(-DAIE_ENABLE_PYTHON_PASSES=OFF)
 CMAKE_FLAGS+=(-DAIE_ENABLE_XRT_PYTHON_BINDINGS=OFF)
+# The configure step still requires an interpreter no older than MLIR's minimum.
+CMAKE_FLAGS+=(-DPython3_EXECUTABLE=${host_bindir}/python3)
 
 # chess-clang needs the proprietary Vitis toolchain; the visualizer and LSP server
 # are editor conveniences rather than part of the compile path.
@@ -148,6 +160,7 @@ dependencies = [
     Dependency("CompilerSupportLibraries_jll"),
     Dependency("OpenSSL_jll"), # Required by the bootgen tool
     HostBuildDependency("CMake_jll"), # Pulls in the newest stable version of CMake for the host system
+    HostBuildDependency("Python_jll"), # mlir-aie's configure needs Python >= 3.10
 ]
 
 # MLIR needs C++17, and this much of it needs a compiler that will not fold under it.
