@@ -56,12 +56,15 @@ const LOAD_CHECK_PLATFORM = Platform("x86_64", "linux"; libc="glibc")
 # JLLs encode a `CrossPlatform` with the host as the base platform and the target in
 # `target_*` tags, or, for a host of `any`, with the target as the base platform; only the
 # base platform's architecture, OS and libc matter here, as the agent's other tags depend
-# on the Julia version that runs the check.
+# on the Julia version that runs the check.  The exception is `libgfortran_version`: every
+# Julia that the check runs is taken to ship `libgfortran5`, so a build for another version
+# (e.g. `LibGFortran_jll` of an older GCC) can't be selected.
 loadable_on_load_check_agent(::AnyPlatform) = true
 loadable_on_load_check_agent(cp::CrossPlatform) = loadable_on_load_check_agent(cp.encoded)
 function loadable_on_load_check_agent(p::Platform)
     return arch(p) == arch(LOAD_CHECK_PLATFORM) && os(p) == os(LOAD_CHECK_PLATFORM) &&
-           libc(p) == libc(LOAD_CHECK_PLATFORM)
+           libc(p) == libc(LOAD_CHECK_PLATFORM) &&
+           something(libgfortran_version(p), v"5").major == 5
 end
 
 # Next, iterate over `PackageResult` objects; each `PackageResult` will become a registration job,
