@@ -63,6 +63,11 @@ LLVM_SRCDIR=$(pwd)
 # - keep inlined_at on a location reinstated after a line 0 record
 #   (line0-reinstate-inlined-at.patch).
 # Code changes only; the test updates are left out.
+# Backport of https://github.com/llvm/llvm-project/pull/228439 ("[NVPTX]
+# Conservatively bail on unhandled byval pointer uses"; merged after the 23.x
+# branch): a kernel's byval argument with a use that NVPTXLowerArgs doesn't
+# handle, such as a comparison of its address, is copied to local memory instead
+# of crashing the back-end. Code changes only; the test is left out.
 atomic_patch -p1 $WORKSPACE/srcdir/patches/no-process-wide-handlers.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/lower-allocas-to-local-as.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/escape-debug-str-comments.patch
@@ -72,6 +77,7 @@ atomic_patch -p1 $WORKSPACE/srcdir/patches/pre-sm70-ordered-loads-stores.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/atomic-fsub-to-fadd.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/reemit-inlined-at-parents.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/line0-reinstate-inlined-at.patch
+atomic_patch -p1 $WORKSPACE/srcdir/patches/byval-unhandled-uses.patch
 
 install_license LICENSE.TXT
 
