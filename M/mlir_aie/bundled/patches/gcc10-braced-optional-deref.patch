@@ -1,0 +1,13 @@
+diff --git a/lib/Dialect/AIEX/IR/AIEXDialect.cpp b/lib/Dialect/AIEX/IR/AIEXDialect.cpp
+index 36cbee28e..5ec94e567 100644
+--- a/lib/Dialect/AIEX/IR/AIEXDialect.cpp
++++ b/lib/Dialect/AIEX/IR/AIEXDialect.cpp
+@@ -1340,7 +1340,7 @@ verifyBufferWrite(OpTy op, std::optional<uint32_t> wordOffset,
+         "referenced buffer must have a static, fixed-size storage extent "
+         "representable in 64 bits");
+ 
+-  uint64_t offsetBytes = uint64_t{*wordOffset} * sizeof(uint32_t);
++  uint64_t offsetBytes = uint64_t(*wordOffset) * sizeof(uint32_t);
+   auto end = llvm::checkedAddUnsigned(offsetBytes, writeBytes);
+   if (!end)
+     return op.emitOpError("buffer-relative write range overflows 64-bit bytes");
