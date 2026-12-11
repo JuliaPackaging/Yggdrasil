@@ -3,20 +3,22 @@
 using BinaryBuilder, Pkg
 
 name = "AIE_LLVM_Toolchain"
-version = v"21.0.0"
+version = v"22.0.0"
 
 # Peano is the AMD/Xilinx fork of LLVM for compiling C/C++ to AIEngine processors.
 sources = [
     GitSource(
         "https://github.com/Xilinx/llvm-aie.git",
-        "fb4dce4d1f515d590ae75233a0e88c8d00af977b", # upstream only does nightly releases, so just use the latest commit
+        # Upstream only does nightly releases. This is the nightly mlir-aie v1.5.0 pins
+        # in utils/peano-requirements.txt (22.0.0.2026120415+f09f544d).
+        "f09f544d0130215320e353682b2ac62f7ff8226a",
     ),
 ]
 
 # Build exactly what the upstream llvm-aie wheel builds, via its own CMake cache
 # files (`clang/cmake/caches/Peano-AIE.cmake`, which includes the runtime-libraries
 # cache). That config produces the host tools (clang/lld/llc/opt) *and* -- crucially
-# -- the AIE bare-metal runtimes for each target (aie2/aie2p/aie2ps):
+# -- the AIE bare-metal runtimes for each target (aie2/aie2p/aie2ps/aie4):
 #
 #   * compiler-rt builtins   -> lib/clang/<v>/lib/<triple>/libclang_rt.builtins.a
 #   * llvm-libc + startup     -> lib/<triple>/{crt0.o,crt1.o,libc.a,libm.a}
@@ -79,7 +81,7 @@ LLVM_BIN=${WORKSPACE}/srcdir/llvm-aie/build/bin
 TOOLS="CMAKE_C_COMPILER=clang CMAKE_CXX_COMPILER=clang++ CMAKE_ASM_COMPILER=clang \
 CMAKE_AR=llvm-ar CMAKE_RANLIB=llvm-ranlib CMAKE_NM=llvm-nm CMAKE_OBJCOPY=llvm-objcopy \
 CMAKE_STRIP=llvm-strip CMAKE_READELF=llvm-readelf CMAKE_OBJDUMP=llvm-objdump"
-for tt in aie aie2 aie2p aie2ps; do
+for tt in aie aie2 aie2p aie2ps aie4; do
     t=${tt}-none-unknown-elf
     for pfx in BUILTINS RUNTIMES; do
         for kv in ${TOOLS}; do
@@ -99,7 +101,7 @@ ninja -C build -j${nproc} clang lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy \
     llvm-strip llvm-readelf llvm-objdump clang-resource-headers
 
 # `install-distribution` builds and installs just the components the cache lists:
-# the host tools plus builtins-<triple>/runtimes-<triple> for aie2/aie2p/aie2ps.
+# the host tools plus builtins-<triple>/runtimes-<triple> for aie2/aie2p/aie2ps/aie4.
 ninja -C build -j${nproc} install-distribution
 
 install_license llvm/LICENSE.TXT
