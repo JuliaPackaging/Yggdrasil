@@ -1,9 +1,9 @@
 using BinaryBuilder, Pkg
 
 name = "blockSQP2"
-version = v"0.2.1"
+version = v"0.2.2"
 sources = [
-    GitSource("https://github.com/ReWittmann/blockSQP2.git", "038875c2e6aeae521e4009996b8408907f12382a"),
+    GitSource("https://github.com/ReWittmann/blockSQP2.git", "686c461fe89a468c51b2ed8989933c04750dfdaa"),
 ]
 
 
@@ -46,6 +46,7 @@ mkdir ${prefix}/share/licenses/qpOASES
 cp ${WORKSPACE}/srcdir/blockSQP2/blockSQP2/dep/modified_qpOASES/LICENSE ${prefix}/share/licenses/qpOASES/LICENSE
 """
 
+
 sources, script = require_macos_sdk("26.1", sources, script)
 #Macos sdk 15.0+ is too large to fit in the 1G space available, so mount more.
 mount_command = raw"""
@@ -81,12 +82,12 @@ dependencies = [
     #              but link libblastrampoline.
     Dependency(PackageSpec(name="OpenBLAS32_jll",
                 uuid="656ef2d0-ae68-5445-9ca0-591084a874a2"),
-                compat="0.3.30"),
+                compat="0.3.34"),
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll",
                 uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")),
     HostBuildDependency(PackageSpec(; name="CMake_jll"))
     ]
 
-
+# OpenBLAS32 is built with GCC 13 on powerpc64le.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-        julia_compat="1.9", preferred_gcc_version=v"11")
+        julia_compat="1.11", preferred_gcc_version=v"13")
