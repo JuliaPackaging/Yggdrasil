@@ -1,0 +1,80 @@
+CaDiCaL's `configure` compiles small feature-test programs and then *runs*
+them to check their output. That is impossible when cross-compiling (the
+binaries are for the target platform), and the first two checks `die` when
+execution fails. The remaining checks (flexible array members, unlocked IO,
+`closefrom`) silently disable the feature instead, which would make the
+build differ between platforms we can and cannot execute on.
+
+This patch keeps every compile-and-link check but skips executing the
+result, so a feature is used exactly when it compiles and links for the
+target. Same approach as the CaDiCaL patch in C/CryptoMiniSat and G/GANAK.
+
+--- a/configure
++++ b/configure
+@@ -394,10 +394,7 @@
+ EOF
+ if $CXX $CXXFLAGS $WERROR -o $feature.exe $feature.cpp 2>>configure.log
+ then
+-  if [ ! "`$feature.exe 2>>configure.log|tr -d '\r'`" = "hello world" ]
+-  then
+-    die "execution of '$feature.exe' failed"
+-  fi
++  msg "skipping execution of '$feature.exe' for cross-compilation"
+ else
+   die "test compilation '$feature.cpp'"
+ fi
+@@ -437,22 +434,12 @@
+ EOF
+ if $CXX $CXXFLAGS $WERROR -o $feature.exe $feature.cpp 2>>configure.log
+ then
+-  if [ "`$feature.exe 2>>configure.log|tr -d '\r'`" = 42 ]
+-  then
+-    msg "compiler supports all required C99/C++11 extensions"
+-  else
+-    die "checking compilation without '-std=c++11' failed"
+-  fi
++  msg "compiler supports all required C99/C++11 extensions"
+ else
+   CXXFLAGS="$CXXFLAGS -std=c++11"
+   if $CXX $CXXFLAGS -o $feature.exe $feature.cpp 2>>configure.log
+   then
+-    if [ "`$feature.exe 2>>configure.log|tr -d '\r'`" = 42 ]
+-    then
+-      msg "using '-std=c++11' for all required C99/C++11 extensions"
+-    else
+-      die "checking compilation with '-std=c++11' failed"
+-    fi
++    msg "using '-std=c++11' for all required C99/C++11 extensions"
+   else
+     die "compiler does not support C99/C++11 even with '-std=c++11'"
+   fi
+@@ -488,7 +475,8 @@
+ EOF
+   if $CXX $CXXFLAGS -o $feature.exe $feature.cpp 2>>configure.log
+   then
+-    if $feature.exe
++    # Bypassed for cross-compilation: compiling and linking succeeded.
++    if true
+     then
+       msg "compiler configuration supports flexible array members"
+     else
+@@ -529,7 +517,8 @@
+ EOF
+   if $CXX $CXXFLAGS -o $feature.exe $feature.cpp 2>>configure.log
+   then
+-    if $feature.exe
++    # Bypassed for cross-compilation: compiling and linking succeeded.
++    if true
+     then
+       msg "unlocked IO with '{putc,getc}_unlocked' seems to work"
+     else
+@@ -567,7 +556,8 @@
+ EOF
+   if $CXX $CXXFLAGS -o $feature.exe $feature.cpp 2>>configure.log
+   then
+-    if $feature.exe
++    # Bypassed for cross-compilation: compiling and linking succeeded.
++    if true
+     then
+       msg "'closefrom' seems to be working"
+     else
