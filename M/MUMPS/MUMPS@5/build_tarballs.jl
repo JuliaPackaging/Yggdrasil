@@ -136,6 +136,7 @@ augment_platform_block = """
 """
 
 platforms = supported_platforms()
+filter!(p -> !(libc(p) == "musl" && nbits(p) == 32), platforms)
 platforms = expand_gfortran_versions(platforms)
 platforms, platform_dependencies = MPI.augment_platforms(platforms)
 
