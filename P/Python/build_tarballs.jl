@@ -6,19 +6,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "Python"
-version = v"3.12.15"
+version = v"3.13.14"
 
 # Collection of sources required to build Python
 sources = [
     ArchiveSource("https://www.python.org/ftp/python/$(version)/$(name)-$(version).tar.xz",
-                  "c2c4321961fab0fb999d66e0cecf521c2ab3994c7992873ea99e306c1094fd5a"),
-    # Deliberately an installer from the same 24.3.0 generation as the py311 one
-    # this replaced: Miniconda installers from 24.11 onwards gate on
-    # `ldd --version` reporting GLIBC >= 2.28, which fails outright in
-    # BinaryBuilder's musl sandbox ("Installer requires GLIBC >=2.28, but system
-    # has ."). Do not casually bump this to the newest available.
-    FileSource("https://repo.anaconda.com/miniconda/Miniconda3-py312_24.3.0-0-Linux-x86_64.sh",
-                "96a44849ff17e960eeb8877ecd9055246381c4d4f2d031263b63fa7e2e930af1", "miniconda.sh"),
+                  "639e43243c620a308f968213df9e00f2f8f62332f7adbaa7a7eeb9783057c690"),
     DirectorySource("./bundled"),
 ]
 
@@ -29,12 +22,6 @@ apk add autoconf-archive
 
 # Having a global `python3` screws things up a bit, so get rid of that
 rm -f $(which python3)
-
-# Install miniconda to get the build python necessary for cross-compilation
-# (--with-build-python must be at least the version being built).
-cd ${WORKSPACE}/srcdir
-bash miniconda.sh -b -p ${host_bindir}/miniconda
-
 
 # We need these for the host python build
 apk update
@@ -53,13 +40,6 @@ chmod +x /usr/bin/arch
 cd ${WORKSPACE}/srcdir/Python-*/
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/cross_compile_configure_ac.patch
 
-# Disable detection of multiarch as it breaks with clang >= 13, which adds a
-# major.minor version number in -print-multiarch output, confusing Python.
-# https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=258377
-if [[ "${target}" == *-freebsd* || ${target} == *darwin* ]]; then
-    sed -i 's|^MULTIARCH=.*|MULTIARCH=|' configure.ac
-fi
-
 autoreconf -i
 
 # Next, build host version
@@ -76,6 +56,7 @@ bb_target=${MACHTYPE} CC=${HOSTCC} CPPFLAGS=-I/usr/include LDFLAGS="-L/lib -L/us
     PKG_CONFIG_SYSROOT_DIR="" \
     ../configure --host="${MACHTYPE}" --build="${MACHTYPE}"
 make -j${nproc} python sharedmods
+build_python="$PWD/python"
 
 # Next, build target version
 cd ${WORKSPACE}/srcdir/Python-*/
@@ -83,25 +64,17 @@ mkdir build_target && cd build_target
 
 export CPPFLAGS="${CPPFLAGS} -I${prefix}/include"
 export LDFLAGS="${LDFLAGS} -L${prefix}/lib -L${prefix}/lib64"
-export PATH=$(echo ${WORKSPACE}/srcdir/Python-*/build_host):$PATH
 
 conf_args=()
-conf_args+=(--with-build-python=${host_bindir}/miniconda/bin/python)
+conf_args+=(--with-build-python="${build_python}")
 conf_args+=(--enable-shared)
 conf_args+=(--disable-ipv6)
 conf_args+=(--with-ensurepip=no)
 conf_args+=(--disable-test-modules)
 conf_args+=(--with-system-expat)
-conf_args+=(--with-system-ffi)
-# Not --with-system-libmpdec: CPython 3.12 sets libmpdec_machine=universal on
-# Darwin (configure.ac), so LIBMPDEC_CFLAGS gets -DUNIVERSAL instead of
-# -DCONFIG_64, and _decimal.c then fails with "No valid combination of
-# CONFIG_64, CONFIG_32 and _PyHASH_BITS" -- that path only works with the
-# bundled libmpdec.  3.11 hid this by skipping unbuildable modules in setup.py,
-# which is why the registered 3.11.12 ships no _decimal on Darwin or riscv64.
-# Python 3.12 still bundles libmpdec, so use it and drop LibMPDec_jll.
-# NOTE: the bundled copy is gone in 3.13; revisit at the next bump.
-conf_args+=(--enable-optimizations)
+conf_args+=(--with-system-libmpdec)
+# PGO runs the target interpreter, which is not executable on the build host.
+conf_args+=(--disable-optimizations)
 conf_args+=(ac_cv_file__dev_ptmx=no)
 conf_args+=(ac_cv_file__dev_ptc=no)
 conf_args+=(ac_cv_have_chflags=no)
@@ -141,6 +114,7 @@ dependencies = [
     Dependency("Expat_jll"; compat="2.6.5"),
     Dependency("Bzip2_jll"; compat="1.0.9"),
     Dependency("Libffi_jll"; compat="~3.4.7"),
+    Dependency("LibMPDec_jll"; compat="2.5.2"),
     Dependency("SQLite_jll"; compat="3.54.0"),
     Dependency("Zlib_jll"),
     Dependency("XZ_jll"),
