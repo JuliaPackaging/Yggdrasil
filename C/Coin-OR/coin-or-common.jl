@@ -76,7 +76,7 @@ Osi_gitsha = "b3dbb7c910a9992717b1107542606262296a0e7e"
 CoinUtils_version = offset_version(v"2.11.13", v"0.0.0")
 CoinUtils_gitsha = "1f3484e0578944a506452e1e35360c09e1490315"
 
-Ipopt_version = offset_version(v"3.14.20", v"0.0.0")
+Ipopt_version = offset_version(v"3.14.20", v"0.0.1")
 Ipopt_gitsha = "1e71ba4eeef0514549587448123ea6fdcb2b0ccd"
 
 ALPS_version = offset_version(v"1.5.12", v"0.0.0")
