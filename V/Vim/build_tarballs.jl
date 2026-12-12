@@ -4,12 +4,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "Vim"
-version_string = "9.2.0847"
+version_string = "9.2.1352"
 version = VersionNumber(version_string)
 
 sources = [
     GitSource("https://github.com/vim/vim.git",
-              "581a2f3ac9c6f96a26324f6b2c8c11415fd0d452"; tag="v$(version_string)"),
+              "8da4660cf4068e6812b4eacdf78c8b05c7774d9a"; tag="v$(version_string)"),
     DirectorySource("bundled"),
 ]
 
