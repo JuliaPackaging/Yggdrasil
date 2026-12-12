@@ -1,0 +1,14 @@
+Take the cargo target from CARGO_BUILD_TARGET, so that the library is looked for where cargo writes it.
+https://github.com/mlc-ai/tokenizers-cpp/pull/99
+
+--- a/third_party/tokenizers-cpp/CMakeLists.txt
++++ b/third_party/tokenizers-cpp/CMakeLists.txt
+@@ -11,7 +11,7 @@
+ 
+ # update to contain more rust flags
+ set(TOKENIZERS_CPP_RUST_FLAGS "")
+-set(TOKENIZERS_CPP_CARGO_TARGET "")
++set(TOKENIZERS_CPP_CARGO_TARGET "$ENV{CARGO_BUILD_TARGET}")
+ 
+ if(TOOLCHAIN_DIR AND NOT TOOLCHAIN_DIR MATCHES "/$")
+   set(TOOLCHAIN_DIR "${TOOLCHAIN_DIR}/")
