@@ -62,6 +62,8 @@ make install
 """
 
 platforms = filter(x -> cxxstring_abi(x) != "cxx03", platforms)
+# Bonmin_jll, Cbc_jll, and Cgl_jll have no riscv64 artifacts.
+filter!(p -> arch(p) != "riscv64", platforms)
 
 # The products that we will ensure are always built
 products = [
@@ -77,6 +79,9 @@ dependencies = [
     Dependency("Cbc_jll", compat="$(Cbc_version)"),
     Dependency("Ipopt_jll", compat="$(Ipopt_version)"),
     Dependency(PackageSpec(name="libblastrampoline_jll", uuid="8e850b90-86db-534c-a0d3-1478176c7d93"), compat="5.4.0"),
+    # XML2_jll 2.15.5 and later need time64 symbols missing from the 32-bit musl sysroot.
+    BuildDependency(PackageSpec(; name="XML2_jll", version=v"2.15.4+0");
+                    platforms=filter(p -> Sys.islinux(p) && libc(p) == "musl" && nbits(p) == 32, platforms)),
 ]
 
 build_tarballs(
