@@ -1,7 +1,7 @@
 using BinaryBuilder
 
 name = "HelloWorldC"
-version = v"1.4.5"
+version = v"1.4.6"
 
 # No sources, we're just building the testsuite
 sources = [
@@ -24,6 +24,8 @@ install_license /usr/share/licenses/MIT
 # These are the platforms we will build for by default, unless further
 # platforms are passed in on the command line
 platforms = supported_platforms()
+# Test: drop a platform in a non-breaking release
+filter!(p -> arch(p) != "riscv64", platforms)
 
 # The products that we will ensure are always built
 products = [
