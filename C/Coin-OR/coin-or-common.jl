@@ -61,7 +61,7 @@ Bonmin_version = offset_version(Bonmin_upstream_version, Bonmin_version_offset)
 Couenne_version = offset_version(v"0.5.8", v"0.0.2")
 Couenne_gitsha = "7154f7a9b3cd84be378d02b483d090b76fc79ce8"
 
-Cbc_version = offset_version(v"2.10.13", v"0.0.0")
+Cbc_version = offset_version(v"2.10.13", v"0.0.1")
 Cbc_gitsha = "8e898d0a4ab7bb5b202c2ebbf3f2d2c0823c1e9d"
 
 Cgl_version = offset_version(v"0.60.10", v"0.0.1")
