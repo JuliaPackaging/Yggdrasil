@@ -62,6 +62,8 @@ make install
 """
 
 platforms = filter(x -> cxxstring_abi(x) != "cxx03", platforms)
+# XML2_jll needs time64 symbols missing from the 32-bit musl sysroot.
+filter!(p -> !(libc(p) == "musl" && nbits(p) == 32), platforms)
 
 # The products that we will ensure are always built
 products = [
@@ -71,7 +73,7 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("ASL_jll"),
+    Dependency("ASL_jll"; compat="$(ASL_version)"),
     Dependency("Bonmin_jll", compat="$(Bonmin_version)"),
     Dependency("Cbc_jll", compat="$(Cbc_version)"),
     Dependency("Ipopt_jll", compat="$(Ipopt_version)"),
