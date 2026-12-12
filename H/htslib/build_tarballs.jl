@@ -1,20 +1,23 @@
 # Note that this script can accept some limited command-line arguments, run
 # `julia build_tarballs.jl --help` to see a usage message.
-using BinaryBuilder
+using BinaryBuilder, Pkg
 
 name = "htslib"
-version_string = "1.19.1"
+version_string = "1.22.2"
 version = VersionNumber(version_string)
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://github.com/samtools/htslib/releases/download/$(version_string)/htslib-$(version_string).tar.bz2",
-                  "222d74d3574fb67b158c6988c980eeaaba8a0656f5e4ffb76b5fa57f035933ec")
+                  "e4292a92f5995a0858ba17ae04708cbc2ff2e6ca3bdfc23b5d71b4f327164b6a"),
+    DirectorySource("./bundled"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd $WORKSPACE/srcdir/htslib-*
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/ssse3-link-check.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/neon-interleaved-store.patch
 ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target}
 make -j${nproc}
 make install
@@ -48,10 +51,14 @@ products = [
 # Dependencies that must be installed before this package can be built
 dependencies = [
     Dependency("Zlib_jll"),
-    Dependency("Bzip2_jll"; compat="1.0.8"),
-    Dependency("XZ_jll"; compat="5.2.5"),
+    # Build against releases that provide RISC-V artifacts.
+    Dependency("Bzip2_jll"; compat="1.0.9"),
+    Dependency("XZ_jll"; compat="5.6.4"),
     Dependency("LibCURL_jll"; compat="7.73,8"),
-    Dependency("OpenSSL_jll"; compat="3.0.8"),
+    Dependency("OpenSSL_jll"; compat="3.0.16"),
+    # The oldest compatible LibCURL links to LibSSH2, but resolves to a release without a RISC-V artifact.
+    BuildDependency(PackageSpec(; name="LibSSH2_jll", version=v"1.11.3+1");
+                    platforms=[Platform("riscv64", "linux")]),
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
