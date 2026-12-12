@@ -1,3 +1,6 @@
+# In addition to coin-or-common.jl, we need to modify this file to trigger a rebuild.
+# Last updated: 2026-12-13
+
 include("../coin-or-common.jl")
 
 sources = [
