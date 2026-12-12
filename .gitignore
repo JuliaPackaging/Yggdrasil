@@ -14,3 +14,6 @@ archive/
 .DS_Store
 
 .agents/mcp-bb-sandbox/Manifest.toml
+
+# The stand-in BinaryBuilder of the Urdarbrunnr tests
+.ci/Urdarbrunnr/test/fakebb/Manifest.toml
