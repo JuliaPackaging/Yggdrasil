@@ -73,7 +73,6 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    # Couenne compiles ASL operator numbers into its NL reader.
     Dependency("ASL_jll"; compat="$(ASL_version)"),
     Dependency("Bonmin_jll", compat="$(Bonmin_version)"),
     Dependency("Cbc_jll", compat="$(Cbc_version)"),
