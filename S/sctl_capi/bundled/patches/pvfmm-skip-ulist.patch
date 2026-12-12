@@ -1,0 +1,73 @@
+From 8250ef960859efdcf5dd7dd52c97dd7dfe8f8441 Mon Sep 17 00:00:00 2001
+From: Xuanzhao Gao <xgao@flatironinstitute.org>
+Date: Sun, 8 Nov 2026 19:19:31 -0500
+Subject: [PATCH] FMM_Tree::skip_ulist: leave the U-list (the direct near
+ field) to the caller
+
+PVFMM's coordinates are mapped into its unit cube and rounded, so its direct
+sum over a pair a distance r apart is off by ~1e-16/r relative. A caller that
+keeps the original coordinates (SCTL's ParticleFMM) can sum the near field at
+full precision instead: with skip_ulist set before RunFMM, the U-list is set
+up (its output data are the target potentials, which ClearFMMData zeros) but
+neither precomputed nor evaluated. The interactions it would sum are the
+target leaf's interac_list[U0_Type, U1_Type, U2_Type], and the X- and W-list
+ones U_ListSetup sums directly (at most Nsrf points).
+
+Upstream issue (closed): https://github.com/dmalhotra/pvfmm/issues/39
+The maintainer recommended ParticleFMM::KernelMatrixS2T for matching
+PVFMM's rounded unit-box coordinates. We carry these patches to sum the
+near field from the original coordinates. On slanted coplanar terms the
+observed discrepancy was 4.7e-8 with original coordinates versus 3.1e-7 with
+unit-box rounding. The rcut = 0 node-rule policy in the near quadrature
+relies on the original-coordinate sums.
+---
+ include/fmm_tree.hpp | 10 ++++++++++
+ include/fmm_tree.txx |  4 ++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/include/fmm_tree.hpp b/include/fmm_tree.hpp
+index bd042da..b076363 100644
+--- a/include/fmm_tree.hpp
++++ b/include/fmm_tree.hpp
+@@ -116,6 +116,16 @@ class FMM_Tree: public MPI_Tree<typename FMM_Mat_t::FMMNode_t>{
+   // registration while the host buffers are still mapped.
+   std::vector<DeviceMirror> node_data_buff_mirror;
+   std::vector<DeviceMirror> precomp_lst_mirror;
++
++  /**
++   * \brief Leave out the U-list, the direct interactions between adjacent leaves (the near field), for a caller that
++   * sums it itself. The coordinates PVFMM holds are mapped into the unit cube and rounded, so a pair a distance r
++   * apart is off by ~1e-16/r relative in the U-list; a caller that keeps the original coordinates can sum the near
++   * field at full precision, from the lists of each target leaf (interac_list[U0_Type], [U1_Type], [U2_Type]) and the
++   * leaves' scatter indices. The U-list is still set up (its output data are the target potentials), only not
++   * evaluated. Set before RunFMM.
++   */
++  bool skip_ulist = false;
+ };
+ 
+ }//end namespace
+diff --git a/include/fmm_tree.txx b/include/fmm_tree.txx
+index d71bf66..d32fa93 100644
+--- a/include/fmm_tree.txx
++++ b/include/fmm_tree.txx
+@@ -604,7 +604,7 @@ void FMM_Tree<FMM_Mat_t>::DownwardPass() {
+       sctl::Profile::Tic(level_str.str().c_str(),&this->Comm(),false,5);
+ 
+       sctl::Profile::Tic("Precomp",&this->Comm(),false,5);
+-      {// Precomp U
++      if(!skip_ulist){// Precomp U
+         sctl::Profile::Tic("Precomp-U",&this->Comm(),false,10);
+         fmm_mat->SetupPrecomp(setup_data[i+sctl::MAX_DEPTH*0],device);
+         sctl::Profile::Toc();
+@@ -659,7 +659,7 @@ void FMM_Tree<FMM_Mat_t>::DownwardPass() {
+       sctl::Profile::Toc();
+     }
+ 
+-    {// U-List
++    if(!skip_ulist){// U-List
+       sctl::Profile::Tic("U-List",&this->Comm(),false,5);
+       fmm_mat->U_List(setup_data[i+sctl::MAX_DEPTH*0], device);
+       sctl::Profile::Toc();
+-- 
+2.52.1
+

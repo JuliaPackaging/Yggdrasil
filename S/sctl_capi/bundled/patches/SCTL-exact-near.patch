@@ -1,0 +1,147 @@
+From 194fdd32d2b7d8aeb435a423d994189509c49b07 Mon Sep 17 00:00:00 2001
+From: Xuanzhao Gao <xgao@flatironinstitute.org>
+Date: Sun, 8 Nov 2026 19:19:46 -0500
+Subject: [PATCH] ParticleFMM: sum the near field from the original
+ coordinates, at full precision
+
+ParticleFMM maps the points into PVFMM's unit box, x -> (x - offset) * scale
+(PVFMMBox), and each mapped coordinate is rounded on its own. PVFMM's direct
+near field then has a pair a distance r apart off by ~1e-16/r relative: 1.5e-6
+at r = 1e-10, 7.6e-5 at r = 1e-12 (dmalhotra/pvfmm#39), against 2e-16 for
+EvalDirect. The far field (pairs at least a leaf apart) is not affected.
+
+With one process and free space, ParticleFMM now sets PVFMM's skip_ulist and
+sums the interactions PVFMM would sum directly itself, from the original
+coordinates and densities with the S2T kernel at full accuracy: per target
+leaf, the leaves of its U0, U1 and U2 lists, the X-list leaves when the
+target leaf has at most Nsrf points, and the W-list leaves with at most Nsrf
+points (as FMM_Pts::U_ListSetup; Nsrf the points of an expansion surface).
+The lists are built with the tree; each evaluation gathers each target leaf's
+sources and adds the kernel sum to its targets (OpenMP over the leaves). The
+feature macro SCTL_FMM_EXACT_NEAR says so.
+
+Laplace, 60000 points packed at an edge (pairs down to 1e-11 apart), Eval
+against EvalDirect at digits 14: single layer 1.7e-8 -> 4.6e-15, gradient
+4.5e-8 -> 1.4e-14, double layer 1.0e-7 -> 8.7e-17; uniform points unchanged
+(the FMM's tolerance). A source-target pair r apart, 1e-2 <= r <= 1e-12: at
+most 2e-16 (was up to 7.6e-5). Evaluation times unchanged (250000 points).
+
+Upstream issue (closed): https://github.com/dmalhotra/pvfmm/issues/39
+The maintainer recommended ParticleFMM::KernelMatrixS2T for matching
+PVFMM's rounded unit-box coordinates. We carry these patches to sum the
+near field from the original coordinates. On slanted coplanar terms the
+observed discrepancy was 4.7e-8 with original coordinates versus 3.1e-7 with
+unit-box rounding. The rcut = 0 node-rule policy in the near quadrature
+relies on the original-coordinate sums.
+---
+ include/sctl/fmm-wrapper.hpp |  4 +++
+ include/sctl/fmm-wrapper.txx | 64 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+)
+
+diff --git a/include/sctl/fmm-wrapper.hpp b/include/sctl/fmm-wrapper.hpp
+index 77cd8f6..db0439a 100644
+--- a/include/sctl/fmm-wrapper.hpp
++++ b/include/sctl/fmm-wrapper.hpp
+@@ -5,6 +5,10 @@
+ #ifndef _SCTL_FMM_WRAPPER_HPP_
+ #define _SCTL_FMM_WRAPPER_HPP_
+ 
++// ParticleFMM sums the near field (the interactions PVFMM evaluates directly) itself, from the original coordinates,
++// so close source-target pairs keep full relative accuracy (one process, free space; see ParticleFMM::EvalPVFMM)
++#define SCTL_FMM_EXACT_NEAR 1
++
+ #include <map>                   // for map
+ #include <string>                // for basic_string, string
+ #include <utility>               // for pair
+diff --git a/include/sctl/fmm-wrapper.txx b/include/sctl/fmm-wrapper.txx
+index b212536..9aa0143 100644
+--- a/include/sctl/fmm-wrapper.txx
++++ b/include/sctl/fmm-wrapper.txx
+@@ -192,6 +192,13 @@ template <class Real, Integer DIM> struct ParticleFMM<Real,DIM>::S2TData {
+   mutable bool setup_tree = false;
+   mutable bool setup_ker = false;
+   bool pvfmm_compat = true; // PVFMM can evaluate ker_s2t
++
++  // The near field (PVFMM's U-list: the interactions between adjacent leaves), summed here from the original
++  // coordinates instead of by PVFMM from its mapped ones (see EvalPVFMM). Per target leaf l: its targets
++  // near_trg[near_trg_dsp[l] .. near_trg_dsp[l+1]-1] and the sources of its U-list near_src[near_src_dsp[l] ..
++  // near_src_dsp[l+1]-1] (indices into the target and source data).
++  mutable bool near_here = false;
++  mutable Vector<Long> near_trg_dsp, near_trg, near_src_dsp, near_src;
+   #endif
+ };
+ 
+@@ -1093,6 +1100,38 @@ template <class Real, Integer DIM> void ParticleFMM<Real,DIM>::EvalPVFMM(Vector<
+         }
+         tree_ptr = PtFMM_CreateTree(sl_coord_, sl_den_, dl_coord_, dl_den_, trg_coord_, comm_, max_pts, pvfmm_bc);
+         tree_ptr->SetupFMM(&fmm_ctx);
++        // The near field here, from the original coordinates: the map into PVFMM's unit box above rounds each
++        // coordinate on its own, so PVFMM's U-list is off by ~1e-16/r relative for a pair a distance r apart, while
++        // the far field (pairs at least a leaf apart) is not affected. One process, free space (the U-list of a
++        // periodic or distributed tree holds images and ghost leaves).
++        s2t_data.near_here = (periodicity_ == Periodicity::NONE && comm_.Size() == 1);
++        tree_ptr->skip_ulist = s2t_data.near_here;
++        if (s2t_data.near_here) { // the targets of every target leaf and the sources PVFMM's U-list sums directly for it
++          // (as FMM_Pts::U_ListSetup: the adjacent leaves (U0, U1, U2), the X-list leaves when the target leaf has at
++          // most Nsrf targets, and the W-list leaves with at most Nsrf sources, Nsrf the points of an expansion surface)
++          const Long m_ = fmm_ctx.MultipoleOrder(), Nsrf = 6*(m_-1)*(m_-1)+2;
++          std::vector<Long> trg_dsp(1, 0), trg_idx, src_dsp(1, 0), src_idx;
++          const auto& nodes = tree_ptr->GetNodeList();
++          for (const auto& n : nodes) {
++            if (!n->IsLeaf() || n->IsGhost() || !n->trg_scatter.Dim()) continue;
++            for (Long i = 0; i < n->trg_scatter.Dim(); i++) trg_idx.push_back(n->trg_scatter[i]);
++            const auto add = [&](const pvfmm::Mat_Type t, const bool x_list, const bool w_list) {
++              if (x_list && (Long)n->pt_cnt[1] > Nsrf) return;
++              for (const auto& s : n->interac_list[t]) {
++                if (s == sctl::NullIterator<pvfmm::PtFMM_Node<Real>>() || !s->IsLeaf()) continue;
++                if (w_list && (Long)s->pt_cnt[0] > Nsrf) continue;
++                const auto& scatter = (NorDim ? s->surf_scatter : s->src_scatter);
++                for (Long i = 0; i < scatter.Dim(); i++) src_idx.push_back(scatter[i]);
++              }
++            };
++            add(pvfmm::U0_Type, false, false); add(pvfmm::U1_Type, false, false); add(pvfmm::U2_Type, false, false);
++            add(pvfmm::X_Type, true, false); add(pvfmm::W_Type, false, true);
++            trg_dsp.push_back((Long)trg_idx.size());
++            src_dsp.push_back((Long)src_idx.size());
++          }
++          s2t_data.near_trg_dsp = Vector<Long>(trg_dsp); s2t_data.near_trg = Vector<Long>(trg_idx);
++          s2t_data.near_src_dsp = Vector<Long>(src_dsp); s2t_data.near_src = Vector<Long>(src_idx);
++        }
+         s2t_data.setup_tree = false;
+       } else {
+         tree_ptr->ClearFMMData();
+@@ -1125,6 +1164,31 @@ template <class Real, Integer DIM> void ParticleFMM<Real,DIM>::EvalPVFMM(Vector<
+           U[i*TrgDim+j] += trg_value[i*TrgDim+j] * trg_scal[j];
+         }
+       }
++      if (s2t_data.near_here) { // the near field: each target leaf against its U-list, original coordinates, full accuracy
++        const auto& trg_dsp = s2t_data.near_trg_dsp; const auto& trg_idx = s2t_data.near_trg;
++        const auto& src_dsp = s2t_data.near_src_dsp; const auto& src_idx = s2t_data.near_src;
++        const Long Nleaf = trg_dsp.Dim() - 1;
++        #pragma omp parallel
++        {
++          Vector<Real> Xt_, Xs_, Xn_, F_, U_;
++          #pragma omp for schedule(dynamic)
++          for (Long l = 0; l < Nleaf; l++) {
++            const Long t0 = trg_dsp[l], nt = trg_dsp[l+1] - t0, s0 = src_dsp[l], ns = src_dsp[l+1] - s0;
++            if (!nt || !ns) continue;
++            Xt_.ReInit(nt*DIM); Xs_.ReInit(ns*DIM); Xn_.ReInit(ns*NorDim); F_.ReInit(ns*SrcDim);
++            for (Long i = 0; i < nt; i++) for (Integer k = 0; k < DIM; k++) Xt_[i*DIM+k] = Xt[trg_idx[t0+i]*DIM+k];
++            for (Long i = 0; i < ns; i++) {
++              const Long j = src_idx[s0+i];
++              for (Integer k = 0; k < DIM; k++) Xs_[i*DIM+k] = Xs[j*DIM+k];
++              for (Integer k = 0; k < NorDim; k++) Xn_[i*NorDim+k] = Xn[j*NorDim+k];
++              for (Integer k = 0; k < SrcDim; k++) F_[i*SrcDim+k] = F[j*SrcDim+k];
++            }
++            U_.ReInit(nt*TrgDim); U_.SetZero();
++            s2t_data.ker_s2t_eval(U_, Xt_, Xs_, Xn_, F_, -1, s2t_data.ker_s2t);
++            for (Long i = 0; i < nt; i++) for (Integer j = 0; j < TrgDim; j++) U[trg_idx[t0+i]*TrgDim+j] += U_[i*TrgDim+j];
++          }
++        }
++      }
+     }
+   }
+ }
+-- 
+2.52.1
+
