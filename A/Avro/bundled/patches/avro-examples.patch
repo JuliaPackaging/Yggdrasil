@@ -1,0 +1,15 @@
+Build the examples only with BUILD_TESTING: examples/quickstop.c passes an int32_t ** to avro_value_get_string, which Clang >= 16 and GCC >= 14 reject (-Wincompatible-pointer-types).
+Not yet reported upstream; applies on top of avro-windows.patch.
+
+--- a/lang/c/CMakeLists.txt
++++ b/lang/c/CMakeLists.txt
+@@ -183,8 +183,8 @@
+
+ add_subdirectory(src)
+-add_subdirectory(examples)
+ if (BUILD_TESTING)
++  add_subdirectory(examples)
+   add_subdirectory(tests)
+ endif(BUILD_TESTING)
+
+ add_subdirectory(docs)
