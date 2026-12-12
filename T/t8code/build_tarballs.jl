@@ -8,17 +8,14 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "t8code"
-version = v"4.0.11"
-commit_hash = "fb60a9b09b1322999a77954b14ef1cd364a479b3"
+version = v"4.0.12"
+commit_hash = "b8cd04c03d46631c57100eb8b01c328e540d8b13"
 
-sources = [GitSource("https://github.com/DLR-AMR/t8code", commit_hash),
+sources = [GitSource("https://github.com/DLR-AMR/t8code", commit_hash; tag="v4.0.0-26.12"),
            DirectorySource("./bundled")]
 
 script = raw"""
 cd $WORKSPACE/srcdir/t8code
-
-# HOTFIX: replace u_int8_t by uint8_t
-atomic_patch -p1 "${WORKSPACE}/srcdir/patches/u_int8_t.patch"
 
 # Microsoft MPI is still 2.0 but has the required features; remove the strict 3.0 requirement
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/mpi2.patch"
@@ -44,7 +41,8 @@ cmake . \
       -DT8CODE_BUILD_FORTRAN_INTERFACE=OFF \
       -DT8CODE_BUILD_TESTS=OFF \
       -DT8CODE_BUILD_TUTORIALS=OFF \
-      -DT8CODE_ENABLE_MPI=ON
+      -DT8CODE_ENABLE_MPI=ON \
+      -DT8CODE_ENABLE_OCC=ON
 
 # Fixes for mingw, which is WIN32 for cmake, but uses Linux syntax
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/mingw.patch"
@@ -73,6 +71,14 @@ augment_platform_block = """
 # platforms are passed in on the command line
 platforms = supported_platforms(; experimental=false)
 
+# OCCT_jll is not available for armv6l
+platforms = filter(p -> arch(p) != "armv6l", platforms)
+
+# OpenCASCADE is a C++ library, so we need to distinguish the C++ string ABIs.
+# OCCT_jll is only available for the cxx11 string ABI.
+platforms = expand_cxxstring_abis(platforms)
+platforms = filter(p -> cxxstring_abi(p) != "cxx03", platforms)
+
 platforms, platform_dependencies = MPI.augment_platforms(platforms; MPItrampoline_compat="5.2.1")
 
 # Avoid platforms where MPItrampoline isn't supported
@@ -88,7 +94,16 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency(PackageSpec(name="Zlib_jll", uuid="83775a58-1f1d-513f-b197-d71354ab007a")),
+    # Zlib_jll v1.4.1, XML2_jll v2.15.5 and Libiconv_jll v1.18.1 are built with BinaryBuilder2 and only provide
+    # FreeBSD 14.1 artifacts, so the x86_64 FreeBSD 13.4 build finds none and linking against libmpi fails.
+    # Once https://github.com/JuliaPackaging/Yggdrasil/pull/15736 or another fix moves x86_64 FreeBSD builds to 14.1, remove the
+    # XML2_jll and Libiconv_jll entries and the v"1.4.0" from Zlib_jll (libt8 links libz, so Zlib_jll stays).
+    Dependency(PackageSpec(name="Zlib_jll", uuid="83775a58-1f1d-513f-b197-d71354ab007a"), v"1.4.0";
+               compat="1.2.12"),
+    BuildDependency(PackageSpec(name="XML2_jll", uuid="02c8fc9c-b97f-50b9-bbe4-9be30ff0a78a", version="2.15.4")),
+    BuildDependency(PackageSpec(name="Libiconv_jll", uuid="94ce4f54-9a6c-5748-9c1c-f9c7231a4531", version="1.18.0")),
+    # OCCT sonames carry major.minor (libTKernel.so.7.9): a new minor is ABI-breaking
+    Dependency(PackageSpec(name="OCCT_jll", uuid="baad4e97-8daa-5946-aac2-2edac59d34e1"); compat="~7.9.3"),
 ]
 append!(dependencies, platform_dependencies)
 
