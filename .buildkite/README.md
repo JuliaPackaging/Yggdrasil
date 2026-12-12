@@ -61,12 +61,26 @@ in the trusted registration job.
   depot `jll-depot.tar.gz` to the next steps, and each of their artifacts that
   these may install as `jll-artifacts/<hash>.tar.gz`.  These download only the
   artifacts that their Julia's Pkg selects, install each JLL from that depot
-  and load it (see `.ci/bb2_project/load_check/`) on
+  and load it (see `.ci/bb2_project/load_check/` and `.ci/load_check/`) on
   the oldest Julia version that its `julia` compat allows (at least v1.3) and
   on the latest Julia release.  On `master`, the registration doesn't wait for
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
   none, e.g. one for Windows only, gets no load-check steps at all.
+* **BinaryBuilder (v1) projects** are load-checked the same way, on PRs only,
+  on each platform in `BB1_LOAD_CHECK_PLATFORMS` (see [`utils.jl`](./utils.jl))
+  that they build for, which is only x86_64 Linux (glibc) as this Buildkite
+  cluster has no other agents: once a project's builds for such a platform are done, a
+  step without secrets generates its JLL from their tarballs alone, as
+  registration would after a merge, but deploys nothing (see
+  `.ci/bb1_project/load_check/`).  The next steps, on agents of that platform,
+  install that JLL and load it and its products (see `.ci/load_check/`), on
+  the oldest and the newest Julia version that its `julia` compat allows, as
+  General's AutoMerge installs it on those after the merge.  The oldest has no
+  floor: a JLL that fails there should raise its `julia_compat`.  The newest
+  is at most the Julia that runs BinaryBuilder here.  x86_64 Linux (glibc)
+  also checks the `any` JLLs.  There is no check for a
+  `[skip build]` commit, or for the projects in `REUSE_TARBALLS`.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.
