@@ -49,6 +49,7 @@ if [[ "${target}" == *-w64-* ]]; then
     atomic_patch -p1 ../patches/windows/remove_duplicate_type_defs.patch
     atomic_patch -p1 ../patches/windows/fix_aie-pdi-transform.patch
     atomic_patch -p1 ../patches/windows/fix_XRT_CORE_COMMON_EXPORT.patch
+    atomic_patch -p1 ../patches/windows/fix_XDP_CORE_EXPORT.patch
     atomic_patch -p1 ../patches/windows/export_all_symbols.patch
     atomic_patch -p1 ../patches/windows/no_dupenv.patch
     atomic_patch -p1 ../patches/windows/fix_smi_symbols_export.patch
@@ -181,5 +182,7 @@ dependencies = [
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
+# GCC 10 miscompiles xrt::runlist: the inlined get_ert_cmd_chain_data() always
+# returns NULL, so that adding a run to a runlist writes through a null pointer.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-    julia_compat="1.6", preferred_gcc_version=v"10")
+    julia_compat="1.6", preferred_gcc_version=v"11")
