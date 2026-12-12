@@ -1,5 +1,6 @@
-# Note that this script can accept some limited command-line arguments, run
-# `julia build_tarballs.jl --help` to see a usage message.
+# Shared by Lavapipe and Lavapipe_headless. CI only rebuilds a variant whose own directory
+# changed, so a change to this file or to bundled/ needs a change in each variant too, such
+# as bumping its build trigger.
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
 
@@ -7,9 +8,7 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
-name = "Lavapipe"
 version = v"26.2.2"
-ygg_version = v"26.2.6"  # New JLL version: dropped Expat_jll.
 
 # Lavapipe is Mesa's software Vulkan driver: the `swrast` Vulkan driver, i.e. the Vulkan
 # frontend of the llvmpipe gallium driver, which JITs shaders with LLVM. Mesa's meson
@@ -40,7 +39,7 @@ sources = [
                   "94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79"),
     ArchiveSource("https://files.pythonhosted.org/packages/05/8e/961c0007c59b8dd7729d542c61a4d537767a59645b82a0b521206e1e25c2/pyyaml-6.0.3.tar.gz",
                   "d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f"),
-    DirectorySource("./bundled"),
+    DirectorySource("../bundled"),
 ]
 
 # Bash recipe for building across all platforms
@@ -153,10 +152,14 @@ MESA_FLAGS=(
 # Window-system integration. Without it Mesa builds a headless-only ICD, and then the
 # Vulkan loader does not advertise VK_KHR_surface at all (it only offers its own
 # VK_EXT_headless_surface), which is enough to make ordinary Vulkan applications fail at
-# vkCreateInstance. So give every platform the WSI that Mesa supports there.
+# vkCreateInstance. So give every platform the WSI that Mesa supports there, except X11 in
+# the headless variant.
 if [[ "${target}" == *-mingw* ]]; then
+    # Kept when headless: Mesa builds either this WSI or the headless one
+    # (src/vulkan/wsi/meson.build), and the headless one includes the Linux/BSD DRM uapi
+    # headers, so it does not compile for Windows. This one needs only system DLLs.
     MESA_FLAGS+=(-D platforms=windows)
-elif [[ "${target}" == *-apple-* ]]; then
+elif [[ "${target}" == *-apple-* || "${HEADLESS}" == true ]]; then
     # Mesa has no macOS WSI; offscreen rendering and VK_EXT_headless_surface only.
     MESA_FLAGS+=(-D platforms=[])
 else
@@ -220,11 +223,6 @@ platforms = expand_cxxstring_abis(platforms)
 windows_platforms = filter(Sys.iswindows, platforms)
 other_platforms = setdiff(platforms, windows_platforms)
 
-# x86_64-apple-darwin only (the ARM builder already defaults to 11.1): the default Intel
-# deployment target is 10.12, and libc++ marks std::optional::value() unavailable before
-# 10.14, which LLVM 22's headers use.
-sources, script = require_macos_sdk(macos_sdk_version, sources, script)
-
 # The products that we will ensure are always built
 products = [
     LibraryProduct(["libvulkan_lvp", "vulkan_lvp"], :libvulkan_lvp),
@@ -235,7 +233,8 @@ products = [
 # the way the OpenCL driver JLLs use `OpenCL_jll.drivers`, so this goes through the loader's
 # own discovery mechanism: VK_ADD_DRIVER_FILES *adds* to the drivers it finds, unlike
 # VK_DRIVER_FILES, so a real GPU stays enumerable alongside this one. The loader reads it at
-# vkCreateInstance, so setting it in __init__ is early enough.
+# vkCreateInstance, so setting it in __init__ is early enough. The headless variant leaves
+# this to the user.
 init_block = raw"""
 let sep = Sys.iswindows() ? ";" : ":",
     found = get(ENV, "VK_ADD_DRIVER_FILES", "")
@@ -263,31 +262,43 @@ dependencies = [
 ]
 
 # Where the DRI platform is DRM, Mesa's Vulkan runtime wants libdrm as soon as any Vulkan
-# driver is enabled (`with_dri2`), even though lavapipe never touches a GPU; the X11 WSI
-# adds the xcb stack on top. macOS and Windows use neither.
-x11_platforms = filter(p -> Sys.islinux(p) || Sys.isfreebsd(p), platforms)
-append!(dependencies, [
-    Dependency("libdrm_jll"; compat="2.4.134", platforms=x11_platforms),
-    Dependency("Xorg_libX11_jll"; compat="1.8.12", platforms=x11_platforms),
-    Dependency("Xorg_libxcb_jll"; compat="1.17.1", platforms=x11_platforms),
-    Dependency("Xorg_libxshmfence_jll"; compat="1.3.3", platforms=x11_platforms),
-    Dependency("Xorg_libXext_jll"; compat="1.3.8", platforms=x11_platforms),
-    Dependency("Xorg_libXrandr_jll"; compat="1.5.6", platforms=x11_platforms),
-    Dependency("Xorg_xorgproto_jll"; compat="2024.1.1", platforms=x11_platforms),
-])
+# driver is enabled (`with_dri2`), even though lavapipe never touches a GPU, and with or
+# without a WSI; the X11 WSI adds the xcb stack on top. macOS and Windows use neither.
+drm_platforms = filter(p -> Sys.islinux(p) || Sys.isfreebsd(p), platforms)
+push!(dependencies, Dependency("libdrm_jll"; compat="2.4.134", platforms=drm_platforms))
+x11_dependencies = [
+    Dependency("Xorg_libX11_jll"; compat="1.8.12", platforms=drm_platforms),
+    Dependency("Xorg_libxcb_jll"; compat="1.17.1", platforms=drm_platforms),
+    Dependency("Xorg_libxshmfence_jll"; compat="1.3.3", platforms=drm_platforms),
+    Dependency("Xorg_libXext_jll"; compat="1.3.8", platforms=drm_platforms),
+    Dependency("Xorg_libXrandr_jll"; compat="1.5.6", platforms=drm_platforms),
+    Dependency("Xorg_xorgproto_jll"; compat="2024.1.1", platforms=drm_platforms),
+]
 
-# Windows needs binutils >= 2.45, i.e. GCC 15: older `ld` emits a 32-bit HIGHLOW base
-# relocation for the SECREL32 fixup of a thread_local in a `.tls$<name>` comdat section --
-# how clang, and so LLVM_full_jll, lays out LLVM's thread_locals. It lands in the
-# displacement of the instruction reading the variable, so any load away from the preferred
-# base corrupts it and the first thread_local read faults inside vkCreateDevice.
-# x86_64-apple-darwin cannot have GCC 15: that shard's ld64 needs a libdispatch.so that
-# ships in no shard. Hence two builds over disjoint platform sets.
-if any(should_build_platform.(triplet.(windows_platforms)))
-    build_tarballs(ARGS, name, ygg_version, sources, script, windows_platforms, products, dependencies;
-                   julia_compat="1.10", preferred_gcc_version=v"15", init_block)
-end
-if any(should_build_platform.(triplet.(other_platforms)))
-    build_tarballs(ARGS, name, ygg_version, sources, script, other_platforms, products, dependencies;
-                   julia_compat="1.10", preferred_gcc_version=v"12", init_block)
+function build_lavapipe(ARGS, name, ygg_version; headless::Bool)
+    # x86_64-apple-darwin only (the ARM builder already defaults to 11.1): the default Intel
+    # deployment target is 10.12, and libc++ marks std::optional::value() unavailable before
+    # 10.14, which LLVM 22's headers use.
+    variant_sources, variant_script =
+        require_macos_sdk(macos_sdk_version, sources, "HEADLESS=$(headless)\n" * script)
+    variant_dependencies = headless ? dependencies : [dependencies; x11_dependencies]
+    variant_init_block = headless ? "" : init_block
+
+    # Windows needs binutils >= 2.45, i.e. GCC 15: older `ld` emits a 32-bit HIGHLOW base
+    # relocation for the SECREL32 fixup of a thread_local in a `.tls$<name>` comdat section --
+    # how clang, and so LLVM_full_jll, lays out LLVM's thread_locals. It lands in the
+    # displacement of the instruction reading the variable, so any load away from the preferred
+    # base corrupts it and the first thread_local read faults inside vkCreateDevice.
+    # x86_64-apple-darwin cannot have GCC 15: that shard's ld64 needs a libdispatch.so that
+    # ships in no shard. Hence two builds over disjoint platform sets.
+    if any(should_build_platform.(triplet.(windows_platforms)))
+        build_tarballs(ARGS, name, ygg_version, variant_sources, variant_script, windows_platforms,
+                       products, variant_dependencies;
+                       julia_compat="1.10", preferred_gcc_version=v"15", init_block=variant_init_block)
+    end
+    if any(should_build_platform.(triplet.(other_platforms)))
+        build_tarballs(ARGS, name, ygg_version, variant_sources, variant_script, other_platforms,
+                       products, variant_dependencies;
+                       julia_compat="1.10", preferred_gcc_version=v"12", init_block=variant_init_block)
+    end
 end
