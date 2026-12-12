@@ -67,6 +67,40 @@ in the trusted registration job.
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
   none, e.g. one for Windows only, gets no load-check steps at all.
+* **Platform comparison:** on pull requests, for each project, the platforms that the build
+  provides are compared with those of the JLL's previous release, the highest
+  registered version that is not above the one being built (see
+  [`.ci/platform_diff.jl`](../.ci/platform_diff.jl)).  What the build provides
+  is what BinaryBuilder evaluated, not what the recipe's diff shows: the
+  `meta.json` of a BinaryBuilder project, the packaged extractions that
+  `scheduler.jl` reports for a BinaryBuilder2 one.  What the release provides
+  comes from its `JLL.toml`, or from its `Artifacts.toml` if BinaryBuilder
+  built it; OS versions, also those of a cross-platform artifact's target, are ignored, as only BinaryBuilder2 records them, and a build for `any` platform drops none.  The
+  result is uploaded as the artifact `<project>.platform-diff.json`, e.g.
+
+  ```json
+  {"project": "A/Avro", "jlls": [{"jll": "Avro_jll", "version": "1.11.5",
+    "previous": {"version": "1.11.3+0", "tag": "Avro-v1.11.3+0", "source": "Artifacts.toml"},
+    "platforms": ["aarch64-apple-darwin", "..."], "added": ["aarch64-unknown-freebsd"],
+    "removed": [], "variants_added": [], "variants_removed": [],
+    "same": false, "breaking": false, "error": false, "reason": ""}]}
+  ```
+
+  `added` and `removed` list base platforms: architecture, OS, libc and call
+  ABI.  A base platform is provided as long as any artifact is built for it.
+  Its other tags (`julia_version`, `libgfortran_version`, `cxxstring_abi`,
+  `mpi`, ...) make variants; those that come or go on a base platform that
+  stays are listed in `variants_added` and `variants_removed`, and are never an
+  error, as they follow shared infrastructure rather than the recipe.
+
+  `previous` and `same` are `null`, and `reason` says why, when there is
+  nothing to compare with, e.g. for a new JLL.  A difference is also annotated
+  on the build.  Adding a base platform is fine.  Dropping one is an error (`"error":
+  true`), unless the release is breaking with respect to the previous one
+  (`"breaking": true`: a new major version, or any v0.x version): the builds are launched all the same, but the
+  job that launched them fails.  `[drop platforms]` in the message of the pull
+  request's last commit allows it regardless.  Builds of `master` don't compare
+  anything.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.
