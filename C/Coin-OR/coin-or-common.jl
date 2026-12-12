@@ -67,7 +67,7 @@ Cbc_gitsha = "8e898d0a4ab7bb5b202c2ebbf3f2d2c0823c1e9d"
 Cgl_version = offset_version(v"0.60.10", v"0.0.1")
 Cgl_gitsha = "1a63715dbb33997701b896f62afec7651a2b3cac"
 
-Clp_version = offset_version(v"1.17.11", v"0.0.1")
+Clp_version = offset_version(v"1.17.11", v"0.0.2")
 Clp_gitsha = "9310c186d546e21d482be3455166ee6fb4cd6302"
 
 Osi_version = offset_version(v"0.108.12", v"0.0.0")
@@ -100,8 +100,8 @@ SHOT_version = offset_version(v"1.1.0", v"0.0.0")
 # Third-party packages needed by COIN-OR libraries.
 Julia_compat_version = "1.6"
 ASL_version = v"0.1.5"
-METIS_version = v"5.1.3"
-MUMPS_seq_version_LBT = v"500.900.100"
+METIS_version = v"5.1.4"
+MUMPS_seq_version_LBT = v"500.900.200"
 SPRAL_version_LBT = v"2025.9.18"
 OpenBLAS32_version = v"0.3.26"
 
