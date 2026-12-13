@@ -1,3 +1,6 @@
+Call MPI_Finalize on a single rank too, so that a serial run finalizes the MPI it initialized.
+https://gitlab.onelab.info/getdp/getdp/-/commit/cba70083dab48374de58e8324e10526da78265d5
+
 From cba70083dab48374de58e8324e10526da78265d5 Mon Sep 17 00:00:00 2001
 From: Christophe Geuzaine <cgeuzaine@uliege.be>
 Date: Wed, 18 Nov 2026 13:04:32 +0100
