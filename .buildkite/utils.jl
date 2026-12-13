@@ -99,6 +99,7 @@ const LARGE_MEMORY_PROJECTS = [
     "L/LLVMGPU",
     "L/libcxxwrap_julia",
     "L/libigc",
+    "L/libjulia",
     "L/libpolymake_julia",
     "M/mlir_aie",
     "O/ONNXRuntime/ONNXRuntime_CUDA",
