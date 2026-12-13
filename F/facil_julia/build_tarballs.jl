@@ -10,7 +10,7 @@ version = v"0.1.0"
 # (deps/patches) applied. Facil.jl applies the same series when it builds the
 # library locally, so the patches live in its repository, not in bundled/.
 sources = [
-    GitSource("https://github.com/aryan-juliahub/Facil.jl.git", "0be541ee815664973dcd17706cfdc3c98da6ddb2"),
+    GitSource("https://github.com/aryan-juliahub/Facil.jl.git", "4c8ff6f5d9934f0f87740f66994c8e6dfc83d13b"),
     GitSource("https://github.com/boazsegev/facil.io.git", "5128747363055201d3ecf0e29bf0a961703c9fa0"),
 ]
 
@@ -33,6 +33,11 @@ if [[ "${target}" == *-musl* ]]; then
     # musl declares sendfile64 only with this macro
     FLAGS+=(-D_LARGEFILE64_SOURCE)
 fi
+LIBS=(-lssl -lcrypto -lnghttp2 -lz -lpthread -lm)
+if [[ "${target}" == *-linux-* ]]; then
+    # dladdr and dlopen live in libdl before glibc 2.34
+    LIBS+=(-ldl)
+fi
 F=lib/facil
 mkdir -vp ${libdir}
 ${CC} -shared "${FLAGS[@]}" \
@@ -41,7 +46,7 @@ ${CC} -shared "${FLAGS[@]}" \
     -I${facil_jl}/deps/shim -I${includedir} \
     $(find ${F} -name '*.c' -not -path '*/legacy/*') ${facil_jl}/deps/shim/*.c \
     -o ${libdir}/libfacil_julia.${dlext} \
-    -L${libdir} -lssl -lcrypto -lz -lpthread -lm
+    -L${libdir} "${LIBS[@]}"
 
 install_license ${facil_jl}/LICENSE
 install -Dvm 644 LICENSE ${prefix}/share/licenses/facil_julia/LICENSE.facil.io
@@ -61,6 +66,10 @@ products = [
 dependencies = [
     Dependency("OpenSSL_jll"; compat="3.0.16"),
     Dependency("Zlib_jll"; compat="1.2.13"),
+    # HTTP/2 framing. The shim is compiled against the nghttp2 1.52 header it
+    # carries (deps/shim/nghttp2, found first through -I), the oldest release
+    # a supported Julia ships, so it runs with whichever nghttp2 Julia loads.
+    Dependency("nghttp2_jll"; compat="1.52.0"),
 ]
 
 # The shim uses C11 atomics: GCC 4.8 has no stdatomic.h
