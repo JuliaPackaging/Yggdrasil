@@ -58,8 +58,9 @@ Bonmin_gitsha = "030d111af16a0f30b6fff851ba7f983bea14f982"
 Bonmin_version_offset = v"0.0.3"
 Bonmin_version = offset_version(Bonmin_upstream_version, Bonmin_version_offset)
 
-Couenne_version = offset_version(v"0.5.8", v"0.0.3")
-Couenne_gitsha = "7154f7a9b3cd84be378d02b483d090b76fc79ce8"
+Couenne_upstream_version = v"0.5.9"
+Couenne_version = offset_version(Couenne_upstream_version, v"0.0.0")
+Couenne_gitsha = "fb930178e08e275c9a7908cbb32c90996dfa1a04"
 
 Cbc_version = offset_version(v"2.10.13", v"0.0.1")
 Cbc_gitsha = "8e898d0a4ab7bb5b202c2ebbf3f2d2c0823c1e9d"
