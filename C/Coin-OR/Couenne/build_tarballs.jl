@@ -1,10 +1,7 @@
-# In addition to coin-or-common.jl, we need to modify this file to trigger a rebuild.
-# Last updated: 2026-12-13
-
 include("../coin-or-common.jl")
 
 sources = [
-    GitSource("https://github.com/coin-or/Couenne.git", Couenne_gitsha),
+    GitSource("https://github.com/coin-or/Couenne.git", Couenne_gitsha; tag="releases/$(Couenne_upstream_version)"),
     DirectorySource("./bundled")
 ]
 
@@ -21,10 +18,6 @@ if [[ ${target} == *mingw* ]]; then
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/export.patch
 fi
 
-# asl.h defines a macro called `filename`. Very unhelpful.
-sed -i s/'#define filename'/'#define __asl_filename'/ /workspace/destdir/include/asl.h
-sed -i s/'filename;'/'__asl_filename;'/ /workspace/srcdir/Couenne/Couenne/src/readnl/readnl.cpp
-
 # Remove misleading libtool files
 rm -f ${libdir}/*.la
 update_configure_scripts
@@ -38,9 +31,6 @@ export CXXFLAGS="${CXXFLAGS} -std=c++11"
 if [[ ${target} == *mingw* ]]; then
     export LDFLAGS="-L${libdir}"
     export LT_LDFLAGS="-no-undefined"
-elif [[ ${target} == *apple* ]]; then
-    # Turn off the annoying, but harmless, -Wdeprecated-register.
-    export CPPFLAGS="${CPPFLAGS} -Wno-deprecated-register"
 fi
 
 # BLAS and LAPACK
@@ -57,8 +47,9 @@ fi
     --enable-static \
     --enable-shared \
     lt_cv_deplibs_check_method=pass_all \
-    --with-asl-lib="-lasl -lipoptamplinterface" \
-    --with-bonmin-lib="-lbonminampl -lbonmin -lipoptamplinterface -lipopt -lCbc -lCgl -lOsiClp -lClp -lOsi -lCoinUtils -lasl ${LBT}"
+    --with-asl-lib="-lasl" \
+    --with-bonminampl-lib="-lbonminampl" \
+    --with-bonmin-lib="-lbonmin -lipoptamplinterface -lipopt -lCbc -lCgl -lOsiClp -lClp -lOsi -lCoinUtils ${LBT}"
 
 make -j${nproc}
 make install

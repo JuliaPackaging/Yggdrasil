@@ -1,5 +1,5 @@
 diff --git a/Couenne/src/readnl/CouenneAmplInterface.cpp b/Couenne/src/readnl/CouenneAmplInterface.cpp
-index 00e1548..95f8a05 100644
+index 29619f5..a19e0d8 100644
 --- a/Couenne/src/readnl/CouenneAmplInterface.cpp
 +++ b/Couenne/src/readnl/CouenneAmplInterface.cpp
 @@ -788,7 +788,7 @@ expression *CouenneAmplInterface::nl2e(expr *e) {
@@ -12,15 +12,15 @@ index 00e1548..95f8a05 100644
    }
  
 diff --git a/Couenne/src/readnl/invmap.cpp b/Couenne/src/readnl/invmap.cpp
-index ece4485..fe24853 100644
+index 865b1fc..fe24853 100644
 --- a/Couenne/src/readnl/invmap.cpp
 +++ b/Couenne/src/readnl/invmap.cpp
 @@ -32,8 +32,8 @@ static int pair_compare (const void *p1, const void *p2) {
  
    /* FIX! weak cast for 64 bit machines */
  
--  register size_t f1 = Intcast (((AslCouPair *) p1) -> fp); 
--  register size_t f2 = Intcast (((AslCouPair *) p2) -> fp); 
+-  size_t f1 = Intcast (((AslCouPair *) p1) -> fp); 
+-  size_t f2 = Intcast (((AslCouPair *) p2) -> fp); 
 +  size_t f1 = (size_t)(((AslCouPair *) p1) -> fp);
 +  size_t f2 = (size_t)(((AslCouPair *) p2) -> fp);
  
@@ -54,10 +54,10 @@ index def7faf..b069444 100644
      //return new exprConst (0);
    }
 diff --git a/Couenne/src/readnl/readnl.cpp b/Couenne/src/readnl/readnl.cpp
-index b6a2e55..a462c98 100644
+index 7749aec..9f17d67 100644
 --- a/Couenne/src/readnl/readnl.cpp
 +++ b/Couenne/src/readnl/readnl.cpp
-@@ -48,12 +48,13 @@
+@@ -49,12 +49,13 @@
  using namespace Couenne;
  
  // check if an expression is a null pointer or equals zero
