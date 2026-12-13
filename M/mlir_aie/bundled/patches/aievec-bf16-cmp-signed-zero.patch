@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 13 Dec 2026 15:23:53 +0000
+Subject: [PATCH] [AIEVecToLLVM] Compare bf16 -0.0 and +0.0 as equal
+
+The bf16 vmax.lt and vmin.ge intrinsics that aievec.cmp lowers to order
+-0.0 below +0.0, so `arith.cmpf olt` of -0.0 and +0.0 gave true and `oeq`
+gave false. Replace -0.0 by +0.0 in both operands before the compare: a
+signed i16 vmin.ge against INT16_MIN marks the lanes that hold -0.0, and
+vsel16 puts 0 there.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4194
+
+ lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp | 39 +++++++++-
+ test/Conversion/AIEVecToLLVM/test-cmp.mlir   | 76 +++++++++++++-------
+ 2 files changed, 88 insertions(+), 27 deletions(-)
+
+diff --git a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+index 0faf1db..ce24bed 100644
+--- a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
++++ b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+@@ -3565,13 +3565,41 @@ static Value buildCmpBitmask(OpBuilder &builder, Location loc, StringRef rel,
+   return LLVM::OrOp::create(builder, loc, forward, backward);
+ }
+ 
++// `v` (v32bf16) with -0.0 replaced by +0.0. The bf16 vmax.lt / vmin.ge order
++// -0.0 below +0.0, while a float compare has them equal. As i16, -0.0 is the
++// smallest value, so the lanes that hold it are those where a signed i16
++// vmin.ge finds INT16_MIN >= v.
++template <typename MinGe16IntrOp, typename Sel16IntrOp>
++static Value replaceNegativeZeroBF16(OpBuilder &builder, Location loc,
++                                     Value v) {
++  auto v32i16Ty = VectorType::get({32}, builder.getI16Type());
++  auto i32Ty = builder.getI32Type();
++  Value bits = LLVM::BitcastOp::create(builder, loc, v32i16Ty, v);
++  Value negZero = LLVM::ConstantOp::create(
++      builder, loc, v32i16Ty,
++      DenseElementsAttr::get(v32i16Ty, builder.getI16IntegerAttr(-32768)));
++  Value posZero = LLVM::ConstantOp::create(
++      builder, loc, v32i16Ty,
++      DenseElementsAttr::get(v32i16Ty, builder.getI16IntegerAttr(0)));
++  Value isSigned = LLVM::ConstantOp::create(builder, loc, i32Ty,
++                                            builder.getI32IntegerAttr(1));
++  auto structTy =
++      LLVM::LLVMStructType::getLiteral(builder.getContext(), {v32i16Ty, i32Ty});
++  Value ge = MinGe16IntrOp::create(builder, loc, structTy,
++                                   ValueRange{negZero, bits, isSigned});
++  Value isNegZero = LLVM::ExtractValueOp::create(builder, loc, ge, 1);
++  Value sel = Sel16IntrOp::create(builder, loc, v32i16Ty,
++                                  ValueRange{bits, posZero, isNegZero});
++  return LLVM::BitcastOp::create(builder, loc, v.getType(), sel);
++}
++
+ // ----- CmpOp conversion for AIE2 and AIE2P -----
+ // Implements aievec.cmp using vmax.lt / vmin.ge intrinsics. The integer
+ // intrinsics take a last operand that selects a signed (1) or unsigned (0)
+ // compare, which follows the predicate.
+ template <typename MaxLtBf16IntrOp, typename MinGeBf16IntrOp,
+           typename MaxLt32IntrOp, typename MinGe32IntrOp,
+-          typename MaxLt16IntrOp, typename MinGe16IntrOp>
++          typename MaxLt16IntrOp, typename MinGe16IntrOp, typename Sel16IntrOp>
+ class CmpOpConversionBase : public mlir::ConvertOpToLLVMPattern<aievec::CmpOp> {
+ public:
+   using ConvertOpToLLVMPattern<aievec::CmpOp>::ConvertOpToLLVMPattern;
+@@ -3604,6 +3632,9 @@ public:
+       }
+       SmallVector<Value> operands = forceCastOperandsToSignature(
+           rewriter, loc, {lhs, rhs}, {v32bf16Ty, v32bf16Ty});
++      for (Value &operand : operands)
++        operand = replaceNegativeZeroBF16<MinGe16IntrOp, Sel16IntrOp>(
++            rewriter, loc, operand);
+       bitmask = buildCmpBitmask<MaxLtBf16IntrOp, MinGeBf16IntrOp>(
+           rewriter, loc, rel, operands[0], operands[1], {});
+       // Mask off upper bits for 16-lane inputs
+@@ -3644,12 +3675,14 @@ using CmpOpConversion =
+     CmpOpConversionBase<xllvm::VectorMaxLtBf16IntrOp,
+                         xllvm::VectorMinGeBf16IntrOp,
+                         xllvm::VectorMaxLt32IntrOp, xllvm::VectorMinGe32IntrOp,
+-                        xllvm::VectorMaxLt16IntrOp, xllvm::VectorMinGe16IntrOp>;
++                        xllvm::VectorMaxLt16IntrOp, xllvm::VectorMinGe16IntrOp,
++                        xllvm::VectorSel16IntrOp>;
+ 
+ using CmpOpAIE2pConversion = CmpOpConversionBase<
+     xllvm::VectorMaxLtBf16AIE2pIntrOp, xllvm::VectorMinGeBf16AIE2pIntrOp,
+     xllvm::VectorMaxLt32AIE2pIntrOp, xllvm::VectorMinGe32AIE2pIntrOp,
+-    xllvm::VectorMaxLt16AIE2pIntrOp, xllvm::VectorMinGe16AIE2pIntrOp>;
++    xllvm::VectorMaxLt16AIE2pIntrOp, xllvm::VectorMinGe16AIE2pIntrOp,
++    xllvm::VectorSel16AIE2pIntrOp>;
+ 
+ // ----- SelOp conversion for AIE2/AIE2p -----
+ // Implements aievec.sel using vsel16/vsel32 intrinsics.
+diff --git a/test/Conversion/AIEVecToLLVM/test-cmp.mlir b/test/Conversion/AIEVecToLLVM/test-cmp.mlir
+index c38f8df..931003d 100644
+--- a/test/Conversion/AIEVecToLLVM/test-cmp.mlir
++++ b/test/Conversion/AIEVecToLLVM/test-cmp.mlir
+@@ -13,7 +13,9 @@
+ // The integer intrinsics take a last operand that is 0 for an unsigned and 1
+ // for a signed compare. eq and ne use the signed form. The bf16 intrinsics
+ // have no such operand, so the unordered (u) and ordered (s) float predicates
+-// lower alike.
++// lower alike. They order -0.0 below +0.0, so -0.0 is first replaced by +0.0
++// in both bf16 operands: a signed i16 vmin.ge finds the lanes where
++// INT16_MIN >= x, i.e. x is -0.0, and vsel16 puts 0 there.
+ 
+ // CHECK-LABEL: func.func @i32_slt
+ // CHECK-SAME: %[[A:.*]]: vector<16xi32>, %[[B:.*]]: vector<16xi32>
+@@ -269,8 +271,23 @@ func.func @i16_ne(%a: vector<32xi16>, %b: vector<32xi16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_slt
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[A]], %[[B]]) :
++// CHECK: %[[AI:.*]] = llvm.bitcast %[[A]] : vector<32xbf16> to vector<32xi16>
++// CHECK: %[[ANZ:.*]] = llvm.mlir.constant(dense<-32768> : vector<32xi16>) : vector<32xi16>
++// CHECK: %[[AZ:.*]] = llvm.mlir.constant(dense<0> : vector<32xi16>) : vector<32xi16>
++// CHECK: %[[AS:.*]] = llvm.mlir.constant(1 : i32) : i32
++// CHECK: %[[AGE:.*]] = "xllvm.intr.[[T]].vmin.ge16"(%[[ANZ]], %[[AI]], %[[AS]])
++// CHECK: %[[AM:.*]] = llvm.extractvalue %[[AGE]][1]
++// CHECK: %[[ASEL:.*]] = "xllvm.intr.[[T]].vsel16"(%[[AI]], %[[AZ]], %[[AM]])
++// CHECK: %[[A0:.*]] = llvm.bitcast %[[ASEL]] : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[BI:.*]] = llvm.bitcast %[[B]] : vector<32xbf16> to vector<32xi16>
++// CHECK: %[[BNZ:.*]] = llvm.mlir.constant(dense<-32768> : vector<32xi16>) : vector<32xi16>
++// CHECK: %[[BZ:.*]] = llvm.mlir.constant(dense<0> : vector<32xi16>) : vector<32xi16>
++// CHECK: %[[BS:.*]] = llvm.mlir.constant(1 : i32) : i32
++// CHECK: %[[BGE:.*]] = "xllvm.intr.[[T]].vmin.ge16"(%[[BNZ]], %[[BI]], %[[BS]])
++// CHECK: %[[BM:.*]] = llvm.extractvalue %[[BGE]][1]
++// CHECK: %[[BSEL:.*]] = "xllvm.intr.[[T]].vsel16"(%[[BI]], %[[BZ]], %[[BM]])
++// CHECK: %[[B0:.*]] = llvm.bitcast %[[BSEL]] : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[A0]], %[[B0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+ // CHECK: return %[[RES]]
+@@ -281,8 +298,9 @@ func.func @bf16_slt(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_ult
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[A]], %[[B]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[A0]], %[[B0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+ // CHECK: return %[[RES]]
+@@ -293,8 +311,9 @@ func.func @bf16_ult(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_sge
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[A]], %[[B]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[A0]], %[[B0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+ // CHECK: return %[[RES]]
+@@ -305,8 +324,9 @@ func.func @bf16_sge(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_uge
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[A]], %[[B]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[A0]], %[[B0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+ // CHECK: return %[[RES]]
+@@ -317,8 +337,9 @@ func.func @bf16_uge(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_sgt
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[B]], %[[A]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[B0]], %[[A0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+ // CHECK: return %[[RES]]
+@@ -329,8 +350,9 @@ func.func @bf16_sgt(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_ugt
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[B]], %[[A]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[B0]], %[[A0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+ // CHECK: return %[[RES]]
+@@ -341,8 +363,9 @@ func.func @bf16_ugt(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_sle
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[B]], %[[A]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[B0]], %[[A0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+ // CHECK: return %[[RES]]
+@@ -353,8 +376,9 @@ func.func @bf16_sle(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_ule
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[B]], %[[A]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[B0]], %[[A0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+ // CHECK: return %[[RES]]
+@@ -365,10 +389,11 @@ func.func @bf16_ule(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_eq
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[AB:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[A]], %[[B]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[AB:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[A0]], %[[B0]]) :
+ // CHECK: %[[MAB:.*]] = llvm.extractvalue %[[AB]][1]
+-// CHECK: %[[BA:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[B]], %[[A]]) :
++// CHECK: %[[BA:.*]] = "xllvm.intr.[[T]].vmin.gebf16"(%[[B0]], %[[A0]]) :
+ // CHECK: %[[MBA:.*]] = llvm.extractvalue %[[BA]][1]
+ // CHECK: %[[M:.*]] = llvm.and %[[MAB]], %[[MBA]] : i32
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+@@ -380,10 +405,11 @@ func.func @bf16_eq(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ 
+ // CHECK-LABEL: func.func @bf16_ne
+ // CHECK-SAME: %[[A:.*]]: vector<32xbf16>, %[[B:.*]]: vector<32xbf16>
+-// CHECK-NOT: llvm.mlir.constant
+-// CHECK: %[[AB:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[A]], %[[B]]) :
++// CHECK: %[[A0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[B0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[AB:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[A0]], %[[B0]]) :
+ // CHECK: %[[MAB:.*]] = llvm.extractvalue %[[AB]][1]
+-// CHECK: %[[BA:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[B]], %[[A]]) :
++// CHECK: %[[BA:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[B0]], %[[A0]]) :
+ // CHECK: %[[MBA:.*]] = llvm.extractvalue %[[BA]][1]
+ // CHECK: %[[M:.*]] = llvm.or %[[MAB]], %[[MBA]] : i32
+ // CHECK: %[[RES:.*]] = builtin.unrealized_conversion_cast %[[M]] : i32 to ui32
+@@ -400,7 +426,9 @@ func.func @bf16_ne(%a: vector<32xbf16>, %b: vector<32xbf16>) -> ui32 {
+ // CHECK-SAME: vector<16xbf16>, vector<16xbf16>
+ // CHECK: %[[PB:.*]] = vector.shuffle %[[B]]
+ // CHECK-SAME: vector<16xbf16>, vector<16xbf16>
+-// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[PB]], %[[PA]]) :
++// CHECK: %[[PA0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[PB0:.*]] = llvm.bitcast %{{.*}} : vector<32xi16> to vector<32xbf16>
++// CHECK: %[[R:.*]] = "xllvm.intr.[[T]].vmax.ltbf16"(%[[PB0]], %[[PA0]]) :
+ // CHECK: %[[M:.*]] = llvm.extractvalue %[[R]][1]
+ // CHECK: %[[LOW:.*]] = llvm.mlir.constant(65535 : i32) : i32
+ // CHECK: %[[MASKED:.*]] = llvm.and %[[M]], %[[LOW]] : i32

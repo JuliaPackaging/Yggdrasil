@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 13 Dec 2026 15:29:18 +0000
+Subject: [PATCH] [AIEVecToLLVM] Lower AIE2P narrow-int add_elem/sub_elem and
+ 16-lane i32->i8 srs
+
+convert-vector-to-aievec produces these for AIE2P, but convert-aievec-to-llvm
+had no lowering for them:
+
+- aievec.add_elem and sub_elem of vector<32xi16> and vector<64xi8>, which a
+  vector.reduction <add> on those types produces. These have no accumulator
+  form; lower them to an LLVM add or sub, which Peano selects to the vector
+  unit's add.
+- aievec.srs from vector<16xi32> to vector<16xi8>, which arith.trunci of a
+  shifted vector<16xi32> or vector<16xi16> produces. Pad the source to 32
+  lanes, use the 32-lane i8 SRS, and keep the low 16 lanes.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4198
+
+ lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp  | 54 ++++++++++++++++++-
+ .../test-add-sub-elem-narrow-int-aie2p.mlir   | 47 ++++++++++++++++
+ .../AIEVecToLLVM/test-srs-aie2p.mlir          | 19 +++++++
+ 3 files changed, 119 insertions(+), 1 deletion(-)
+ create mode 100644 test/Conversion/AIEVecToLLVM/test-add-sub-elem-narrow-int-aie2p.mlir
+
+diff --git a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+index e734629..c7c1e02 100644
+--- a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
++++ b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+@@ -568,6 +568,30 @@ using SubElemOpAIE2pConversion =
+     AccFloatAddSubAIE2pConversion<aievec::SubElemOp,
+                                   xllvm::SubACC2048AccFloatAIE2pIntrOp>;
+ 
++// AIE2p version of AddElemOp and SubElemOp conversion for 512-bit vectors of
++// i8 and i16. These have no accumulator form; the vector unit adds them in
++// vector registers, which Peano selects for a plain LLVM add or sub.
++template <typename SrcOpTy, typename LLVMOpTy>
++class NarrowIntAddSubAIE2pConversion
++    : public mlir::ConvertOpToLLVMPattern<SrcOpTy> {
++public:
++  using mlir::ConvertOpToLLVMPattern<SrcOpTy>::ConvertOpToLLVMPattern;
++  using OpAdaptor = typename SrcOpTy::Adaptor;
++
++  LogicalResult
++  matchAndRewrite(SrcOpTy op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    auto type = cast<VectorType>(adaptor.getLhs().getType());
++    Type elTy = type.getElementType();
++    if (type.getRank() != 1 || !(elTy.isInteger(8) || elTy.isInteger(16)) ||
++        type.getNumElements() * elTy.getIntOrFloatBitWidth() != 512)
++      return failure();
++    rewriter.replaceOpWithNewOp<LLVMOpTy>(op, adaptor.getLhs(),
++                                          adaptor.getRhs());
++    return success();
++  }
++};
++
+ // AIE2 version of NegOp conversion.
+ //
+ // aievec.neg operates on an accumulator. For floats the accumulator is
+@@ -2417,6 +2441,31 @@ public:
+                   {VectorType::get({8}, rewriter.getI64Type()),
+                    rewriter.getI32Type(), rewriter.getI32Type()}));
+         }
++      } else if (resultVectorSize == 128) {
++        Value src = adaptor.getSource();
++        auto srcType = cast<VectorType>(src.getType());
++        unsigned srcBitWidth = srcType.getElementType().getIntOrFloatBitWidth();
++
++        if (resultBitWidth == 8 && srcBitWidth == 32 && resultLanes == 16) {
++          // v16acc32 -> v16int8: the narrowest i8 SRS takes 32 lanes, so pad
++          // the source and keep the low half of the result.
++          SmallVector<int64_t> padMask(32, -1);
++          SmallVector<int64_t> lowMask(16);
++          std::iota(padMask.begin(), padMask.begin() + 16, 0);
++          std::iota(lowMask.begin(), lowMask.end(), 0);
++          Value flatSrc = forceCastValueToType(
++              rewriter, loc, src, VectorType::get({16}, rewriter.getI32Type()));
++          Value padded = vector::ShuffleOp::create(rewriter, loc, flatSrc,
++                                                   flatSrc, padMask);
++          Value wide = xllvm::I256V32Acc32SrsAIE2pIntrOp::create(
++              rewriter, loc, VectorType::get({32}, rewriter.getI8Type()),
++              forceCastOperandsToSignature(
++                  rewriter, loc, {padded, adaptor.getShift(), signCst},
++                  {VectorType::get({32}, rewriter.getI32Type()),
++                   rewriter.getI32Type(), rewriter.getI32Type()}));
++          srsIntrOp =
++              vector::ShuffleOp::create(rewriter, loc, wide, wide, lowMask);
++        }
+       } else if (resultVectorSize == 1024) {
+         Value src = adaptor.getSource();
+         VectorType srcType = cast<VectorType>(src.getType());
+@@ -5777,7 +5826,10 @@ void populateAIEVecToLLVMAIE2pConversionPatterns(
+   // Takes precedence over the common pattern, which emits the AIE2 intrinsic.
+   patterns.add<ShuffleOpAIE2pConversion>(converter, /*benefit=*/2);
+   // Patterns specific to AIE2p backend
+-  patterns.add<AddElemOpI32AIE2pConversion>(converter, /*benefit=*/2);
++  patterns.add<AddElemOpI32AIE2pConversion,
++               NarrowIntAddSubAIE2pConversion<aievec::AddElemOp, LLVM::AddOp>,
++               NarrowIntAddSubAIE2pConversion<aievec::SubElemOp, LLVM::SubOp>>(
++      converter, /*benefit=*/2);
+   patterns.add<AddElemOpAIE2pConversion, SubElemOpAIE2pConversion>(converter);
+   patterns.add<NegOpAIE2pConversion>(converter);
+   patterns.add<MulElemOpAIE2pConversion>(converter);
+diff --git a/test/Conversion/AIEVecToLLVM/test-add-sub-elem-narrow-int-aie2p.mlir b/test/Conversion/AIEVecToLLVM/test-add-sub-elem-narrow-int-aie2p.mlir
+new file mode 100644
+index 0000000..6d4997d
+--- /dev/null
++++ b/test/Conversion/AIEVecToLLVM/test-add-sub-elem-narrow-int-aie2p.mlir
+@@ -0,0 +1,47 @@
++//===- test-add-sub-elem-narrow-int-aie2p.mlir -----------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// RUN: aie-opt %s --convert-aievec-to-llvm="aie-target=aie2p" | FileCheck %s
++
++// add_elem and sub_elem of 512-bit i8 and i16 vectors have no accumulator form
++// on AIE2p and lower to a plain LLVM add or sub.
++
++// CHECK-LABEL: @add_elem_v32i16
++// CHECK-SAME: %[[A:.*]]: vector<32xi16>, %[[B:.*]]: vector<32xi16>
++// CHECK-NEXT: %[[R:.*]] = llvm.add %[[A]], %[[B]] : vector<32xi16>
++// CHECK-NEXT: return %[[R]]
++func.func @add_elem_v32i16(%a : vector<32xi16>, %b : vector<32xi16>) -> vector<32xi16> {
++  %0 = aievec.add_elem %a, %b : vector<32xi16>
++  return %0 : vector<32xi16>
++}
++
++// CHECK-LABEL: @add_elem_v64i8
++// CHECK-SAME: %[[A:.*]]: vector<64xi8>, %[[B:.*]]: vector<64xi8>
++// CHECK-NEXT: %[[R:.*]] = llvm.add %[[A]], %[[B]] : vector<64xi8>
++// CHECK-NEXT: return %[[R]]
++func.func @add_elem_v64i8(%a : vector<64xi8>, %b : vector<64xi8>) -> vector<64xi8> {
++  %0 = aievec.add_elem %a, %b : vector<64xi8>
++  return %0 : vector<64xi8>
++}
++
++// CHECK-LABEL: @sub_elem_v32i16
++// CHECK-SAME: %[[A:.*]]: vector<32xi16>, %[[B:.*]]: vector<32xi16>
++// CHECK-NEXT: %[[R:.*]] = llvm.sub %[[A]], %[[B]] : vector<32xi16>
++// CHECK-NEXT: return %[[R]]
++func.func @sub_elem_v32i16(%a : vector<32xi16>, %b : vector<32xi16>) -> vector<32xi16> {
++  %0 = aievec.sub_elem %a, %b : vector<32xi16>
++  return %0 : vector<32xi16>
++}
++
++// CHECK-LABEL: @sub_elem_v64i8
++// CHECK-SAME: %[[A:.*]]: vector<64xi8>, %[[B:.*]]: vector<64xi8>
++// CHECK-NEXT: %[[R:.*]] = llvm.sub %[[A]], %[[B]] : vector<64xi8>
++// CHECK-NEXT: return %[[R]]
++func.func @sub_elem_v64i8(%a : vector<64xi8>, %b : vector<64xi8>) -> vector<64xi8> {
++  %0 = aievec.sub_elem %a, %b : vector<64xi8>
++  return %0 : vector<64xi8>
++}
+diff --git a/test/Conversion/AIEVecToLLVM/test-srs-aie2p.mlir b/test/Conversion/AIEVecToLLVM/test-srs-aie2p.mlir
+index 391a15a..1764f35 100644
+--- a/test/Conversion/AIEVecToLLVM/test-srs-aie2p.mlir
++++ b/test/Conversion/AIEVecToLLVM/test-srs-aie2p.mlir
+@@ -92,3 +92,22 @@ func.func @v64bfp16_from_v64f32(%arg0 : vector<64xf32>) -> !llvm.struct<(vector<
+ // CHECK-SAME: %[[ARG0:.*]]: vector<64xf32>
+ // CHECK-NEXT: %[[BFP:.*]] = "xllvm.intr.aie2p.v64accfloat.to.v64bfp16ebs8"(%[[ARG0]]) : (vector<64xf32>) -> !llvm.struct<(vector<64xi8>, vector<8xi8>)>
+ // CHECK-NEXT: return %[[BFP]] : !llvm.struct<(vector<64xi8>, vector<8xi8>)>
++
++// -----
++
++// The narrowest i8 SRS takes 32 lanes: 16 lanes are padded with poison, and
++// the low 16 lanes of the result are kept.
++func.func @v16i8_srs_v16i32(%arg0 : vector<16xi32>, %shift : i32) -> vector<16xi8> {
++  %0 = aievec.srs %arg0, %shift : vector<16xi32>, i32, vector<16xi8>
++  return %0 : vector<16xi8>
++}
++
++// CHECK-LABEL: @v16i8_srs_v16i32
++// CHECK-SAME: %[[ARG0:.*]]: vector<16xi32>, %[[SHIFT:.*]]: i32
++// CHECK-NEXT: %[[SIGN:.*]] = llvm.mlir.constant(1 : i32) : i32
++// CHECK-NEXT: %[[PAD:.*]] = vector.shuffle %[[ARG0]], %[[ARG0]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1] : vector<16xi32>, vector<16xi32>
++// CHECK-NEXT: %[[SRS:.*]] = "xllvm.intr.aie2p.I256.v32.acc32.srs"(
++// CHECK-SAME: %[[PAD]], %[[SHIFT]], %[[SIGN]]) :
++// CHECK-SAME: (vector<32xi32>, i32, i32) -> vector<32xi8>
++// CHECK-NEXT: %[[RES:.*]] = vector.shuffle %[[SRS]], %[[SRS]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi8>, vector<32xi8>
++// CHECK-NEXT: return %[[RES]] : vector<16xi8>

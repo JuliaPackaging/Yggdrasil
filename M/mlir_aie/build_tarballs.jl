@@ -81,6 +81,15 @@ install_license LICENSE
 # `operator*`.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/gcc10-braced-optional-deref.patch
 
+# Fixes for wrong results and failed lowerings on AIE2P from upstream main and
+# open upstream PRs; each patch links its PR. Drop them once a release has them.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-subf-order-shrsi-floor.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-bf16-cmp-signed-zero.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-ups-i8-aie2p.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-srs-saturate-aie2p.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-aie2p-narrow-int-add-srs.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-shift-trunc-srs-floor.patch
+
 CMAKE_FLAGS=()
 CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
 CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN})
