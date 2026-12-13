@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 13 Dec 2026 15:32:35 +0000
+Subject: [PATCH] [AIE] Add an option to lower scalar fadd/fsub to libcalls
+
+Since #715, a scalar float G_FADD / G_FSUB is computed in a lane of the
+vector unit's floating-point add. That add does not round to nearest and
+flushes subnormals, so a scalar `fadd float` can be off by a few ulp.
+
+Add the hidden option --aie-ieee-scalar-fadd, off by default, that lowers
+them to the __addsf3 / __subsf3 libcalls instead, as G_FMUL already is.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1593
+
+ .../Target/AIE/AIEBaseTargetTransformInfo.cpp |  9 ++-
+ llvm/lib/Target/AIE/AIELegalizerHelper.cpp    | 30 +++++++-
+ llvm/lib/Target/AIE/AIELegalizerHelper.h      |  8 ++-
+ .../lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp |  2 +-
+ .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |  2 +-
+ .../Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp |  2 +-
+ .../AIE/aie2p/fadd-fsub-ieee-libcall.ll       | 68 +++++++++++++++++++
+ 7 files changed, 113 insertions(+), 8 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/fadd-fsub-ieee-libcall.ll
+
+diff --git a/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp b/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
+index 701d2b107..9d8972a92 100644
+--- a/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
++++ b/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
+@@ -9,6 +9,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "AIEBaseTargetTransformInfo.h"
++#include "AIELegalizerHelper.h"
+ #include "Utils/AIELoopOptionOverrides.h"
+ #include "Utils/AIELoopUtils.h"
+ #include "llvm/Analysis/TargetTransformInfo.h"
+@@ -158,9 +159,13 @@ bool AIETTICommon::isAllowedInZOL(Instruction &I) const {
+   switch (I.getOpcode()) {
+   case Instruction::FAdd:
+   case Instruction::FSub:
+-  case Instruction::FNeg:
+     // Scalar f32 add/sub lower to a float adder (the vector one where there
+-    // is no scalar one) and neg to a sign-mask xor, never to a libcall.
++    // is no scalar one), or to a libcall with --aie-ieee-scalar-fadd.
++    if (Ty->isFloatTy())
++      return !AIEIEEEScalarFAdd;
++    [[fallthrough]];
++  case Instruction::FNeg:
++    // Scalar f32 neg lowers to a sign-mask xor, never to a libcall.
+     if (Ty->isFloatTy())
+       break;
+     [[fallthrough]];
+diff --git a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+index 8938cefb4..97829211b 100644
+--- a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
++++ b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+@@ -28,12 +28,23 @@
+ #include "llvm/IR/IntrinsicsAIE2PS.h"
+ #include "llvm/IR/IntrinsicsAIE4.h"
+ #include "llvm/IR/RuntimeLibcalls.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include <cassert>
+ #include <cstdint>
+ 
+ namespace llvm {
+ 
++// The vector unit's floating-point add, which scalar G_FADD / G_FSUB use by
++// default, does not round to nearest and flushes subnormals. Also read by
++// AIETTICommon::isAllowedInZOL, since the libcalls must stay out of
++// zero-overhead loops.
++cl::opt<bool> AIEIEEEScalarFAdd(
++    "aie-ieee-scalar-fadd", cl::Hidden, cl::init(false),
++    cl::desc("Lower scalar float add and subtract to the __addsf3 and "
++             "__subsf3 libcalls, which round to nearest, instead of the "
++             "vector unit"));
++
+ AIELegalizerHelper::AIELegalizerHelper(const AIEBaseSubtarget &ST) : ST(ST) {}
+ 
+ const AIEBaseInstrInfo *AIELegalizerHelper::getInstrInfo() {
+@@ -1765,8 +1776,9 @@ bool AIELegalizerHelper::legalizeG_FNEG(LegalizerHelper &Helper,
+   return true;
+ }
+ 
+-bool AIELegalizerHelper::legalizeG_FADD_G_FSUB(LegalizerHelper &Helper,
+-                                               MachineInstr &MI) const {
++bool AIELegalizerHelper::legalizeG_FADD_G_FSUB(
++    LegalizerHelper &Helper, MachineInstr &MI,
++    LostDebugLocObserver &LocObserver) const {
+ 
+   MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
+   MachineRegisterInfo &MRI = *MIRBuilder.getMRI();
+@@ -1778,6 +1790,20 @@ bool AIELegalizerHelper::legalizeG_FADD_G_FSUB(LegalizerHelper &Helper,
+   assert(MRI.getType(DstReg) == S32 &&
+          "Expected float32 type in custom legalization.");
+ 
++  if (AIEIEEEScalarFAdd) {
++    LLVMContext &Ctx = MIRBuilder.getMF().getFunction().getContext();
++    Type *FloatTy = Type::getFloatTy(Ctx);
++    const RTLIB::Libcall Libcall = MI.getOpcode() == TargetOpcode::G_FADD
++                                       ? RTLIB::ADD_F32
++                                       : RTLIB::SUB_F32;
++    if (createLibcall(MIRBuilder, Libcall, {DstReg, FloatTy, 0},
++                      {{SrcLHS, FloatTy, 0}, {SrcRHS, FloatTy, 0}},
++                      LocObserver) != LegalizerHelper::Legalized)
++      return false;
++    MI.eraseFromParent();
++    return true;
++  }
++
+   const LLT InsertVecLLT = V16FP32;
+ 
+   const Register IdxReg = MIRBuilder.buildConstant(S32, 0).getReg(0);
+diff --git a/llvm/lib/Target/AIE/AIELegalizerHelper.h b/llvm/lib/Target/AIE/AIELegalizerHelper.h
+index d2f0001a0..7afae67d3 100644
+--- a/llvm/lib/Target/AIE/AIELegalizerHelper.h
++++ b/llvm/lib/Target/AIE/AIELegalizerHelper.h
+@@ -17,8 +17,13 @@
+ #include "llvm/CodeGen/GlobalISel/LegalizerHelper.h"
+ #include "llvm/CodeGen/GlobalISel/LegalizerInfo.h"
+ #include "llvm/IR/InstrTypes.h"
++#include "llvm/Support/CommandLine.h"
+ 
+ namespace llvm {
++
++// Lower scalar f32 G_FADD / G_FSUB to libcalls (--aie-ieee-scalar-fadd).
++extern cl::opt<bool> AIEIEEEScalarFAdd;
++
+ struct AIEBaseInstrInfo;
+ class AIEBaseSubtarget;
+ class LegalizerHelper;
+@@ -89,7 +94,8 @@ public:
+   bool legalizeG_FPEXT(LegalizerHelper &Helper, MachineInstr &MI) const;
+   bool legalizeG_FABS(LegalizerHelper &Helper, MachineInstr &MI) const;
+   bool legalizeG_FNEG(LegalizerHelper &Helper, MachineInstr &MI) const;
+-  bool legalizeG_FADD_G_FSUB(LegalizerHelper &Helper, MachineInstr &MI) const;
++  bool legalizeG_FADD_G_FSUB(LegalizerHelper &Helper, MachineInstr &MI,
++                             LostDebugLocObserver &LocObserver) const;
+   bool legalizeG_FMUL(LegalizerHelper &Helper, MachineInstr &MI) const;
+   bool legalizeG_SELECT(LegalizerHelper &Helper, MachineInstr &MI,
+                         const unsigned MaxBitSize = 512) const;
+diff --git a/llvm/lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp
+index ed578240e..02e857079 100644
+--- a/llvm/lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp
+@@ -597,7 +597,7 @@ bool AIE2LegalizerInfo::legalizeCustom(
+     return AIEHelper.legalizeG_FABS(Helper, MI);
+   case TargetOpcode::G_FADD:
+   case TargetOpcode::G_FSUB:
+-    return AIEHelper.legalizeG_FADD_G_FSUB(Helper, MI);
++    return AIEHelper.legalizeG_FADD_G_FSUB(Helper, MI, LocObserver);
+   case TargetOpcode::G_BUILD_VECTOR:
+   case TargetOpcode::G_BUILD_VECTOR_TRUNC:
+     return AIEHelper.legalizeG_BUILD_VECTOR(Helper, MI);
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+index 431990cf1..6865a0779 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+@@ -907,7 +907,7 @@ bool AIE2PLegalizerInfo::legalizeCustom(
+     return AIEHelper.legalizeG_FABS(Helper, MI);
+   case TargetOpcode::G_FADD:
+   case TargetOpcode::G_FSUB:
+-    return AIEHelper.legalizeG_FADD_G_FSUB(Helper, MI);
++    return AIEHelper.legalizeG_FADD_G_FSUB(Helper, MI, LocObserver);
+   case TargetOpcode::G_FMUL:
+     return AIEHelper.legalizeG_FMUL(Helper, MI);
+   case TargetOpcode::G_BUILD_VECTOR:
+diff --git a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+index 0857717b0..66fd18e61 100644
+--- a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+@@ -920,7 +920,7 @@ bool AIE2PSLegalizerInfo::legalizeCustom(
+     return AIEHelper.legalizeG_FNEG(Helper, MI);
+   case TargetOpcode::G_FADD:
+   case TargetOpcode::G_FSUB:
+-    return AIEHelper.legalizeG_FADD_G_FSUB(Helper, MI);
++    return AIEHelper.legalizeG_FADD_G_FSUB(Helper, MI, LocObserver);
+   case TargetOpcode::G_FMUL:
+     return AIEHelper.legalizeG_FMUL(Helper, MI);
+   case TargetOpcode::G_BUILD_VECTOR:
+diff --git a/llvm/test/CodeGen/AIE/aie2p/fadd-fsub-ieee-libcall.ll b/llvm/test/CodeGen/AIE/aie2p/fadd-fsub-ieee-libcall.ll
+new file mode 100644
+index 000000000..131f7241e
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/fadd-fsub-ieee-libcall.ll
+@@ -0,0 +1,68 @@
++;
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++; By default a scalar float add or subtract uses a lane of the vector unit.
++; With --aie-ieee-scalar-fadd it calls __addsf3 / __subsf3, which round to
++; nearest.
++; RUN: llc -O2 -mtriple=aie2p %s -o - | FileCheck %s --check-prefix=VEC
++; RUN: llc -O2 -mtriple=aie2p --aie-ieee-scalar-fadd %s -o - | FileCheck %s --check-prefix=IEEE
++; RUN: llc -O2 -mtriple=aie2 --aie-ieee-scalar-fadd %s -o - | FileCheck %s --check-prefix=IEEE
++
++; VEC-LABEL: fadd_f32:
++; VEC: vadd.f
++; VEC-NOT: __addsf3
++; IEEE-LABEL: fadd_f32:
++; IEEE: jl #__addsf3
++; IEEE-NOT: vadd.f
++define float @fadd_f32(float %x, float %y) {
++  %z = fadd float %x, %y
++  ret float %z
++}
++
++; VEC-LABEL: fsub_f32:
++; VEC: vsub.f
++; VEC-NOT: __subsf3
++; IEEE-LABEL: fsub_f32:
++; IEEE: jl #__subsf3
++; IEEE-NOT: vsub.f
++define float @fsub_f32(float %x, float %y) {
++  %z = fsub float %x, %y
++  ret float %z
++}
++
++; A call must not be in a zero-overhead loop, so with the libcall the loop is
++; not made a hardware loop.
++; VEC-LABEL: fadd_loop:
++; VEC: movxm ls, #.LBB2_
++; VEC-NOT: __addsf3
++; IEEE-LABEL: fadd_loop:
++; IEEE-NOT: movxm ls
++; IEEE-NOT: jnzd
++; IEEE: jl #__addsf3
++; IEEE-NOT: movxm ls
++; IEEE-NOT: jnzd
++; IEEE: .Lfunc_end2:
++define void @fadd_loop(ptr noalias %a, ptr noalias %b, ptr noalias %o) {
++entry:
++  br label %loop
++
++loop:
++  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
++  %pa = getelementptr inbounds float, ptr %a, i32 %i
++  %pb = getelementptr inbounds float, ptr %b, i32 %i
++  %po = getelementptr inbounds float, ptr %o, i32 %i
++  %x = load float, ptr %pa, align 4
++  %y = load float, ptr %pb, align 4
++  %z = fadd float %x, %y
++  store float %z, ptr %po, align 4
++  %i.next = add nuw nsw i32 %i, 1
++  %done = icmp eq i32 %i.next, 64
++  br i1 %done, label %exit, label %loop
++
++exit:
++  ret void
++}

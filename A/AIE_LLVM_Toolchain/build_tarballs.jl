@@ -13,6 +13,7 @@ sources = [
         # in utils/peano-requirements.txt (22.0.0.2026120415+f09f544d).
         "f09f544d0130215320e353682b2ac62f7ff8226a",
     ),
+    DirectorySource("./bundled"),
 ]
 
 # Build exactly what the upstream llvm-aie wheel builds, via its own CMake cache
@@ -32,6 +33,14 @@ sources = [
 # deposits the libc/crt under lib/<triple> where the driver looks.
 script = raw"""
 cd ${WORKSPACE}/srcdir/llvm-aie
+
+# Fixes for wrong code and compile failures on AIE2P from open upstream PRs;
+# each patch links its PR. Drop them once the pinned commit has them.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-legalize-narrow-and-64bit-binops.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-scalarize-vector-mul-shift.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-ieee-scalar-fadd-option.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie2p-vector-select-mask.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie2p-scalarize-vector-div-itofp.patch
 
 # llvm-libc's header generator (libc/utils/hdrgen) runs under the build image's
 # Python and imports PyYAML, which the base image lacks.
