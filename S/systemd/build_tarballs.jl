@@ -3,21 +3,22 @@
 using BinaryBuilder, BinaryBuilderBase, Pkg
 
 name = "systemd"
-version = v"256.7"
+version = v"259.5"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/systemd/systemd",
-              "7635d01869ba325b9cf450923c8f13912b7ca536")
+              "b3d8fc43e9cb531d958c17ef2cd93b374bc14e8a"; tag="v$(version.major).$(version.minor)")
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
-# check if we need to use a more recent glibc
-if [[ -f "$prefix/usr/include/sched.h" ]]; then
-    GLIBC_ARTIFACT_DIR=$(dirname $(dirname $(dirname $(realpath $prefix/usr/include/sched.h))))
-    rsync --archive ${GLIBC_ARTIFACT_DIR}/ /opt/${target}/${target}/sys-root/
-fi
+# systemd requires glibc >= 2.31 and uses SO_BINDTOIFINDEX, which is missing from the shard's kernel headers.
+sysroot="/opt/${target}/${target}/sys-root"
+glibc_include=$(dirname "$(realpath "${prefix}/usr/include/sched.h")")
+kernel_include=$(dirname "$(dirname "$(realpath "${includedir}/linux/version.h")")")
+rsync --archive "${glibc_include}/../../" "${sysroot}/"
+rsync --archive "${kernel_include}/" "${sysroot}/usr/include/"
 
 cd systemd
 install_license LICENSE.GPL2
@@ -28,8 +29,10 @@ apk add coreutils
 # whose pyproject.toml trips up the sandbox's old pip
 pip install jinja2 "markupsafe<3"
 
+# Prefer the replacement glibc for startup objects and indirect links, not the shard's lib64.
 meson --cross-file=${MESON_TARGET_TOOLCHAIN} build \
     -Dmode=release \
+    -Dc_link_args="['-B${sysroot}/lib/', '-Wl,-rpath-link,${sysroot}/lib']" \
     -Dresolve=false -Dnss-resolve=disabled \
     -Dmachined=false -Dnss-mymachines=disabled \
     -Dnss-myhostname=false -Dnss-systemd=false \
@@ -53,11 +56,6 @@ platforms = supported_platforms()
 filter!(Sys.islinux, platforms)
 filter!(p -> libc(p) == "glibc", platforms)
 
-# some platforms need a newer glibc, because the default one is too old
-glibc_platforms = filter(platforms) do p
-    libc(p) == "glibc" && proc_family(p) in ["intel", "power"]
-end
-
 # The products that we will ensure are always built
 products = [
     LibraryProduct("libsystemd", :libsystemd),
@@ -66,11 +64,9 @@ products = [
 
 # Dependencies that must be installed before this package can be built.
 dependencies = [
-    # systemd requires glibc 2.16. we only package glibc 2.17,
-    # which isn't compatible with current Linux kernel headers,
-    # so use the next packaged version
-    BuildDependency(PackageSpec(name = "Glibc_jll", version = "2.19");
-                    platforms=glibc_platforms),
+    # The 2.35 sysroot is available for every target, including RISC-V.
+    BuildDependency(PackageSpec(name = "Glibc_jll", version = "2.35")),
+    BuildDependency(PackageSpec(name = "LinuxKernelHeaders_jll", version = "6.9.1")),
 
     HostBuildDependency("gperf_jll"),
 
@@ -101,5 +97,6 @@ dependencies = [
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
+# systemd requires GCC >= 8.4; BinaryBuilder's GCC 8 shard is 8.1.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat="1.6", preferred_gcc_version=v"8", dont_dlopen=true)
+               julia_compat="1.6", preferred_gcc_version=v"9", dont_dlopen=true)
