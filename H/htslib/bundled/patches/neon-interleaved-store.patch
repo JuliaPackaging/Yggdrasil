@@ -1,0 +1,21 @@
+Use the existing interleaved NEON store on AArch64 too for GCC versions without vst1q_u8_x2.
+https://github.com/samtools/htslib/commit/256451f8610facbc97abe2e5df89335a72d57b43
+
+--- a/simd.c
++++ b/simd.c
+@@ -203,15 +203,10 @@
+         uint8x16_t low_nucleotides = vcombine_u8(low_low, low_high);
+ #endif
+
+-#ifdef __aarch64__
+-        vst1q_u8_x2(seq, vzipq_u8(high_nucleotides, low_nucleotides));
+-#else
+-        // Avoid vst1q_u8_x2 as GCC erroneously omits it on 32-bit ARM
+         uint8x16x2_t nucleotides = {{ high_nucleotides, low_nucleotides }};
+         vst2q_u8(seq, nucleotides);
+-#endif
+         seq += 32;
+     }
+
+     if (len % 32 != 0)
+         nibble2base_default(nib, (char *) seq, len % 32);
