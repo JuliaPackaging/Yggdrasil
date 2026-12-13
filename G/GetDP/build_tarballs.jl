@@ -8,7 +8,9 @@ name = "GetDP"
 # Upstream GetDP has no release after 3.5.0; the pinned commit below is the release
 # candidate getdp_4_0_0_rc2 (its CMakeLists.txt already reads the unreleased 4.0.0).
 # v3.5.1 marks "after 3.5.0, before upstream's next release" and cannot collide with it.
-version = v"3.5.1"
+# v3.5.2 is v3.5.1 with upstream commit cba70083, which finalizes MPI on a single rank so that
+# MPICH removes its shared-memory segment; the patch goes when the pin moves past that commit.
+version = v"3.5.2"
 
 sources = [
     GitSource("https://gitlab.onelab.info/getdp/getdp.git",
@@ -18,6 +20,7 @@ sources = [
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/getdp
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/mpi-finalize-single-rank.patch
 mpi_options=(-DMPI_HOME=${prefix})
 # GetDP's PETSc code calls MPI even when FindMPI cannot validate the cross-built libraries.
 mpi_lib=${libdir}/libmpi.${dlext}
