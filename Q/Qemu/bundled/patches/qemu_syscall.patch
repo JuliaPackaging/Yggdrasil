@@ -1,3 +1,6 @@
+Avoid a duplicate struct sysinfo definition on musl and provide the
+kernel sigevent layout needed to set the thread ID for SIGEV_THREAD_ID.
+
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 index f1cfcc810..52cfe29d6 100644
 --- a/linux-user/syscall.c
