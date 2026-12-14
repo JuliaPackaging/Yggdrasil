@@ -1,0 +1,118 @@
+Subject: Build SCTL with the macOS libc and libc++ headers
+
+Use posix_memalign on macOS and the existing cache-line fallback when
+macOS libc++ headers advertise an interference constant they do not declare.
+Related libc++ report: https://lists.llvm.org/pipermail/llvm-bugs/2019-April/073611.html
+
+--- a/include/sctl/boundary_integral.txx
++++ b/include/sctl/boundary_integral.txx
+@@ -1108,7 +1108,8 @@
+         K_near.ReInit((K_near_dsp[Nelem-1]+K_near_cnt[Nelem-1])*KDIM0*KDIM1_);
+ 
+         // A chunk must span at least one cache line to avoid false sharing at chunk boundaries.
+-        #if defined(__cpp_lib_hardware_interference_size)
++        // A newer libc++ <version> can advertise this with an older macOS <new>.
++        #if defined(__cpp_lib_hardware_interference_size) && !(defined(__APPLE__) && defined(_LIBCPP_VERSION))
+         #if defined(__GNUC__) && !defined(__clang__) // -Winterference-size is GCC-only
+         #pragma GCC diagnostic push
+         #pragma GCC diagnostic ignored "-Winterference-size" // scheduling hint only; not ABI
+--- a/include/sctl/mem_mgr.txx
++++ b/include/sctl/mem_mgr.txx
+@@ -13,6 +13,7 @@
+ #include <algorithm>            // for max
+ #include <cassert>              // for assert
+ #include <cstdint>              // for uintptr_t, uint16_t
++#include <cstdlib>              // for std::aligned_alloc
+ #include <iostream>             // for basic_ostream, operator<<, cout, char...
+ #include <map>                  // for multimap, __map_iterator, operator!=
+ #include <new>                  // for operator new
+@@ -33,6 +34,16 @@
+ 
+ namespace sctl {
+ 
++inline void* allocate_aligned_bytes(size_t bytes) {
++#ifdef __APPLE__
++  // Older macOS SDKs and libc++ headers can lack std::aligned_alloc.
++  void* ptr = nullptr;
++  return ::posix_memalign(&ptr, SCTL_MEM_ALIGN, bytes) == 0 ? ptr : nullptr;
++#else
++  return std::aligned_alloc(SCTL_MEM_ALIGN, bytes);
++#endif
++}
++
+ inline void advise_huge_pages(void* ptr, Long bytes) {
+ #ifdef __linux__
+   constexpr uintptr_t pg = 4096;
+--- a/include/sctl/scratch_pool.txx
++++ b/include/sctl/scratch_pool.txx
+@@ -6,7 +6,7 @@
+ #define _SCTL_SCRATCH_POOL_TXX_
+ 
+ #include <algorithm>          // for max, min
+-#include <cstdlib>            // for std::aligned_alloc, std::free
++#include <cstdlib>            // for std::free
+ #include <new>                // for placement new
+ #include <type_traits>        // for is_trivially_default_constructible, is_trivially_destructible
+ 
+@@ -15,7 +15,7 @@
+ #include "sctl/iterator.hpp"
+ #include "sctl/iterator.txx"  // for Iterator arithmetic, Ptr2Itr
+ #include "sctl/mem_mgr.hpp"   // for MemoryManager::{end_padding,init_mem_val} (constexpr)
+-#include "sctl/mem_mgr.txx"   // for advise_huge_pages
++#include "sctl/mem_mgr.txx"   // for advise_huge_pages, allocate_aligned_bytes
+ #include "sctl/vector.hpp"
+ 
+ namespace sctl {
+@@ -42,7 +42,7 @@
+   // Eager init so AllocBytes/FreeBytes can assume head_ != nullptr.
+   constexpr Long align_mask = (Long)SCTL_MEM_ALIGN - 1;
+   const Long new_cap = ((Long)SCTL_SCRATCH_POOL_INIT_BYTES + align_mask) & ~align_mask;
+-  void* raw = std::aligned_alloc(SCTL_MEM_ALIGN, new_cap);
++  void* raw = allocate_aligned_bytes(new_cap);
+   SCTL_ASSERT_MSG(raw != nullptr, "ScratchPool: initial chunk allocation failed.");
+   advise_huge_pages(raw, new_cap);
+   if (on_new_) on_new_(raw, new_cap);
+@@ -106,13 +106,13 @@
+   const Long bytes_padded = PaddedBytes(bytes);
+   Iterator<char> alloc_start;
+   if (__builtin_expect(bytes_padded > head_->end - head_->top, 0)) {
+-    // `std::aligned_alloc` (not `aligned_new`) so libc returns virtual pages
++    // Allocate raw bytes so libc returns virtual pages
+     // that page fault in on the writing thread — NUMA-local first-touch.
+     const Long prev_cap = head_->end - head_->base;
+     Long new_cap = std::max<Long>((Long)SCTL_SCRATCH_POOL_INIT_BYTES, prev_cap * 2);
+     while (new_cap < bytes_padded) new_cap *= 2;
+     new_cap = (new_cap + align_mask) & ~align_mask;  // aligned_alloc requires size % alignment == 0
+-    void* raw = std::aligned_alloc(SCTL_MEM_ALIGN, new_cap);
++    void* raw = allocate_aligned_bytes(new_cap);
+     SCTL_ASSERT_MSG(raw != nullptr, "ScratchPool: chunk allocation failed.");
+     advise_huge_pages(raw, new_cap);
+     if (on_new_) on_new_(raw, new_cap);
+--- a/include/sctl/tree.txx
++++ b/include/sctl/tree.txx
+@@ -8,7 +8,7 @@
+ #include <stdlib.h>               // for drand48
+ #include <algorithm>              // for lower_bound, max, min, sort
+ #include <cstdint>                // for int32_t, uint8_t, uint64_t
+-#include <cstdlib>                // for std::aligned_alloc, std::free
++#include <cstdlib>                // for std::free
+ #include <cstring>                // for memcpy
+ #include <map>                    // for map, operator!=, __map_iterator
+ #include <numeric>                // for exclusive_scan
+@@ -23,6 +23,7 @@
+ #include "sctl/iterator.hpp"      // for Iterator, ConstIterator
+ #include "sctl/iterator.txx"      // for Iterator::Iterator<ValueType>, Iter...
+ #include "sctl/math_utils.txx"    // for pow
++#include "sctl/mem_mgr.txx"       // for advise_huge_pages, allocate_aligned_bytes
+ #include "sctl/morton.hpp"        // for Morton
+ #include "sctl/ompUtils.txx"      // for reduce, scan, sample_sort
+ #include "sctl/profile.hpp"       // for Profile
+@@ -163,7 +164,7 @@
+ 
+       T& Alloc() {
+         if (cur_cnt_ == block_elems) {
+-          void* raw = std::aligned_alloc(SCTL_MEM_ALIGN, block_elems * sizeof(T));
++          void* raw = allocate_aligned_bytes(block_elems * sizeof(T));
+           advise_huge_pages(raw, block_elems * (Long)sizeof(T));
+           cur_ = Ptr2Itr<T>(raw, block_elems);
+           cur_cnt_ = 0;
