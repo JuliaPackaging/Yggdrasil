@@ -1,8 +1,7 @@
 # Note that this script can accept some limited command-line arguments, run
 # `julia build_tarballs.jl --help` to see a usage message.
 using BinaryBuilder, Pkg
-using Base.BinaryPlatforms: arch, set_compare_strategy!, tags
-using BinaryBuilderBase: get_addable_spec
+using Base.BinaryPlatforms: arch, tags
 
 const YGGDRASIL_DIR = "../../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
@@ -45,17 +44,6 @@ platforms = [p for v in cuda_versions
                for p in CUDA.supported_platforms(; min_version=v, max_version=VersionNumber(v.major, v.minor, 999))
                if is_jetson(p) == (v == jetson_cuda_version)]
 append!(platforms, [Platform("x86_64", "windows"; cuda="12.8"), Platform("x86_64", "windows"; cuda="13.0")])
-
-# CUDNN_jll and TensorRT_jll tag their CUDA 12 artifacts cuda+12.0, which BinaryBuilder only
-# installs for an exact match. Match as `CUDA.augment` does at run time: same major, older minor.
-# `should_build_platform` must then be given triplets, which match exactly.
-function cuda_build_strategy(a::String, b::String, a_requested::Bool, b_requested::Bool)
-    va, vb = tryparse(VersionNumber, a), tryparse(VersionNumber, b)
-    (va === nothing || vb === nothing || a_requested == b_requested) && return a == b
-    artifact, host = a_requested ? (vb, va) : (va, vb)
-    artifact.major == host.major && Base.thisminor(artifact) <= Base.thisminor(host)
-end
-foreach(p -> set_compare_strategy!(p, "cuda", cuda_build_strategy), platforms)
 
 # Override the default products
 append!(products, [
