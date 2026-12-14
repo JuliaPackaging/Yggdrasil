@@ -246,9 +246,9 @@ end
 # deploying them, into a local universe, whose JLLs, with their artifacts and its registry,
 # become a depot uploaded as an artifact.  Then the JLLs are installed from that depot and
 # loaded.  These steps form the group "Package Tests".  The JLLs are registered with the
-# artifacts of the builds that the agents can load alone, selected by their hashes, so the
-# load check waits only for those builds; if there are none, e.g. for a Windows-only build,
-# there are no such steps.
+# artifacts of the builds that the check needs alone (see `load_check_extractions()` in
+# `scheduler.jl`), selected by their hashes, so it waits only for those builds; if there
+# are none, e.g. for a Windows-only build, there are no such steps.
 function bb2_load_check_steps!(group_steps, groups, build_steps)
     packagings = [(group_name, p) for (group_name, group) in groups for p in group["packagings"]]
     checked = filter(((_, p),) -> p["load_check"], packagings)

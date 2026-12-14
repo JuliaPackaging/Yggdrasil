@@ -66,7 +66,10 @@ in the trusted registration job.
   on the latest Julia release.  On `master`, the registration doesn't wait for
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
-  none, e.g. one for Windows only, gets no load-check steps at all.
+  none, e.g. one for Windows only, gets no load-check steps at all.  The checks wait
+  only for the builds of those artifacts and, of a JLL's cross-compilers for
+  different targets, only for one: the one that targets x86_64 Linux (glibc)
+  itself, if there is one.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.
