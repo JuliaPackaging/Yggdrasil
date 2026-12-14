@@ -8,7 +8,7 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "CUDNN"
-version = v"9.28.0"
+version = v"9.29.0"
 
 script = raw"""
 mkdir -p ${libdir} ${prefix}/include
@@ -62,7 +62,9 @@ products = [
     LibraryProduct(["libcudnn_ext", "cudnn_ext64_$(version.major)"], :libcudnn_ext),
 ]
 
-dependencies = [RuntimeDependency(PackageSpec(name="CUDA_Runtime_jll"))]
+# The first CUDA_Runtime_jll with `augment_dependent!`, which `CUDA.augment` hands the artifact
+# selection to. With an older one, the JLL selects no artifact.
+dependencies = [RuntimeDependency(PackageSpec(name="CUDA_Runtime_jll"); compat=CUDA.runtime_compat)]
 
 builds = []
 for cuda_version in [v"12", v"13"]
