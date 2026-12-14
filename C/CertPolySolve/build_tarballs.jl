@@ -28,6 +28,10 @@ cmake --install build
 install_license COPYING COPYING.LESSER licenses/*.txt
 """
 
+# The default macOS SDK lacks the C++20 <concepts> and <coroutine> headers.
+include("../../platforms/macos_sdks.jl")
+sources, script = require_macos_sdk("14.0", sources, script; deployment_target="10.15")
+
 platforms = supported_platforms()
 # The certified binomial bounds require 64-bit FLINT limbs.
 filter!(p -> nbits(p) == 64, platforms)
