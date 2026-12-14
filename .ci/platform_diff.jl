@@ -1,26 +1,21 @@
-# Compare the platforms that a build provides with those of the JLL's previous release.
+# Compare the platforms a build provides against its previous release, looking for breaking changes
 #
-# A recipe's diff does not show which platforms a JLL ends up supporting: the list is
-# usually computed (`supported_platforms()`, filters, expansions) and changes with
-# BinaryBuilder itself.  So compare the results instead: the platforms that this build
-# provides, as BinaryBuilder evaluated them, against those of the release that it follows,
-# the highest registered version that is not above the one being built.
+# A recipe's diff does not show which platform artifacts a JLL ends up building: the list
+# is usually computed (`supported_platforms()`, filters, expansions) and changes with
+# BinaryBuilder itself.  This allows CI to compare the results against its previously
+# registered release.
 #
-# What counts is the base platform: architecture, OS, libc and call ABI.  A base platform
-# is provided as long as any artifact is built for it.  Its other tags (`julia_version`,
-# `libgfortran_version`, `cxxstring_abi`, `mpi`, `cuda`, ...) make variants, which are
-# reported but never an error: they follow shared infrastructure, such as the Julia
-# versions that libjulia_jll supports or the libgfortran versions that BinaryBuilder
-# expands to, rather than the recipe.
+# What counts is the just base platform: architecture, OS, libc and call ABI. Any other
+# tags (`julia_version`, `libgfortran_version`, `cxxstring_abi`, `mpi`, `cuda`, ...) are
+# variants; they are logged and reported in a buildkite annotation but not an error.
 #
-# Adding a base platform is fine.  Dropping one breaks whoever uses the JLL there, so it
-# is an error unless the version being built is a breaking release with respect to the
-# previous one, by Pkg's rules: a new major version, a new minor version of v0.x, or a
-# new patch version of v0.0.x.
-#
-# This file only uses standard libraries, so that both BinaryBuilder environments and
-# `.buildkite/generator.jl` can include it.
+# Dropping a base platform breaks whoever uses the JLL there, so it is an error unless
+# the version being built is a breaking release with respect to the previous one, by
+# Pkg's rules: a new major version, a new minor version of v0.x, or a new patch version
+# of v0.0.x. Additions are simply reported (and are of course fine).
 
+# This file only uses standard libraries, so that both BinaryBuilder environments and
+# `.buildkite/generator.jl` can include it
 using Downloads, Pkg, TOML
 using Base.BinaryPlatforms
 
@@ -118,9 +113,8 @@ end
 # Whether `version` is a breaking release with respect to `previous`, by Pkg's rules: a new
 # major version, a new minor version of v0.x, or a new patch version of v0.0.x
 function is_breaking(previous::VersionNumber, version::VersionNumber)
-    return (previous.major != version.major) ||
-        (previous.major == 0 && (
-            (previous.minor != version.minor) ||
+    return previous.major != version.major ||
+        (previous.major == 0 && (previous.minor != version.minor ||
             (previous.minor == 0 && previous.patch != version.patch)))
 end
 
@@ -149,8 +143,7 @@ const PLATFORM_FILES = ("JLL.toml", "Artifacts.toml")
 
 # Those of the `PLATFORM_FILES` that the source of `release` has, parsed, by name, or
 # `nothing` if the package server doesn't have the release.  The package server is what
-# the rest of CI already depends on, and it serves the source by the hashes in the
-# registry, so nothing here depends on GitHub or on how releases are tagged there.
+# the rest of CI already depends on, and it serves the source by the hashes in the registry
 function fetch_platform_files(release; kwargs...)
     server = something(Pkg.pkg_server(), "https://pkg.julialang.org")
     return mktempdir() do dir
@@ -268,7 +261,6 @@ function log_platform_diff(project, diff; io = stderr)
     end
 end
 
-# What to tell a human about a comparison: nothing if the platforms are the same
 function platform_diff_message(project, diff)
     diff["same"] === false || return nothing
     list(platforms) = join(("`$(p)`" for p in platforms), ", ")
