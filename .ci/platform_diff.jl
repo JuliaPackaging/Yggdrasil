@@ -244,19 +244,21 @@ function platform_diff_message(project, diff)
         length(platforms) <= limit && return list(platforms)
         return "$(list(first(platforms, limit))) and $(length(platforms) - limit) more"
     end
+    count(platforms) = length(platforms) == 1 ? "1 variant" : "$(length(platforms)) variants"
     previous = diff["previous"]["tag"]
-    lines = ["**$(project)**: `$(diff["jll"])` v$(diff["version"]) does not provide the same platforms as `$(previous)`."]
+    lines = ["**$(project)**: `$(diff["jll"])` v$(diff["version"]) does not provide the same artifacts as `$(previous)`."]
     isempty(diff["removed"]) || push!(lines, "- no longer provided: $(list(diff["removed"]))")
     isempty(diff["added"]) || push!(lines, "- newly provided: $(list(diff["added"]))")
     isempty(diff["variants_removed"]) ||
-        push!(lines, "- $(length(diff["variants_removed"])) variants no longer provided, of platforms that still are: $(variants(diff["variants_removed"]))")
+        push!(lines, "- $(count(diff["variants_removed"])) no longer provided: $(variants(diff["variants_removed"]))")
     isempty(diff["variants_added"]) ||
-        push!(lines, "- $(length(diff["variants_added"])) variants newly provided, of platforms that already were: $(variants(diff["variants_added"]))")
+        push!(lines, "- $(count(diff["variants_added"])) newly provided: $(variants(diff["variants_added"]))")
     if diff["error"]
-        push!(lines, "", "Dropping platforms needs a new major version, which v$(diff["version"]) is not " *
-                         "with respect to v$(diff["previous"]["version"]).  Keep the platforms, bump the " *
-                         "major version, or put `$(PLATFORM_DIFF_COOKIE)` into the commit message " *
-                         "if they must go regardless.")
+        push!(lines, "", """
+            Dropping platforms is a breaking change, but moving from the existing \
+            v$(diff["previous"]["version"]) to v$(diff["version"]) is not a breaking release. \
+            To fix, either restore the platforms, increment the version to a breaking SemVer \
+            release, or put `$(PLATFORM_DIFF_COOKIE)` into the commit message.""")
     end
     return join(lines, "\n") * "\n\n"
 end
