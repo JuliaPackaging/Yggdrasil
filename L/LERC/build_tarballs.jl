@@ -1,21 +1,16 @@
-# Note that this script can accept some limited command-line arguments, run
-# `julia build_tarballs.jl --help` to see a usage message.
-using BinaryBuilder, Pkg
+using BinaryBuilder2
 
 name = "LERC"
-version = v"4.3.0"
+version = v"4.3.1"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/Esri/lerc", "bbd9531494ac54e49134a19acf4faab4d5cbb7cd"; tag="v$(version)"),
+    GitSource("https://github.com/Esri/lerc", "41fcb1e42c45a57316f532b9dd775454966d5e6f"; tag="v$(version)"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
-cd $WORKSPACE/srcdir/lerc
-
-# Don't use `_assert` as identifier
-sed -i -e 's/_assert/lerc_assert/g' src/LercLib/fpl_EsriHuffman.cpp src/LercLib/fpl_Lerc2Ext.cpp
+cd ${WORKSPACE}/srcdir/lerc
 
 cmake -B build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -32,11 +27,15 @@ platforms = expand_cxxstring_abis(supported_platforms())
 
 # The products that we will ensure are always built
 products = [
-    LibraryProduct("libLerc", :libLerc)
+    LibraryProduct("libLerc", :libLerc),
 ]
 
-# Dependencies that must be installed before this package can be built
-dependencies = Dependency[]
-
-# Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.6")
+build_tarballs(;
+    src_name = name,
+    src_version = version,
+    sources,
+    script,
+    platforms,
+    products,
+    julia_compat = "1.10",
+)

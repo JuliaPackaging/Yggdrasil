@@ -66,7 +66,10 @@ in the trusted registration job.
   on the latest Julia release.  On `master`, the registration doesn't wait for
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
-  none, e.g. one for Windows only, gets no load-check steps at all.
+  none, e.g. one for Windows only, gets no load-check steps at all.  The checks wait
+  only for the builds of those artifacts and, of a JLL's cross-compilers for
+  different targets, only for one: the one that targets x86_64 Linux (glibc)
+  itself, if there is one.
 * **Platform comparison:** on pull requests, for each project, the platforms that the build
   provides are compared with those of the JLL's previous release, the highest
   registered version that is not above the one being built (see

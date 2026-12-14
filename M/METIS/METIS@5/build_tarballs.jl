@@ -57,6 +57,8 @@ build_metis metis 32 32 $prefix
 build_metis metis_Int32_Real64 32 64
 build_metis metis_Int64_Real32 64 32
 build_metis metis_Int64_Real64 64 64
+
+install_license $WORKSPACE/srcdir/METIS/LICENSE.txt
 """
 
 # These are the platforms we will build for by default, unless further

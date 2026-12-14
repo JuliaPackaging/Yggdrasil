@@ -6,13 +6,13 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "GR"
-version = v"0.73.27"
+version = v"0.73.30"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/sciapp/gr.git", "85efc4994e9f96eedfda255db199d4fb9d33a418"),
+    GitSource("https://github.com/sciapp/gr.git", "8c6afd643d337c1757de9df39221c6ce83800dd7"; tag="v$(version)"),
     FileSource("https://github.com/sciapp/gr/releases/download/v$version/gr-$version.js",
-               "0b27c9e265d6cf84ad3ca299a9a1c27068074c0274fffd1a7af4997e942c4578", "gr.js"),
+               "521260bec79213c66b47bede46356d15f129482fec20fa2473f7f699085e0448", "gr.js"),
     ArchiveSource("https://github.com/roblabla/MacOSX-SDKs/releases/download/macosx14.0/MacOSX14.0.sdk.tar.xz",
                   "4a31565fd2644d1aec23da3829977f83632a20985561a2038e198681e7e7bf49")
 ]
@@ -25,7 +25,7 @@ apk del cmake
 
 update_configure_scripts
 
-make -C 3rdparty/qhull -j${nproc}
+make -C 3rdparty/libqhull_r -j${nproc}
 
 if [[ $target == *"mingw"* ]]; then
     winflags=-DCMAKE_C_FLAGS="-D_WIN32_WINNT=0x0f00"

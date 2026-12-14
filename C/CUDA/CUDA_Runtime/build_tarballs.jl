@@ -7,7 +7,7 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "CUDA_Runtime"
-version = v"0.26.1"
+version = v"0.26.2"
 
 # we ship artifacts for both GA and EA/preview toolkits; the platform augmentation only
 # ever selects the latter when the user asks for it through the "version" preference.
@@ -204,5 +204,3 @@ for (i,build) in enumerate(builds)
                    julia_compat="1.10", augment_platform_block, init_block=build.init_block,
                    lazy_artifacts=true, dont_dlopen=true)
 end
-
-# bump

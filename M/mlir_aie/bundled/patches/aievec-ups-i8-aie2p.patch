@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 13 Dec 2026 15:25:39 +0000
+Subject: [PATCH] [AIEVecToLLVM] Lower AIE2P aievec.ups of 16 x i8 with the i8
+ ups
+
+UPSOpAIE2pConversion took every 512-bit integer result with a 32-bit
+element for a ups from 16 x i16, whatever the source's element type. For
+a vector<16xi8> source, forceCastOperandsToSignature then widened the
+128-bit source to 512 bits and bitcast it to the 256-bit vector<16xi16>,
+which aie-translate rejects ("Invalid bitcast"); with a valid cast, the
+i16 ups would still have read pairs of bytes as one lane. arith.extsi from
+vector<16xi8> reaches this through convert-vector-to-aievec.
+
+Pad the source to 32 lanes, use the i8 ups (acc32.v32.I256.ups), and keep
+the low 16 lanes. The 16 x i16 and 8 x i32 cases now check the source's
+element type, so other sources fail to legalize instead.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4195
+
+ lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp  | 46 +++++++++++++++++--
+ .../AIEVecToLLVM/test-ups-aie2p.mlir          | 20 ++++++++
+ 2 files changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+index ce24bed..e734629 100644
+--- a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
++++ b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+@@ -1717,8 +1717,27 @@ public:
+                                    rewriter.getI32IntegerAttr(op.getShift()));
+ 
+       SmallVector<Value> operands({opSrcVal, shiftCst, signCst});
++      unsigned srcBitWidth =
++          fltSrcVecTy.getElementType().getIntOrFloatBitWidth();
+       if (resultVectorSize == 512) {
+-        if (resultBitWidth == 32) {
++        if (resultBitWidth == 32 && srcBitWidth == 8) {
++          // v16int8 -> v16acc32: the i8 ups takes 32 lanes, so pad the source
++          // and keep the low half of the result.
++          SmallVector<int64_t> padMask(32, -1);
++          SmallVector<int64_t> lowMask(16);
++          std::iota(padMask.begin(), padMask.begin() + 16, 0);
++          std::iota(lowMask.begin(), lowMask.end(), 0);
++          Value padded = vector::ShuffleOp::create(rewriter, loc, opSrcVal,
++                                                   opSrcVal, padMask);
++          Value wide = xllvm::Acc32V32I256UpsAIE2pIntrOp::create(
++              rewriter, loc, VectorType::get({32}, rewriter.getI32Type()),
++              forceCastOperandsToSignature(
++                  rewriter, loc, {padded, shiftCst, signCst},
++                  {VectorType::get({32}, rewriter.getI8Type()),
++                   rewriter.getI32Type(), rewriter.getI32Type()}));
++          upsIntrOp =
++              vector::ShuffleOp::create(rewriter, loc, wide, wide, lowMask);
++        } else if (resultBitWidth == 32 && srcBitWidth == 16) {
+           // v16int16 -> v16acc32
+           upsIntrOp = xllvm::Acc32V16I256UpsAIE2IntrOp::create(
+               rewriter, loc, VectorType::get({8}, rewriter.getI64Type()),
+@@ -1726,7 +1745,7 @@ public:
+                   rewriter, loc, operands,
+                   {VectorType::get({16}, rewriter.getI16Type()),
+                    rewriter.getI32Type(), rewriter.getI32Type()}));
+-        } else if (resultBitWidth == 64) {
++        } else if (resultBitWidth == 64 && srcBitWidth == 32) {
+           // v8int32 -> v8acc64
+           upsIntrOp = xllvm::Acc64V8I256UpsAIE2IntrOp::create(
+               rewriter, loc, VectorType::get({8}, rewriter.getI64Type()),
+@@ -1883,8 +1902,27 @@ public:
+                                    rewriter.getI32IntegerAttr(op.getShift()));
+ 
+       SmallVector<Value> operands({opSrcVal, shiftCst, signCst});
++      unsigned srcBitWidth =
++          fltSrcVecTy.getElementType().getIntOrFloatBitWidth();
+       if (resultVectorSize == 512) {
+-        if (resultBitWidth == 32) {
++        if (resultBitWidth == 32 && srcBitWidth == 8) {
++          // v16int8 -> v16acc32: the i8 ups takes 32 lanes, so pad the source
++          // and keep the low half of the result.
++          SmallVector<int64_t> padMask(32, -1);
++          SmallVector<int64_t> lowMask(16);
++          std::iota(padMask.begin(), padMask.begin() + 16, 0);
++          std::iota(lowMask.begin(), lowMask.end(), 0);
++          Value padded = vector::ShuffleOp::create(rewriter, loc, opSrcVal,
++                                                   opSrcVal, padMask);
++          Value wide = xllvm::Acc32V32I256UpsAIE2pIntrOp::create(
++              rewriter, loc, VectorType::get({32}, rewriter.getI32Type()),
++              forceCastOperandsToSignature(
++                  rewriter, loc, {padded, shiftCst, signCst},
++                  {VectorType::get({32}, rewriter.getI8Type()),
++                   rewriter.getI32Type(), rewriter.getI32Type()}));
++          upsIntrOp =
++              vector::ShuffleOp::create(rewriter, loc, wide, wide, lowMask);
++        } else if (resultBitWidth == 32 && srcBitWidth == 16) {
+           // v16int16 -> v16acc32
+           upsIntrOp = xllvm::Acc32V16I256UpsAIE2pIntrOp::create(
+               rewriter, loc, VectorType::get({16}, rewriter.getI32Type()),
+@@ -1892,7 +1930,7 @@ public:
+                   rewriter, loc, operands,
+                   {VectorType::get({16}, rewriter.getI16Type()),
+                    rewriter.getI32Type(), rewriter.getI32Type()}));
+-        } else if (resultBitWidth == 64) {
++        } else if (resultBitWidth == 64 && srcBitWidth == 32) {
+           // v8int32 -> v8acc64
+           upsIntrOp = xllvm::Acc64V8I256UpsAIE2pIntrOp::create(
+               rewriter, loc, VectorType::get({8}, rewriter.getI64Type()),
+diff --git a/test/Conversion/AIEVecToLLVM/test-ups-aie2p.mlir b/test/Conversion/AIEVecToLLVM/test-ups-aie2p.mlir
+index 87ae0e5..a97638a 100644
+--- a/test/Conversion/AIEVecToLLVM/test-ups-aie2p.mlir
++++ b/test/Conversion/AIEVecToLLVM/test-ups-aie2p.mlir
+@@ -74,3 +74,23 @@ func.func @v32i64_ups_v32i16(%arg0 : vector<32xi16>) {
+ // CHECK-NEXT: %[[UPS1:.*]] = "xllvm.intr.aie2p.acc64.v32.I512.ups"(
+ // CHECK-SAME: %[[ARG0]], %[[SHIFT5]], %[[SIGN1]]) : 
+ // CHECK-SAME: (vector<32xi16>, i32, i32) -> vector<32xi64>
++
++// -----
++
++// The i8 ups takes 32 lanes: 16 lanes of i8 are padded with poison, and the
++// low 16 lanes of the result are kept.
++func.func @v16i32_ups_v16i8(%arg0 : vector<16xi8>) -> vector<16xi32> {
++  %0 = aievec.ups %arg0 {shift = 0 : i8} : vector<16xi8>, vector<16xi32>
++  return %0 : vector<16xi32>
++}
++
++// CHECK-LABEL: @v16i32_ups_v16i8
++// CHECK-SAME: %[[ARG0:.*]]: vector<16xi8>
++// CHECK-NEXT: %[[SIGN:.*]] = llvm.mlir.constant(1 : i32) : i32
++// CHECK-NEXT: %[[SHIFT:.*]] = llvm.mlir.constant(0 : i32) : i32
++// CHECK-NEXT: %[[PAD:.*]] = vector.shuffle %[[ARG0]], %[[ARG0]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1] : vector<16xi8>, vector<16xi8>
++// CHECK-NEXT: %[[UPS:.*]] = "xllvm.intr.aie2p.acc32.v32.I256.ups"(
++// CHECK-SAME: %[[PAD]], %[[SHIFT]], %[[SIGN]]) :
++// CHECK-SAME: (vector<32xi8>, i32, i32) -> vector<32xi32>
++// CHECK-NEXT: %[[RES:.*]] = vector.shuffle %[[UPS]], %[[UPS]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi32>, vector<32xi32>
++// CHECK-NEXT: return %[[RES]] : vector<16xi32>

@@ -90,6 +90,7 @@ agent() = Dict(
 # peaks of concurrent jobs rarely coincide (host memory stayed near half the sum of their peaks).
 # Reserving the peak kept jobs queued on agents with hundreds of GiB free.
 const LARGE_MEMORY_PROJECTS = [
+    "A/AIE_LLVM_Toolchain",
     "A/AMDGPU_LLVM_Backend",
     "C/CUDA/CUDA_Tile",
     "C/cupynumeric",
@@ -98,14 +99,23 @@ const LARGE_MEMORY_PROJECTS = [
     "L/LLVMGPU",
     "L/libcxxwrap_julia",
     "L/libigc",
+    "L/libjulia",
     "L/libpolymake_julia",
+    "M/mlir_aie",
     "O/ONNXRuntime/ONNXRuntime_CUDA",
     "O/OpenCV/OpenCV",
     "O/OpenCV/OpenCV_CUDA",
     "V/VTK",
 ]
 
-is_large_memory(project) =
+# Single builds, as `(project, platform)`, that need more memory in projects whose other builds
+# don't. The platform is the one in the build's step label.
+const LARGE_MEMORY_BUILDS = [
+    # Links five GCC executables of riscv64 code in parallel, which takes over 16 GiB
+    ("G/GCC/GCC@14", "riscv64-linux-gnu => riscv64-linux-gnu"),
+]
+
+is_large_memory(project::AbstractString) =
     any(p -> project == p || startswith(project, p * "/"), LARGE_MEMORY_PROJECTS)
 
 large_memory_agent() = merge(agent(), Dict(
@@ -180,6 +190,10 @@ struct BB2BuildStep <: AbstractBuildStep
     build_hash::String
     dependencies::Vector{String}
 end
+
+is_large_memory(bs::AbstractBuildStep) =
+    is_large_memory(bs.project) || (bs.project, bs.platform) in LARGE_MEMORY_BUILDS
+
 step_key(bs::BB2BuildStep) = "$(safe_name(bs.project))--$(bs.build_hash[5:13])"
 universe_name(bs::BB2BuildStep) = "$(safe_name(bs.project))-$(YGGDRASIL_COMMIT)"
 
@@ -218,7 +232,7 @@ function render(bs::AbstractBuildStep)
     return Dict(
         :key => step_key(bs),
         :label => "build -- $(bs.name) -- $(bs.platform)",
-        :agents => is_large_memory(bs.project) ? large_memory_agent() : agent(),
+        :agents => is_large_memory(bs) ? large_memory_agent() : agent(),
         :plugins => build_plugins,
         :timeout_in_minutes => 300,
         :priority => IS_PR ? -2 : -1,

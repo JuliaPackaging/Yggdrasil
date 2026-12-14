@@ -10,12 +10,17 @@ function augment_platform!(platform::Platform)
     end
     BinaryPlatforms.set_compare_strategy!(platform, "cuda", cuda_comparison_strategy)
 
+    # as with "cuda", a tag that is already set is an explicit request, e.g. from
+    # BinaryBuilder selecting artifacts for a Jetson target on a non-Jetson build host.
+
     # store the fact that we're using a local CUDA toolkit, so that we can more easily
     # query it from CUDA.jl without having to parse the preference again.
-    platform["cuda_local"] = string(local_preference !== missing && local_preference)
+    if !haskey(platform, "cuda_local")
+        platform["cuda_local"] = string(local_preference !== missing && local_preference)
+    end
 
     # if we're on an arm64 platform, identify the CUDA subplatform
-    if Sys.islinux() && arch(platform) == "aarch64"
+    if !haskey(platform, "cuda_platform") && Sys.islinux() && arch(platform) == "aarch64"
         platform["cuda_platform"] = if is_tegra()
             "jetson"
         else
@@ -32,14 +37,15 @@ end
 #
 # Copies our selection into `platform`. If `artifacts_toml` has no build for it and the
 # platform's other tags, which must be set already, selects the `cuda=none` build instead.
-# A `cuda` tag that is already set is an explicit request, and is kept as is.
+# Tags that are already set are explicit requests, and are kept as is.
 import Artifacts
 
 function augment_dependent!(platform::Platform, artifacts_toml::String)
     explicit = haskey(platform, "cuda")
     if !explicit
         for tag in ("cuda", "cuda_local", "cuda_platform")
-            haskey(host_platform, tag) && (platform[tag] = host_platform[tag])
+            haskey(host_platform, tag) && !haskey(platform, tag) &&
+                (platform[tag] = host_platform[tag])
         end
     end
     BinaryPlatforms.set_compare_strategy!(platform, "cuda", dependent_comparison_strategy)

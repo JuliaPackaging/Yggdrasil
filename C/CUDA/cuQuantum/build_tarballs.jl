@@ -8,7 +8,7 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "cuQuantum"
-version_str = "26.09.0"
+version_str = "26.11.0"
 version = VersionNumber(version_str)
 
 # Bash recipe for building across all platforms
@@ -25,7 +25,9 @@ mv include/* ${prefix}/include
 augment_platform_block = CUDA.augment
 
 dependencies = [
-    RuntimeDependency(PackageSpec(name="CUDA_Runtime_jll")),
+    # The first CUDA_Runtime_jll with `augment_dependent!`, which `CUDA.augment` hands the
+    # artifact selection to. With an older one, the JLL selects no artifact.
+    RuntimeDependency(PackageSpec(name="CUDA_Runtime_jll"); compat=CUDA.runtime_compat),
     RuntimeDependency(PackageSpec(name="CUTENSOR_jll"), compat="2.8.1")
 ]
 

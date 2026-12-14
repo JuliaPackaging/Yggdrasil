@@ -1,0 +1,17 @@
+Do not mark the XDP core classes dllimport with GCC, which since GCC 11 rejects their
+defaulted destructors ("definition is marked dllimport").
+Not reported upstream (Xilinx/XDP) yet.
+
+--- a/src/runtime_src/xdp/config.h
++++ b/src/runtime_src/xdp/config.h
+@@ -25,7 +25,9 @@
+ # ifdef XDP_CORE_SOURCE
+ #  define XDP_CORE_EXPORT __declspec(dllexport)
+ # else
+-#  define XDP_CORE_EXPORT __declspec(dllimport)
++#  ifdef _MSC_VER
++#   define XDP_CORE_EXPORT __declspec(dllimport)
++#  endif
+ # endif  
+ #endif
+ 

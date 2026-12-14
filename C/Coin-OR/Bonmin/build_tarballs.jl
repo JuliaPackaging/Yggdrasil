@@ -1,4 +1,4 @@
-# Last updated: 24 September, 2025
+# Last updated: 2026-12-12
 
 include("../coin-or-common.jl")
 
@@ -50,6 +50,8 @@ rm "${includedir}/coin-or/IpoptConfig.h"
 """
 
 filter!(x -> cxxstring_abi(x) != "cxx03", platforms)
+# XML2_jll needs time64 symbols missing from the 32-bit musl sysroot.
+filter!(p -> !(libc(p) == "musl" && nbits(p) == 32), platforms)
 
 # The products that we will ensure are always built
 products = [

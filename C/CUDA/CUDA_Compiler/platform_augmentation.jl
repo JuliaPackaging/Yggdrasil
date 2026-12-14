@@ -12,10 +12,14 @@ function augment_platform!(platform::Platform)
     end
     BinaryPlatforms.set_compare_strategy!(platform, "cuda", cuda_comparison_strategy)
 
-    platform["cuda_local"] = string(local_preference !== missing && local_preference)
+    # as with "cuda", a tag that is already set is an explicit request, e.g. from
+    # BinaryBuilder selecting artifacts for a Jetson target on a non-Jetson build host.
+    if !haskey(platform, "cuda_local")
+        platform["cuda_local"] = string(local_preference !== missing && local_preference)
+    end
 
     # if we're on an arm64 platform, identify the CUDA subplatform
-    if Sys.islinux() && arch(platform) == "aarch64"
+    if !haskey(platform, "cuda_platform") && Sys.islinux() && arch(platform) == "aarch64"
         platform["cuda_platform"] = if is_tegra()
             "jetson"
         else
