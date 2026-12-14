@@ -75,5 +75,6 @@ dependencies = [
 
 # Build the tarballs, and possibly a `build.jl` as well.
 # Using GCC 6 to get a newer libc, required by OpenJpeg that is pulled in by Libtiff
+# Using GCC 11: libLerc (from LERC_jll, pulled in by Libtiff) needs libstdc++ symbols at GLIBCXX_3.4.29
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               clang_use_lld=false, julia_compat="1.10", preferred_gcc_version=v"9")
+               clang_use_lld=false, julia_compat="1.10", preferred_gcc_version=v"11")
