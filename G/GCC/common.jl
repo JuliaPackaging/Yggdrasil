@@ -244,19 +244,14 @@ done
 """
 
 """
-    gcc_script(; preamble = "", extra_conf_args = String[], languages = ["c", "c++", "fortran"])
+    gcc_script(; preamble = "", extra_conf_args = String[])
 
 The build script.  `preamble` runs before anything else (except for the MemorySanitizer
-`libstdc++` build), e.g. to set compiler flags that an older GCC needs,
-`extra_conf_args` are passed to GCC's `configure`, and `languages` are the languages
-it enables.
+`libstdc++` build), e.g. to set compiler flags that an older GCC needs, and
+`extra_conf_args` are passed to GCC's `configure`.
 """
-function gcc_script(; preamble::AbstractString = "", extra_conf_args::Vector{<:AbstractString} = String[],
-                    languages::Vector{<:AbstractString} = ["c", "c++", "fortran"])
+function gcc_script(; preamble::AbstractString = "", extra_conf_args::Vector{<:AbstractString} = String[])
     script = gcc_script_base
-    anchor = "--enable-languages=c,c++,fortran "
-    @assert occursin(anchor, script)
-    script = replace(script, anchor => string("--enable-languages=", join(languages, ","), " "); count=1)
     if !isempty(preamble)
         anchor = "\ncd \${WORKSPACE}/srcdir\n"
         @assert occursin(anchor, script)
