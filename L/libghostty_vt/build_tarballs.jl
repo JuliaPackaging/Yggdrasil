@@ -17,24 +17,29 @@ sources = [
 zig_jll_version = v"0.17.1"
 
 script = raw"""
+cd ${WORKSPACE}/srcdir/libghostty-vt-*[0-9]
+
 export PATH="${host_bindir}/zig:${PATH}"
 # Must start out empty, see PACKAGING-LIBGHOSTTY.md.
-export ZIG_GLOBAL_CACHE_DIR=${WORKSPACE}/zig-global-cache
-export ZIG_LOCAL_CACHE_DIR=${WORKSPACE}/zig-local-cache
+export ZIG_GLOBAL_CACHE_DIR=${WORKSPACE}/zig-cache
 
 # Zig links against its own bundled libc rather than the BinaryBuilder sysroot,
-# so the glibc and macOS versions have to be part of the target.
+# so the target spells out the minimum OS and glibc versions. Windows and musl
+# need none: Zig defaults to Windows 10, the oldest version Julia supports, and
+# musl is not versioned.
 cpu=baseline
 simd=true
 case "${bb_full_target}" in
     x86_64-linux-gnu*)         zig_target=x86_64-linux-gnu.2.17 ;;
     i686-linux-gnu*)           zig_target=x86-linux-gnu.2.17 ;;
-    aarch64-linux-gnu*)        zig_target=aarch64-linux-gnu.2.17 ;;
-    # The SIMD dependencies (simdutf, Highway) fail to build for some targets:
-    # libc++ header errors on ppc64le and RVV intrinsics on riscv64.
+    aarch64-linux-gnu*)        zig_target=aarch64-linux-gnu.2.19 ;;
+    # The SIMD dependencies fail to build for these two: simdutf hits libc++
+    # header errors on ppc64le and Highway's RVV intrinsics fail on riscv64.
     powerpc64le-linux-gnu*)    zig_target=powerpc64le-linux-gnu.2.17; simd=false ;;
     riscv64-linux-gnu*)        zig_target=riscv64-linux-gnu.2.35; simd=false ;;
-    armv7l-linux-gnueabihf*)   zig_target=arm-linux-gnueabihf.2.19; cpu=generic+v7a+vfp3d16 ;;
+    # Zig's 32-bit ARM baseline is ARMv7-A with NEON, which BinaryBuilder's
+    # armv7l (VFPv3 only) and armv6l (ARM1176JZF-S) do not have.
+    armv7l-linux-gnueabihf*)   zig_target=arm-linux-gnueabihf.2.19; cpu=baseline-neon ;;
     armv6l-linux-gnueabihf*)   zig_target=arm-linux-gnueabihf.2.19; cpu=arm1176jzf_s ;;
     x86_64-linux-musl*)        zig_target=x86_64-linux-musl ;;
     i686-linux-musl*)          zig_target=x86-linux-musl ;;
@@ -43,26 +48,29 @@ case "${bb_full_target}" in
     aarch64-apple-darwin*)     zig_target=aarch64-macos.11.0 ;;
     x86_64-w64-mingw32*)       zig_target=x86_64-windows-gnu ;;
     i686-w64-mingw32*)         zig_target=x86-windows-gnu ;;
-    x86_64-unknown-freebsd*)   zig_target=x86_64-freebsd ;;
-    aarch64-unknown-freebsd*)  zig_target=aarch64-freebsd ;;
+    x86_64-unknown-freebsd*)   zig_target=x86_64-freebsd.13.2 ;;
+    aarch64-unknown-freebsd*)  zig_target=aarch64-freebsd.13.2 ;;
     *) echo "Unsupported target: ${bb_full_target}" >&2; exit 1 ;;
 esac
 
-cd ${WORKSPACE}/srcdir/libghostty-vt-*-deps
-deps_dir=$(pwd)
-cd ${WORKSPACE}/srcdir/libghostty-vt-[0-9]*[0-9]
-
 zig build \
     --prefix ${prefix} \
-    --system ${deps_dir} \
+    --system ../libghostty-vt-*-deps \
     -Dtarget=${zig_target} \
     -Dcpu=${cpu} \
     -Dsimd=${simd} \
     -Doptimize=ReleaseFast \
     -Dstrip=true
 
-rm -f ${libdir}/*.a ${prefix}/lib/*.a ${prefix}/lib/pkgconfig/libghostty-vt-static.pc
+# The licenses of the third-party code, see "Third-Party Code" in
+# PACKAGING-LIBGHOSTTY.md. simdutf is vendored, the rest are Zig packages.
 install_license LICENSE
+licenses=${prefix}/share/licenses/${SRC_NAME}
+install -Dvm 644 -t ${licenses}/simdutf pkg/simdutf/vendor/LICENSE*
+awk -F'"' '/"name"/ {name=$4} /"hash"/ {print name, $4}' deps/libghostty-vt-third-party.json |
+while read dep hash; do
+    install -Dvm 644 -t ${licenses}/${dep} ../libghostty-vt-*-deps/${hash}/LICENSE*
+done
 """
 
 # Zig 0.17.1's standard library does not compile for 32-bit ARM musl
