@@ -14,12 +14,13 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "CUDA_Driver"
 cuda_version = v"13.5.0"
-driver_version = "620.70.06"
+driver_version = "620.70.10"
 
 # the JLL version tracks `cuda_version`, but can diverge in the patch digit when the
 # wrapper code changes in ways consumers need to express compat bounds against (Julia
-# package resolution cannot distinguish build numbers).
-version = v"13.5.0"
+# package resolution cannot distinguish build numbers). 13.5.1: the newer 620.70.10
+# compat driver, which NVIDIA only publishes as a datacenter driver redist.
+version = v"13.5.1"
 
 # the Tegra compat drivers to ship, per kernel-mode driver generation (the `tegra`
 # platform tag; see tegra_detection.jl). NVIDIA built L4T compat UMDs against the r35
