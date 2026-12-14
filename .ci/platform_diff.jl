@@ -15,10 +15,8 @@
 #
 # Adding a base platform is fine.  Dropping one breaks whoever uses the JLL there, so it
 # is an error unless the version being built is a breaking release with respect to the
-# previous one: a new major version, or any v0.x version, which promises no stability.
-# This is simpler than Pkg's rules for v0.x (a new minor version, or a new patch version
-# of v0.0.x), which version numbers here don't follow: BinaryBuilder2 uses the patch
-# version to count builds.
+# previous one, by Pkg's rules: a new major version, a new minor version of v0.x, or a
+# new patch version of v0.0.x.
 #
 # This file only uses standard libraries, so that both BinaryBuilder environments and
 # `.buildkite/generator.jl` can include it.
@@ -114,10 +112,16 @@ function previous_version(versions, version::VersionNumber)
     return isempty(candidates) ? nothing : maximum(candidates)
 end
 
-# Whether `version` may drop platforms that `previous` had: a new major version, or any
-# v0.x version
-is_breaking(previous::VersionNumber, version::VersionNumber) =
-    version.major == 0 || previous.major != version.major
+# Whether `version` is a breaking release with respect to `previous`, by Pkg's rules: the
+# leftmost nonzero component of `version` (of major, minor and patch) differs, or a
+# component before it
+function is_breaking(previous::VersionNumber, version::VersionNumber)
+    previous.major == version.major || return true
+    version.major == 0 || return false
+    previous.minor == version.minor || return true
+    version.minor == 0 || return false
+    return previous.patch != version.patch
+end
 
 # The TOML file at `url`, or `nothing` if there is no such file.  Any other failure throws,
 # so that a release is never compared by the wrong file, and the time limit keeps an
