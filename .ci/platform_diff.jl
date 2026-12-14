@@ -180,7 +180,6 @@ Compare `platforms`, the triplets that a build of version `version` of the JLL `
 provides, with the platforms of its previous release.  Returns a `Dict` with
 
 * `jll` and `version`: what is being built
-* `platforms`: the platforms it provides
 * `previous`: the `version`, `tag` and `source` (the file that lists the platforms) of the
   release it was compared with, or `nothing` if there was no comparison
 * `added`, `removed`: the base platforms (architecture, OS, libc, call ABI) that only this
@@ -198,7 +197,6 @@ function platform_diff(name, version::VersionNumber, platforms;
     built = unique(p -> p.key, ComparedPlatform.(platforms))
     result = Dict{String,Any}(
         "jll" => "$(name)_jll", "version" => string(version),
-        "platforms" => sort!([p.name for p in built]),
         "previous" => nothing, "added" => String[], "removed" => String[],
         "variants_added" => String[], "variants_removed" => String[],
         "same" => nothing, "breaking" => nothing, "error" => false, "reason" => "",
@@ -242,7 +240,7 @@ function try_platform_diff(name, version, platforms; kwargs...)
     catch err
         @error "Could not compare the platforms of $(name)" exception=(err, catch_backtrace())
         Dict{String,Any}(
-            "jll" => "$(name)_jll", "version" => string(version), "platforms" => sort(String.(platforms)),
+            "jll" => "$(name)_jll", "version" => string(version),
             "previous" => nothing, "added" => String[], "removed" => String[],
             "variants_added" => String[], "variants_removed" => String[], "same" => nothing,
             "breaking" => nothing, "error" => false,
@@ -251,24 +249,30 @@ function try_platform_diff(name, version, platforms; kwargs...)
     end
 end
 
-# A minimal JSON writer, for the values above
-to_json(::Nothing) = "null"
-to_json(x::Bool) = string(x)
-to_json(x::AbstractString) = "\"" * escape_string(replace(x, r"[^\x20-\x7e]" => "?"), '"') * "\""
-to_json(x::AbstractVector) = "[" * join(to_json.(x), ", ") * "]"
-to_json(x::AbstractDict) =
-    "{" * join(["$(to_json(k)): $(to_json(x[k]))" for k in sort!(collect(keys(x)))], ", ") * "}"
-
-# Write the comparisons for the JLLs of `project` to `path`
-function write_platform_diff(path, project, diffs)
-    write(path, to_json(Dict{String,Any}("project" => project, "jlls" => diffs)), "\n")
+# Log a comparison in full; `platform_diff_message()` shortens the variants.  This goes to
+# `stderr`, as `.ci/bb1_project/platform_diff.jl` prints the message to `stdout`.
+function log_platform_diff(project, diff; io = stderr)
+    jll = "$(project): `$(diff["jll"])` v$(diff["version"])"
+    previous = diff["previous"]
+    if previous === nothing
+        println(io, "$(jll): platforms not compared: $(diff["reason"])")
+        return
+    end
+    println(io, "$(jll): platforms compared with the $(previous["source"]) of `$(previous["tag"])`",
+            diff["same"] ? ": the same" : "")
+    for (key, title) in (("removed", "platforms no longer provided"), ("added", "platforms newly provided"),
+                         ("variants_removed", "variants no longer provided"), ("variants_added", "variants newly provided"))
+        isempty(diff[key]) && continue
+        println(io, "  $(title) ($(length(diff[key]))):")
+        foreach(p -> println(io, "    ", p), diff[key])
+    end
 end
 
 # What to tell a human about a comparison: nothing if the platforms are the same
 function platform_diff_message(project, diff)
     diff["same"] === false || return nothing
     list(platforms) = join(("`$(p)`" for p in platforms), ", ")
-    # Variants are many, and all of them are in the uploaded file
+    # Variants are many, and all of them are in the log, see `log_platform_diff()`
     function variants(platforms; limit = 6)
         length(platforms) <= limit && return list(platforms)
         return "$(list(first(platforms, limit))) and $(length(platforms) - limit) more"

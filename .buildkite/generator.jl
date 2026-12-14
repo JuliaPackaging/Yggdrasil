@@ -88,7 +88,7 @@ function bb1_build_steps!(group_steps, project)
         platforms_path = "$(YGGDRASIL_BASE)/$(project_basename).platforms.list"
         julia(`$(bb1_julia_project)/generate_platforms.jl "$(json_path)" $(platforms_path)`)
 
-        IS_PR && bb1_platform_diff(project, project_basename, json_path)
+        IS_PR && bb1_platform_diff(project, json_path)
 
         if project in REUSE_TARBALLS && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
             println("[$(project)] Determining which tarballs can be reused...")
@@ -138,16 +138,15 @@ function bb1_build_steps!(group_steps, project)
 end
 
 # On pull requests, compare the platforms that `project` provides with those of the previous release of its
-# JLL (see `.ci/platform_diff.jl`), into `<project>.platform-diff.json`, which the launcher
-# uploads.  A difference is annotated on the build.  Platforms that a release which is not
+# JLL (see `.ci/platform_diff.jl`).  The comparison is logged in full, and a difference is
+# annotated on the build.  Platforms that a release which is not
 # breaking drops are an error: the builds are still launched, but this job fails in the
 # end, see `PLATFORM_ERRORS`.  A failure to compare is not an error.
 const PLATFORM_ERRORS = String[]
-function bb1_platform_diff(project, project_basename, json_path)
-    diff_path = "$(YGGDRASIL_BASE)/$(project_basename).platform-diff.json"
+function bb1_platform_diff(project, json_path)
     try
         io = IOBuffer()
-        julia(`$(bb1_julia_project)/platform_diff.jl $(project) $(json_path) $(diff_path)`; stdout=io)
+        julia(`$(bb1_julia_project)/platform_diff.jl $(project) $(json_path)`; stdout=io)
         style, message = split(String(take!(io)) * "\n", "\n"; limit=2)
         isempty(strip(message)) || annotate(message; style, context="platforms")
         style == "error" && push!(PLATFORM_ERRORS, project)
@@ -157,27 +156,15 @@ function bb1_platform_diff(project, project_basename, json_path)
 end
 
 # The same for the packages of BinaryBuilder2 projects, from the platforms that
-# `scheduler.jl` reports for them.  The step that schedules these projects may not be the
-# launcher, so the files are uploaded here.
+# `scheduler.jl` reports for them
 function bb2_platform_diff(groups)
     try
-        mktempdir() do dir
-            for project in sort!(collect(keys(groups)))
-                packagings = groups[project]["packagings"]
-                isempty(packagings) && continue
-                diffs = [try_platform_diff(p["name"], p["version"], p["platforms"]) for p in packagings]
-                diff_path = joinpath(dir, "$(basename(project)).platform-diff.json")
-                write_platform_diff(diff_path, project, diffs)
-                DEBUG && print(read(diff_path, String))
-                for diff in diffs
-                    message = platform_diff_message(project, diff)
-                    message === nothing || annotate(message; style=platform_diff_style(diff), context="platforms")
-                    diff["error"] && push!(PLATFORM_ERRORS, project)
-                end
-            end
-            if !DEBUG && !isempty(readdir(dir))
-                run(Cmd(`buildkite-agent artifact upload "*.platform-diff.json"`; dir))
-            end
+        for project in sort!(collect(keys(groups))), p in groups[project]["packagings"]
+            diff = try_platform_diff(p["name"], p["version"], p["platforms"])
+            log_platform_diff(project, diff)
+            message = platform_diff_message(project, diff)
+            message === nothing || annotate(message; style=platform_diff_style(diff), context="platforms")
+            diff["error"] && push!(PLATFORM_ERRORS, project)
         end
     catch err
         @error("Could not compare the platforms with the previous releases", err)

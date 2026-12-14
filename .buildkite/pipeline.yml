@@ -20,7 +20,6 @@ steps:
       - "*.meta.json"
       - "*.platforms.list"
       - "*.reuse.json"
-      - "*.platform-diff.json"
     agents:
       queue: "yggdrasil"
       arch:  "x86_64"

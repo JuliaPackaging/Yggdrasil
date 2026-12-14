@@ -78,32 +78,23 @@ in the trusted registration job.
   `meta.json` of a BinaryBuilder project, the packaged extractions that
   `scheduler.jl` reports for a BinaryBuilder2 one.  What the release provides
   comes from its `JLL.toml`, or from its `Artifacts.toml` if BinaryBuilder
-  built it, in its source on the package server; OS versions, also those of a cross-platform artifact's target, are ignored, as only BinaryBuilder2 records them, and a build for `any` platform drops none.  The
-  result is uploaded as the artifact `<project>.platform-diff.json`, e.g.
+  built it, in its source on the package server; OS versions, also those of a cross-platform artifact's target, are ignored, as only BinaryBuilder2 records them, and a build for `any` platform drops none.
 
-  ```json
-  {"project": "A/Avro", "jlls": [{"jll": "Avro_jll", "version": "1.11.5",
-    "previous": {"version": "1.11.3+0", "tag": "Avro-v1.11.3+0", "source": "Artifacts.toml"},
-    "platforms": ["aarch64-apple-darwin", "..."], "added": ["aarch64-unknown-freebsd"],
-    "removed": [], "variants_added": [], "variants_removed": [],
-    "same": false, "breaking": false, "error": false, "reason": ""}]}
-  ```
+  What counts is the base platform: architecture, OS, libc and call ABI.  A
+  base platform is provided as long as any artifact is built for it.  Its other
+  tags (`julia_version`, `libgfortran_version`, `cxxstring_abi`, `mpi`, ...)
+  make variants; those that come or go on a base platform that stays are
+  reported but never an error, as they follow shared infrastructure rather than
+  the recipe.
 
-  `added` and `removed` list base platforms: architecture, OS, libc and call
-  ABI.  A base platform is provided as long as any artifact is built for it.
-  Its other tags (`julia_version`, `libgfortran_version`, `cxxstring_abi`,
-  `mpi`, ...) make variants; those that come or go on a base platform that
-  stays are listed in `variants_added` and `variants_removed`, and are never an
-  error, as they follow shared infrastructure rather than the recipe.
-
-  `previous` and `same` are `null`, and `reason` says why, when there is
-  nothing to compare with, e.g. for a new JLL.  A difference is also annotated
-  on the build.  Adding a base platform is fine.  Dropping one is an error (`"error":
-  true`), unless the release is breaking with respect to the previous one
-  (`"breaking": true`, by Pkg's rules: a new major version, a new minor version of v0.x, or a new patch version of v0.0.x): the builds are launched all the same, but the
-  job that launched them fails.  `[drop platforms]` in the message of the pull
-  request's last commit allows it regardless.  Builds of `master` don't compare
-  anything.
+  The comparison is logged in full by the job that launches the builds, also
+  when there is nothing to compare with, e.g. for a new JLL, and a difference is
+  annotated on the build.  Adding a base platform is fine.  Dropping one is an
+  error, unless the release is breaking with respect to the previous one, by
+  Pkg's rules (a new major version, a new minor version of v0.x, or a new patch
+  version of v0.0.x): the builds are launched all the same, but the job that
+  launched them fails.  `[drop platforms]` in the message of the pull request's
+  last commit allows it regardless.  Builds of `master` don't compare anything.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.
