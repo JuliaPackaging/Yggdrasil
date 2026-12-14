@@ -19,6 +19,9 @@ if [[ ${target} == *mingw* ]]; then
     nm -g --defined-only "${prefix}/lib/libflint.dll.a" | awk '$2 == "T" {print $3}' >> flint.def
     dlltool -d flint.def -D libflint.dll -l libflint.dll.a
     args+=("-DFLINT_LIBRARY=${PWD}/libflint.dll.a")
+elif [[ ${target} == x86_64-apple-darwin* ]]; then
+    # __builtin_cpu_supports needs __cpu_model for AVX2/FMA dispatch on Intel Macs.
+    args+=("-DCMAKE_SHARED_LINKER_FLAGS=-L${libdir}/darwin -lclang_rt.osx")
 fi
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="${CMAKE_TARGET_TOOLCHAIN}" \
     -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_BUILD_TYPE=Release \
@@ -44,6 +47,7 @@ dependencies = [
     Dependency("FLINT_jll"; compat="~301.600.0"),
     Dependency("GMP_jll"; compat="6.2.1"),
     Dependency("MPFR_jll"; compat="4.1.1"),
+    BuildDependency("LLVMCompilerRT_jll"; platforms=[Platform("x86_64", "macos")]),
 ]
 
 # C++20 coroutines, std::span and <bit>. The exported library uses a C ABI.
