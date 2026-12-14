@@ -91,25 +91,28 @@ end
 jll_toml_platforms(jll_toml::AbstractDict) =
     [ComparedPlatform(build["platform"]) for build in get(jll_toml, "builds", [])]
 
-function registered_versions(jll)
-    versions = VersionNumber[]
+# The registered releases of `jll` that are not yanked, each with the `uuid` and the `tree`
+# hash that identify its source on a package server
+function registered_releases(jll)
+    releases = NamedTuple[]
     for reg in Pkg.Registry.reachable_registries()
         for uuid in Pkg.Registry.uuids_from_name(reg, jll)
             pkg = reg[uuid]
             # The registry became an argument in Julia v1.13
             info = hasmethod(Pkg.Registry.registry_info, Tuple{typeof(reg),typeof(pkg)}) ?
                    Pkg.Registry.registry_info(reg, pkg) : Pkg.Registry.registry_info(pkg)
-            append!(versions, [v for (v, vinfo) in info.version_info if !vinfo.yanked])
+            append!(releases, [(; version, uuid, tree = vinfo.git_tree_sha1)
+                               for (version, vinfo) in info.version_info if !vinfo.yanked])
         end
     end
-    return versions
+    return releases
 end
 
 # The release that `version` follows: the highest registered one that is not above it,
 # whatever its build number.  A rebuild of a registered version follows that version.
-function previous_version(versions, version::VersionNumber)
-    candidates = filter(v -> Base.thispatch(v) <= Base.thispatch(version), versions)
-    return isempty(candidates) ? nothing : maximum(candidates)
+function previous_release(releases, version::VersionNumber)
+    candidates = filter(r -> Base.thispatch(r.version) <= Base.thispatch(version), releases)
+    return isempty(candidates) ? nothing : argmax(r -> r.version, candidates)
 end
 
 # Whether `version` is a breaking release with respect to `previous`, by Pkg's rules: the
@@ -123,34 +126,57 @@ function is_breaking(previous::VersionNumber, version::VersionNumber)
     return previous.patch != version.patch
 end
 
-# The TOML file at `url`, or `nothing` if there is no such file.  Any other failure throws,
-# so that a release is never compared by the wrong file, and the time limit keeps an
-# unresponsive server from holding up the builds, which are launched after the comparison.
-function fetch_toml(url; timeout = 30)
-    io = IOBuffer()
-    response = Downloads.request(url; output = io, timeout, throw = false)
-    response isa Downloads.Response || throw(response)
-    response.status == 404 && return nothing
-    response.status == 200 || error("HTTP status $(response.status) for $(url)")
-    return TOML.parse(String(take!(io)))
+# Download `url` to `path`; `false` if there is no such file (HTTP status 404).  A failure
+# that may pass (no response, status 429 or 5xx) is retried; any other failure, or one
+# that remains, throws.  The time limit keeps an unresponsive server from holding up the
+# builds, which are launched after the comparison.
+function download_file(url, path; timeout = 30, retries = 2, delay = 2)
+    for attempt in 0:retries
+        attempt > 0 && sleep(delay * attempt)
+        response = Downloads.request(url; output = path, timeout, throw = false)
+        if response isa Downloads.Response
+            response.status == 404 && return false
+            response.status == 200 && return true
+            transient = response.status == 429 || response.status >= 500
+            (transient && attempt < retries) || error("HTTP status $(response.status) for $(url)")
+        else
+            attempt < retries || throw(response)
+        end
+        @warn "Retrying $(url)" attempt = attempt + 1 response
+    end
 end
 
-# The platforms of release `version` of `name`, and the file that lists them.  `fetch`
-# returns the parsed file at a URL, or `nothing` if it doesn't exist.
+# The files that list the platforms of a JLL
+const PLATFORM_FILES = ("JLL.toml", "Artifacts.toml")
+
+# Those of the `PLATFORM_FILES` that the source of `release` has, parsed, by name, or
+# `nothing` if the package server doesn't have the release.  The package server is what
+# the rest of CI already depends on, and it serves the source by the hashes in the
+# registry, so nothing here depends on GitHub or on how releases are tagged there.
+function fetch_platform_files(release; kwargs...)
+    server = something(Pkg.pkg_server(), "https://pkg.julialang.org")
+    return mktempdir() do dir
+        tarball, source = joinpath(dir, "source.tar.gz"), joinpath(dir, "source")
+        download_file("$(server)/package/$(release.uuid)/$(release.tree)", tarball; kwargs...) || return nothing
+        Pkg.PlatformEngines.unpack(tarball, source)
+        Dict{String,Any}(file => TOML.parsefile(joinpath(source, file))
+                         for file in PLATFORM_FILES if isfile(joinpath(source, file)))
+    end
+end
+
+# The platforms of `release` of the JLL `name`, and the file that lists them.  `fetch`
+# returns the parsed `PLATFORM_FILES` of a release, or `nothing` if it can't be found.
 # BinaryBuilder2's JLLs list all sorts of artifacts in their `Artifacts.toml`, but have a
 # `JLL.toml` with one build per platform.
-function released_platforms(name, version; fetch = fetch_toml)
-    tag = "$(name)-v$(version)"
-    raw = "https://raw.githubusercontent.com/JuliaBinaryWrappers/$(name)_jll.jl/$(replace(tag, "+" => "%2B"))"
-    jll_toml = fetch("$(raw)/JLL.toml")
-    jll_toml === nothing || return jll_toml_platforms(jll_toml), "JLL.toml"
-    artifacts = fetch("$(raw)/Artifacts.toml")
-    artifacts === nothing || return artifacts_toml_platforms(artifacts, name), "Artifacts.toml"
+function released_platforms(name, release; fetch = fetch_platform_files)
+    files = something(fetch(release), Dict{String,Any}())
+    haskey(files, "JLL.toml") && return jll_toml_platforms(files["JLL.toml"]), "JLL.toml"
+    haskey(files, "Artifacts.toml") && return artifacts_toml_platforms(files["Artifacts.toml"], name), "Artifacts.toml"
     return nothing, nothing
 end
 
 """
-    platform_diff(name, version, platforms; versions, fetch)
+    platform_diff(name, version, platforms; releases, fetch)
 
 Compare `platforms`, the triplets that a build of version `version` of the JLL `name`
 provides, with the platforms of its previous release.  Returns a `Dict` with
@@ -170,7 +196,7 @@ provides, with the platforms of its previous release.  Returns a `Dict` with
 * `reason`: why there was no comparison, otherwise empty
 """
 function platform_diff(name, version::VersionNumber, platforms;
-                       versions = registered_versions("$(name)_jll"), fetch = fetch_toml)
+                       releases = registered_releases("$(name)_jll"), fetch = fetch_platform_files)
     built = unique(p -> p.key, ComparedPlatform.(platforms))
     result = Dict{String,Any}(
         "jll" => "$(name)_jll", "version" => string(version),
@@ -179,13 +205,14 @@ function platform_diff(name, version::VersionNumber, platforms;
         "variants_added" => String[], "variants_removed" => String[],
         "same" => nothing, "breaking" => nothing, "error" => false, "reason" => "",
     )
-    previous = previous_version(versions, version)
-    if previous === nothing
-        result["reason"] = isempty(versions) ? "$(name)_jll has not been registered yet" :
+    release = previous_release(releases, version)
+    if release === nothing
+        result["reason"] = isempty(releases) ? "$(name)_jll has not been registered yet" :
                            "$(name)_jll has no registered version up to $(version)"
         return result
     end
-    released, source = released_platforms(name, previous; fetch)
+    previous = release.version
+    released, source = released_platforms(name, release; fetch)
     if released === nothing || isempty(released)
         result["reason"] = "cannot read the platforms of $(name)-v$(previous)"
         return result
