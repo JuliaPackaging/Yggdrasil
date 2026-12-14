@@ -25,7 +25,7 @@ version = "1.11.0"
 
 [[deps.BinaryBuilder2]]
 deps = ["Artifacts", "BinaryBuilderAuditor", "BinaryBuilderGitUtils", "BinaryBuilderPlatformExtensions", "BinaryBuilderProducts", "BinaryBuilderSources", "BinaryBuilderToolchains", "Ccache_jll", "ChromeTracing", "Dates", "Downloads", "FileWatching", "Git", "HistoricalStdlibVersions", "Infiltrator", "JLLGenerator", "JLLPrefixes", "KeywordArgumentExtraction", "LazyJLLWrappers", "Libdl", "LocalRegistry", "Logging", "LoggingExtras", "MultiHashParsing", "ObjectFile", "OrderedCollections", "OutputCollectors", "Pkg", "PrecompileTools", "Preferences", "Random", "Reexport", "RegistryTools", "SHA", "Sandbox", "Scratch", "ScratchSpaceGarbageCollector", "StructEquality", "StyledStrings", "TOML", "Test", "TimerOutputs", "TreeArchival", "gh_cli_jll"]
-git-tree-sha1 = "4d9e4b3dfa6fd3126e30a57bca45cb3c599e551a"
+git-tree-sha1 = "a6c959af5bae1aa0e78e0a82fc4fe6d1d1ca28e7"
 repo-rev = "main"
 repo-url = "https://github.com/JuliaPackaging/BinaryBuilder2.jl.git"
 uuid = "12aac903-9f7c-5d81-afc2-d9565ea332af"
@@ -33,7 +33,7 @@ version = "1.4.6"
 
 [[deps.BinaryBuilderAuditor]]
 deps = ["BinaryBuilderPlatformExtensions", "BinaryBuilderProducts", "BinaryBuilderSources", "BinaryBuilderToolchains", "JLLGenerator", "Libdl", "ObjectFile", "Pkg", "PrecompileTools", "StyledStrings"]
-git-tree-sha1 = "ebe9c3537f230f56c787fc22c7981d88b9932039"
+git-tree-sha1 = "569f39ab1b4db88cef22ea426d814cb6c4452a20"
 repo-rev = "main"
 repo-subdir = "BinaryBuilderAuditor.jl"
 repo-url = "https://github.com/JuliaPackaging/BinaryBuilder2.jl.git"
@@ -60,7 +60,7 @@ version = "0.2.2"
 
 [[deps.BinaryBuilderProducts]]
 deps = ["BinaryBuilderSources", "JLLGenerator", "KeywordArgumentExtraction", "Libdl"]
-git-tree-sha1 = "e1d41275b91e2260eeb8ed0e2cf18310b62e4498"
+git-tree-sha1 = "9d3f130f42567424bbdd77f188fc5cda1dd0d705"
 repo-rev = "main"
 repo-subdir = "BinaryBuilderProducts.jl"
 repo-url = "https://github.com/JuliaPackaging/BinaryBuilder2.jl.git"
@@ -69,7 +69,7 @@ version = "0.4.0"
 
 [[deps.BinaryBuilderSources]]
 deps = ["BinaryBuilderGitUtils", "Downloads", "FileWatching", "Git", "HistoricalStdlibVersions", "JLLPrefixes", "MultiHashParsing", "Pkg", "Random", "SHA", "Scratch", "TOML", "TimerOutputs", "TreeArchival"]
-git-tree-sha1 = "98a479e95535f47588369cdc02dc378791820f87"
+git-tree-sha1 = "ffa962d1e1f9781df02c7cf08a3aff020e78b2be"
 repo-rev = "main"
 repo-subdir = "BinaryBuilderSources.jl"
 repo-url = "https://github.com/JuliaPackaging/BinaryBuilder2.jl.git"
@@ -78,7 +78,7 @@ version = "0.3.7"
 
 [[deps.BinaryBuilderToolchains]]
 deps = ["Artifacts", "BinaryBuilderPlatformExtensions", "BinaryBuilderSources", "HistoricalStdlibVersions", "JLLPrefixes", "LazyJLLWrappers", "NetworkOptions", "Pkg", "PrecompileTools", "Reexport", "SHA", "Sandbox", "Scratch", "TreeArchival"]
-git-tree-sha1 = "e3373c76adf77242269a2274ed75e9d1cbcd72c9"
+git-tree-sha1 = "6e929a14579df46535777c60ca8928aedc6c5a17"
 repo-rev = "main"
 repo-subdir = "BinaryBuilderToolchains.jl"
 repo-url = "https://github.com/JuliaPackaging/BinaryBuilder2.jl.git"
