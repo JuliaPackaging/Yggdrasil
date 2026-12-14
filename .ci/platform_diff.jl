@@ -115,15 +115,13 @@ function previous_release(releases, version::VersionNumber)
     return isempty(candidates) ? nothing : argmax(r -> r.version, candidates)
 end
 
-# Whether `version` is a breaking release with respect to `previous`, by Pkg's rules: the
-# leftmost nonzero component of `version` (of major, minor and patch) differs, or a
-# component before it
+# Whether `version` is a breaking release with respect to `previous`, by Pkg's rules: a new
+# major version, a new minor version of v0.x, or a new patch version of v0.0.x
 function is_breaking(previous::VersionNumber, version::VersionNumber)
-    previous.major == version.major || return true
-    version.major == 0 || return false
-    previous.minor == version.minor || return true
-    version.minor == 0 || return false
-    return previous.patch != version.patch
+    return (previous.major != version.major) ||
+        (previous.major == 0 && (
+            (previous.minor != version.minor) ||
+            (previous.minor == 0 && previous.patch != version.patch)))
 end
 
 # Download `url` to `path`; `false` if there is no such file (HTTP status 404).  A failure
