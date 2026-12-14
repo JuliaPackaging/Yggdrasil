@@ -14,12 +14,12 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 filter!(v -> v"1.13" <= v < v"1.15", julia_versions)
 
 name = "jlamrex"
-version = v"0.1.0"
+version = v"0.1.1"
 
 sources = [
     GitSource(
         "https://github.com/henry2004y/jlamrex.git",
-        "2717b3823ea8bfe99753dbe28671cf85a833ec0a";
+        "4d27e142fd180c8af78d907c62c01cef94e58121";
         tag = "v$(version)",
     ),
 ]
@@ -63,7 +63,7 @@ else
     if [[ "${bb_full_target}" == *-mpi+mpiabi* ]]; then
         CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmpi_abi")
     elif [[ "${target}" == *-mingw* ]]; then
-        CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmsmpi")
+        CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="${prefix}/lib/msmpi64.lib")
     else
         CMAKE_EXTRA_FLAGS+=(-DJLAMREX_MPI_LIBRARIES="-lmpi")
     fi
@@ -95,8 +95,6 @@ products = [
 cpu_platforms = vcat(libjulia_platforms.(julia_versions)...)
 # AMReX does not support musl (requires the GNU `fegetexcept` API).
 filter!(p -> libc(p) != "musl", cpu_platforms)
-# jlamrex v0.1.0 uses POSIX `sigaction`/`SIGBUS` in init/finalize (no Windows support yet).
-filter!(p -> !Sys.iswindows(p), cpu_platforms)
 # Restrict to 64-bit platforms (jlamrex C-ABI casts pointers via `uint64_t` and targets 64-bit HPC).
 filter!(p -> nbits(p) == 64, cpu_platforms)
 cpu_platforms = expand_cxxstring_abis(cpu_platforms)
@@ -139,7 +137,7 @@ dependencies = [
     BuildDependency(PackageSpec(; name = "libjulia_jll", version = "1.11.6")),
     Dependency("libcxxwrap_julia_jll"; compat = "0.14.14"),
     Dependency("AMReX_jll"; compat = "26.12"),
-    Dependency("HDF5_jll"; compat = "2.3.0"),
+    Dependency("HDF5_jll"; compat = "2.3.0", platforms = filter(!Sys.iswindows, all_platforms)),
     Dependency(
         PackageSpec(; name = "CompilerSupportLibraries_jll", uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae");
         platforms = filter(!Sys.isbsd, all_platforms),
