@@ -1,7 +1,7 @@
 using BinaryBuilder
 
 name = "TetGen"
-version = v"1.6.1"
+version = v"1.6.2"
 
 #
 # Artifact builder for TetGen (c) Hang Si, see project home page https://tetgen.org
@@ -10,9 +10,11 @@ version = v"1.6.1"
 # TetGen source is C++ code, interfacing to Julia works via C wrapper by Simon Danisch
 # in the cwrapper subdirectory.
 #
-
 sources = [
-    GitSource("https://codeberg.org/TetGen/TetGen","205515773c72c0f2d0d8a16db200a32d748345eb"),
+    GitSource("https://codeberg.org/TetGen/TetGen",
+              "9f8ea58e7521f739df2fcaa5bcbe5c9b4c29b0c0",
+              tag="v1.6.2"
+              ),
     DirectorySource("cwrapper", target="cwrapper"),
 ]
 
