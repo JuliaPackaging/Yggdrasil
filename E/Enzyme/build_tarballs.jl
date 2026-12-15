@@ -14,14 +14,14 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 name = "Enzyme"
 repo = "https://github.com/EnzymeAD/Enzyme.git"
 
-auto_version = "refs/tags/v0.0.315"
+auto_version = "refs/tags/v0.0.316"
 version = VersionNumber(split(auto_version, "/")[end])
 
 llvm_versions = [v"15.0.7", v"16.0.6", v"18.1.7", v"20.1.8", v"23.1.4"]
 
 # Collection of sources required to build attr
 sources = [
-    GitSource(repo, "b5dbeedad7043c02ef6a13fcd741ffc8644e8587"),
+    GitSource(repo, "d57404445aa2c1c3d962ecb3f10a106836a396b4"),
 ]
 
 # These are the platforms we will build for by default, unless further
