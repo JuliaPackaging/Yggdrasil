@@ -113,6 +113,7 @@ const LARGE_MEMORY_PROJECTS = [
 const LARGE_MEMORY_BUILDS = [
     # Links five GCC executables of riscv64 code in parallel, which takes over 16 GiB
     ("G/GCC/GCC@14", "riscv64-linux-gnu => riscv64-linux-gnu"),
+    ("G/GCC/GCC@15", "riscv64-linux-gnu => riscv64-linux-gnu"),
 ]
 
 is_large_memory(project::AbstractString) =

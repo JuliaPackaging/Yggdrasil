@@ -1,0 +1,24 @@
+driver-aarch64: Fix `aarch64-linux => aarch64-apple` cross compile
+
+The Darwin branch of the driver code keys off `__APPLE__` (whether the host runs
+macOS), but `DEFAULT_CPU` is defined only when the target is not Mach-O, while
+the `/proc/cpuinfo` code that a non-Darwin host uses needs it.  Define it for
+every target.
+
+Rebased onto GCC 15 from Elliot Saba's GCC 14 patch (gcc-1403), whose `__APPLE__`
+change GCC 15's Darwin branch already has.
+
+diff --git a/gcc/config/aarch64/driver-aarch64.cc b/gcc/config/aarch64/driver-aarch64.cc
+index 21002c3b5..ed6b1c88d 100644
+--- a/gcc/config/aarch64/driver-aarch64.cc
++++ b/gcc/config/aarch64/driver-aarch64.cc
+@@ -34,8 +34,8 @@
+ #define DEFAULT_ARCH "apple-m1"
+ #else
+ #define DEFAULT_ARCH "8A"
+-#define DEFAULT_CPU "generic-armv8-a"
+ #endif
++#define DEFAULT_CPU "generic-armv8-a"
+ 
+ 
+ #if defined(__APPLE__)

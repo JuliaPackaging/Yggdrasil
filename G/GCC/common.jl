@@ -30,7 +30,7 @@ gcc_infrastructure_urls(file) = ["https://gcc.gnu.org/pub/gcc/infrastructure/$(f
 # Fortran module only when GCC is configured with Fortran.
 # The four target JLLs are identical for every host, so their artifacts are keyed by the
 # target platform alone.  One more build provides only `LibStdCxx_jll`, a MemorySanitizer
-# `libstdc++` for `x86_64-linux-gnu-sanitize+memory` (GCC 14 only).
+# `libstdc++` for `x86_64-linux-gnu-sanitize+memory` (GCC 14 and later).
 # Each `GCC@<version>/build_tarballs.jl` builds one GCC version from these pieces.
 
 const gcc_script_base = raw"""

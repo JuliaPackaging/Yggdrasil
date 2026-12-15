@@ -1,0 +1,59 @@
+libstdc++: use init_priority 101 when building with clang
+
+clang accepts `init_priority` values below 101, which are reserved for the
+implementation, only in system headers.  GCC 15 moved the iostream and default
+memory resource initializers out of the system headers that defined them in GCC 14
+(`ios_base_init.h`, `default_resource.h`) into their source files, and gave the
+tzdb list objects priority 98, so clang rejects them.  Use 101, the lowest priority
+clang allows.  libstdc++'s own initializers still run before any initializer with
+the default priority, and a shared libstdc++ is initialized before the libraries
+and programs that link it anyway.
+
+diff --git a/libstdc++-v3/src/c++17/memory_resource.cc b/libstdc++-v3/src/c++17/memory_resource.cc
+index c61569f..5f1886f 100644
+--- a/libstdc++-v3/src/c++17/memory_resource.cc
++++ b/libstdc++-v3/src/c++17/memory_resource.cc
+@@ -152,7 +152,7 @@ namespace pmr
+ # pragma GCC diagnostic ignored "-Wprio-ctor-dtor"
+     struct {
+       atomic_mem_res obj = &newdel_res.obj;
+-    } default_res __attribute__ ((init_priority (100)));
++    } default_res __attribute__ ((init_priority (101)));
+ #endif
+   } // namespace
+ 
+diff --git a/libstdc++-v3/src/c++20/tzdb.cc b/libstdc++-v3/src/c++20/tzdb.cc
+index 1698103..a80ed10 100644
+--- a/libstdc++-v3/src/c++20/tzdb.cc
++++ b/libstdc++-v3/src/c++20/tzdb.cc
+@@ -195,14 +195,14 @@ namespace std::chrono
+ 
+ #pragma GCC diagnostic ignored "-Wprio-ctor-dtor"
+ 
+-  [[gnu::init_priority(98)]]
++  [[gnu::init_priority(101)]]
+   constinit tzdb_list tzdb_list::_Node::_S_the_list(nullptr);
+ 
+-  [[gnu::init_priority(98)]]
++  [[gnu::init_priority(101)]]
+   constinit tzdb_list::_Node::head_ptr tzdb_list::_Node::_S_head_owner{nullptr};
+ 
+ #if USE_ATOMIC_LIST_HEAD
+-  [[gnu::init_priority(98)]]
++  [[gnu::init_priority(101)]]
+   constinit atomic<tzdb_list::_Node*> tzdb_list::_Node::_S_head_cache{nullptr};
+ #endif
+ 
+diff --git a/libstdc++-v3/src/c++98/globals_io.cc b/libstdc++-v3/src/c++98/globals_io.cc
+index e30edf7..0f74b1f 100644
+--- a/libstdc++-v3/src/c++98/globals_io.cc
++++ b/libstdc++-v3/src/c++98/globals_io.cc
+@@ -77,7 +77,7 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
+ // This needs to be done in the same TU that defines the stream objects.
+ #if _GLIBCXX_USE_INIT_PRIORITY_ATTRIBUTE
+ #pragma GCC diagnostic ignored "-Wprio-ctor-dtor"
+-static ios_base::Init __ioinit __attribute__((init_priority(90)));
++static ios_base::Init __ioinit __attribute__((init_priority(101)));
+ #endif
+ 
+ _GLIBCXX_END_NAMESPACE_VERSION

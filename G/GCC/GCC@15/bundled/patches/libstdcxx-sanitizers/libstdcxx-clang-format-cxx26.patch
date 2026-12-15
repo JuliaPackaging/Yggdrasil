@@ -1,0 +1,34 @@
+libstdc++: define __cpp_lib_format as 202311 only with explicit object parameters
+
+The C++26 parts of <format> (P2757R3 type checking of format arguments, P2637R3
+member `visit`, P2918R2 runtime format strings) need explicit object parameters,
+and clang 17, which has none, also rejects the immediate calls of
+`check_dynamic_spec`.  Fall back to the C++20 value, 202304, without
+`__cpp_explicit_this_parameter`, so that clang 17 compiles <format> (included by
+<ostream>) in C++26 mode, as src/c++23/print.cc does.
+
+diff --git a/libstdc++-v3/include/bits/version.def b/libstdc++-v3/include/bits/version.def
+index fc26fc4..e8a4116 100644
+--- a/libstdc++-v3/include/bits/version.def
++++ b/libstdc++-v3/include/bits/version.def
+@@ -1193,6 +1193,7 @@ ftms = {
+     v = 202311;
+     cxxmin = 26;
+     hosted = yes;
++    extra_cond = "__cpp_explicit_this_parameter";
+   };
+   // 201907 Text Formatting, Integration of chrono, printf corner cases.
+   // 202106 std::format improvements.
+diff --git a/libstdc++-v3/include/bits/version.h b/libstdc++-v3/include/bits/version.h
+index 02bc4e4..bd7303d 100644
+--- a/libstdc++-v3/include/bits/version.h
++++ b/libstdc++-v3/include/bits/version.h
+@@ -1331,7 +1331,7 @@
+ #undef __glibcxx_want_barrier
+ 
+ #if !defined(__cpp_lib_format)
+-# if (__cplusplus >  202302L) && _GLIBCXX_HOSTED
++# if (__cplusplus >  202302L) && _GLIBCXX_HOSTED && (__cpp_explicit_this_parameter)
+ #  define __glibcxx_format 202311L
+ #  if defined(__glibcxx_want_all) || defined(__glibcxx_want_format)
+ #   define __cpp_lib_format 202311L
