@@ -1,11 +1,3 @@
-# Draft recipe for Yggdrasil (github.com/JuliaPackaging/Yggdrasil), to go to
-# U/ulm_lam/build_tarballs.jl there.  It builds ulm_lam_jll: the ulm.lam
-# compiler as one executable, linked statically against MLIR (Multi-Level
-# Intermediate Representation) and LLVM (Low Level Virtual Machine), so
-# that it does not depend on the libLLVM of the Julia it runs under.
-#
-# Local test (needs Docker, see BinaryBuilder.jl):
-#   julia --project=@bb build_tarballs.jl --verbose --debug aarch64-apple-darwin
 using BinaryBuilder, Pkg
 
 const YGGDRASIL_DIR = "../.."
@@ -16,17 +8,16 @@ version = v"0.1.0"
 llvm_version = v"23.1.4"
 
 sources = [
-    # UlmLAM 0.1.0
     GitSource("https://github.com/michael-lehn/ulm-lam.git",
-              "fb4f7d982cd4574bb3d9d56a9f6ddc25254cc5b2"),
+              "fb4f7d982cd4574bb3d9d56a9f6ddc25254cc5b2"; tag="v$(version)"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/ulm-lam
 
-# mlir-tblgen runs on the build machine: the host's LLVM_full_jll's
-TBLGEN=${host_prefix}/bin/mlir-tblgen
-[ -x "${TBLGEN}" ] || TBLGEN=${host_prefix}/tools/mlir-tblgen
+# mlir-tblgen runs on the build machine: the host's LLVM_full_jll installs
+# its tools in tools/, not bin/
+TBLGEN=${host_prefix}/tools/mlir-tblgen
 
 FLAGS=()
 if [[ "${target}" == *-mingw* ]]; then
@@ -34,6 +25,10 @@ if [[ "${target}" == *-mingw* ]]; then
     # MLIR's static libraries, in COMDAT sections GNU ld does not merge
     # (.bss$ vs .data$): identical definitions, one is kept
     FLAGS+=(-DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-multiple-definition)
+fi
+if [[ "${target}" == *freebsd* ]]; then
+    # Zlib_jll's libz, not the base system's libz.so.6 from the sysroot
+    FLAGS+=(-DZLIB_LIBRARY=${libdir}/libz.${dlext} -DZLIB_INCLUDE_DIR=${includedir})
 fi
 
 cmake -B build -S . -GNinja \
@@ -76,8 +71,10 @@ dependencies = [
     # mlir-tblgen for the build machine
     HostBuildDependency(PackageSpec(name="LLVM_full_jll", version=string(llvm_version))),
     # LLVMSupport compresses with zlib and zstd
-    Dependency("Zlib_jll"),
-    Dependency("Zstd_jll"),
+    Dependency("Zlib_jll"; compat="1.2.13"),
+    Dependency("Zstd_jll"; compat="1.5.5"),
+    # the executable links libgcc_s
+    Dependency("CompilerSupportLibraries_jll"; platforms=filter(Sys.islinux, platforms)),
 ]
 
 # GCC 10: the C++ standard library LLVM_full_jll 23 was built with
