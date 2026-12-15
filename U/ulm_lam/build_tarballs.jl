@@ -73,7 +73,7 @@ dependencies = [
     # LLVMSupport compresses with zlib and zstd
     # (built against Zlib 1.3.1, the first with riscv64 and aarch64 FreeBSD;
     # the compat admits the Zlib 1.2.13 of Julia 1.10)
-    Dependency(PackageSpec(name="Zlib_jll", version="1.3.1"); compat="1.2.13"),
+    Dependency("Zlib_jll", v"1.3.1"; compat="1.2.13"),
     Dependency("Zstd_jll"; compat="1.5.7"),
     # the executable links libgcc_s
     Dependency("CompilerSupportLibraries_jll"; platforms=filter(Sys.islinux, platforms)),
