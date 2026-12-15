@@ -3,12 +3,12 @@
 using BinaryBuilder
 
 name = "LibFramehopUnwind"
-version = v"0.2.0"
+version = v"0.3.0"
 
 # Collection of sources required to complete build.
 sources = [
     GitSource("https://github.com/gbaraldi/framehopunwind.git",
-              "f81518532014ef86be19b95ce82f126dae19e537"; tag="v$(version)"),
+              "50f94f48ce63bf2788bf938cdc1dfee3dab1b97a"; tag="v$(version)"),
 ]
 
 # Bash recipe for building across all platforms
