@@ -189,7 +189,14 @@ struct BB2BuildStep <: AbstractBuildStep
     platform::String
     build_hash::String
     dependencies::Vector{String}
+    # The registry snapshots that `build_hash` was computed against (see `scheduler.jl`)
+    registry_hashes::String
 end
+
+# Pins the registries of a BinaryBuilder2 session to the snapshots that `scheduler.jl`
+# computed the build and package hashes against, so that it computes the same hashes.
+registry_hashes_flag(registry_hashes::AbstractString) =
+    isempty(registry_hashes) ? "" : "--registry-hashes=$(registry_hashes)"
 
 is_large_memory(bs::AbstractBuildStep) =
     is_large_memory(bs.project) || (bs.project, bs.platform) in LARGE_MEMORY_BUILDS
@@ -212,7 +219,7 @@ function render(bs::AbstractBuildStep)
     if isa(bs, BB1BuildStep)
         build_sh_args = "$(bs.platform)"
     else
-        build_sh_args = "$(universe_flag(bs)) --build-hashes=$(bs.build_hash) --archive-dir=products"
+        build_sh_args = "$(universe_flag(bs)) --build-hashes=$(bs.build_hash) $(registry_hashes_flag(bs.registry_hashes)) --archive-dir=products"
     end
 
     build_env = merge(env(), Dict(
@@ -272,6 +279,9 @@ struct BB2RegisterStep <: AbstractRegisterStep
 
     # Build steps, and the step keys of other registrations
     dependencies::Vector{Union{AbstractStep,String}}
+
+    # The registry snapshots that the builds' hashes were computed against (see `scheduler.jl`)
+    registry_hashes::String
 end
 bb2_register_key(name::AbstractString) = limit_key_length("register-bb2-$(safe_name(name))")
 step_key(rs::BB2RegisterStep) = bb2_register_key(rs.name)
@@ -285,6 +295,9 @@ function render(rs::AbstractRegisterStep)
         register_env["PROJECT"] = rs.project
     else
         register_env["PROJECTS"] = join(rs.projects, " ")
+        # Without these, a registry update since the builds would change their hashes, and
+        # registration would rebuild them instead of using their artifacts
+        register_env["BB2_REGISTRY_HASHES"] = rs.registry_hashes
     end
     register_env["BUILD_ID"] = get(ENV, "BUILDKITE_BUILD_ID", "")
     register_env["JULIA_PROJECT_RELATIVE"] = julia_project_relative(rs)
@@ -338,6 +351,8 @@ struct BB2PackageStep <: AbstractStep
     dependencies::Vector{AbstractStep}
     build_hashes::Vector{String}
     package_hashes::Vector{String}
+    # The registry snapshots that these hashes were computed against (see `scheduler.jl`)
+    registry_hashes::String
 end
 step_key(::BB2PackageStep) = "package-bb2-jlls"
 
@@ -349,12 +364,13 @@ function render(ps::BB2PackageStep)
         :agents => agent(),
         :plugins => plugins(BB2_JULIA_VERSION),
         :timeout_in_minutes => 90,
-        :commands => [join([
+        :commands => [join(filter(!isempty, [
             ".ci/bb2_project/load_check/package_jlls.sh",
             "--build-hashes=$(join(ps.build_hashes, ","))",
             "--package-hashes=$(join(ps.package_hashes, ","))",
+            registry_hashes_flag(ps.registry_hashes),
             ps.projects...,
-        ], " ")],
+        ]), " ")],
         :env => env(),
         :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
     )
