@@ -23,9 +23,13 @@ elif [[ ${target} == x86_64-apple-darwin* ]]; then
     # __builtin_cpu_supports needs __cpu_model for AVX2/FMA dispatch on Intel Macs.
     args+=("-DCMAKE_SHARED_LINKER_FLAGS=-L${libdir}/darwin -lclang_rt.osx")
 fi
-cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="${CMAKE_TARGET_TOOLCHAIN}" \
-    -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_BUILD_TYPE=Release \
-    -DFLINT_ROOT="${prefix}" -DBUILD_TESTING=OFF "${args[@]}"
+cmake -S . -B build \
+    -DCMAKE_TOOLCHAIN_FILE="${CMAKE_TARGET_TOOLCHAIN}" \
+    -DCMAKE_INSTALL_PREFIX="${prefix}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DFLINT_ROOT="${prefix}" \
+    -DBUILD_TESTING=OFF \
+    "${args[@]}"
 cmake --build build --target certpolysolve --parallel ${nproc}
 cmake --install build
 install_license COPYING COPYING.LESSER licenses/*.txt
