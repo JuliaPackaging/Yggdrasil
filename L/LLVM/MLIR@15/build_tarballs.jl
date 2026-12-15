@@ -34,5 +34,5 @@ for (i, build) in enumerate(builds)
     build_tarballs(i == lastindex(builds) ? non_platform_ARGS : non_reg_ARGS,
                    build...;
                    skip_audit=true, julia_compat="1.9 - 1.12",
-                   augment_platform_block)
+                   lazy_artifacts=true, augment_platform_block)
 end
