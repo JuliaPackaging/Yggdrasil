@@ -10,10 +10,11 @@ version = v"1.6.2"
 # TetGen source is C++ code, interfacing to Julia works via C wrapper by Simon Danisch
 # in the cwrapper subdirectory.
 #
-
-# tetgen v1.6.2
 sources = [
-    GitSource("https://codeberg.org/TetGen/TetGen","9f8ea58e7521f739df2fcaa5bcbe5c9b4c29b0c0"),
+    GitSource("https://codeberg.org/TetGen/TetGen",
+              "9f8ea58e7521f739df2fcaa5bcbe5c9b4c29b0c0",
+              tag="v1.6.2"
+              ),
     DirectorySource("cwrapper", target="cwrapper"),
 ]
 
