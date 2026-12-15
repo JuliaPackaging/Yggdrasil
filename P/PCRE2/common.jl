@@ -33,7 +33,7 @@ function build_pcre2(ARGS, name::String, version::VersionNumber, widths::Vector{
 cd $WORKSPACE/srcdir/pcre2*
 
 # Force optimization
-export CFLAGS="${CFLAGS} -O3"
+export CFLAGS="${CFLAGS:-} -O3"
 
 config_flags=()
 for width in 8 16 32; do
