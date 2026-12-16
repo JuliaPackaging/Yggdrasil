@@ -188,6 +188,10 @@ make -j${nproc} allshared "${make_args[@]}"
 
 cp include/*.h ${includedir}
 cp lib/*.${dlext} ${libdir}
+
+# The PORD library is not covered by LICENSE, which refers to PORD/README for its terms
+install_license LICENSE
+install -Dvm 644 PORD/README "${prefix}/share/licenses/${SRC_NAME}/PORD/README"
 """
 
 augment_platform_block = """
