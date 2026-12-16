@@ -43,6 +43,12 @@ cmake -DCMAKE_INSTALL_PREFIX=${prefix} \
 make -j${nproc}
 make install
 
+# geant4-config refers to dependencies (expat, xerces-c, zlib, OpenGL/X11) by absolute
+# paths inside the build sysroot, which do not exist on the user's machine.
+if [[ -f ${bindir}/geant4-config ]]; then
+    sed -i -E 's#(-I)?/opt/[^/ ]+/[^/ ]+/sys-root/[^ "]*##g' ${bindir}/geant4-config
+fi
+
 install_license ../LICENSE
 """
 
