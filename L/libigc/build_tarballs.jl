@@ -91,9 +91,10 @@ function get_script(; debug::Bool)
         atomic_patch -p0 patches/bf-dst-rounding.patch
         # Don't apply float source modifiers to the bits of a bfloat16 value
         atomic_patch -p0 patches/bf-to-f-src-modifier.patch
-        # Report kernel inputs that exceed the register file instead of asserting on Gen12LP
-        # https://github.com/intel/intel-graphics-compiler/issues/497
-        atomic_patch -p0 patches/visa-failure-after-error.patch
+        # Report kernel inputs that exceed the register file instead of asserting in vISA
+        # https://github.com/intel/intel-graphics-compiler/issues/497 (Gen12LP)
+        # https://github.com/intel/intel-graphics-compiler/issues/512 (PVC)
+        atomic_patch -p0 patches/skip-visa-after-error.patch
         # https://reviews.llvm.org/D64388
         sed -i '/add_subdirectory/i add_definitions(-D__STDC_FORMAT_MACROS)' intel-graphics-compiler/external/llvm/llvm.cmake
 
