@@ -5,12 +5,12 @@
 using BinaryBuilder
 
 name = "ASL2"
-version = v"2026.1.7"
+version = v"2026.11.11"
 
 # Sources required to build ASL2.
 sources = [
     GitSource("https://github.com/ampl/asl",
-              "877221766530d6bde7f15cb8c014eb6f3ca39c58")
+              "c5d665d4ce9d0ad27f67324a897850da97134a6d")
 ]
 
 # Bash recipe for building across all platforms
