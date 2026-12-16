@@ -155,7 +155,7 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("CompilerSupportLibraries_jll"),
+    Dependency("CompilerSupportLibraries_jll"; compat="0.3.6 - 1"), # 0.3.6: what Julia 1.6.0 ships
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
