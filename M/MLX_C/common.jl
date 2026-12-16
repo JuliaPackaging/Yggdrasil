@@ -1,9 +1,14 @@
 sources = [
     GitSource("https://github.com/ml-explore/mlx-c.git", "a26f2d584a14ec619ae8db9a09be03becd47598a"; tag="v$(version)"),
+    DirectorySource(joinpath(@__DIR__, "bundled")),
 ]
 
 script = raw"""
 cd $WORKSPACE/srcdir/mlx-c
+
+for patch in ${WORKSPACE}/srcdir/patches/*.patch; do
+    atomic_patch -p1 $patch
+done
 
 CMAKE_EXTRA_OPTIONS=()
 if [[ $bb_full_target == *cuda* ]]; then

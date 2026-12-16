@@ -1,0 +1,55 @@
+Replace std::format in the IO error messages, for standard libraries without it, such as GCC 11's
+UPSTREAM-LINK
+
+diff --git a/mlx/c/private/io.h b/mlx/c/private/io.h
+index f17ceb4..ceaa151 100644
+--- a/mlx/c/private/io.h
++++ b/mlx/c/private/io.h
+@@ -48,22 +48,23 @@ class CReader : public mlx::core::io::Reader {
+     auto read_n = vtable.read(desc, data, n);
+     if (read_n != n) {
+       reader_error(
+-          std::format("unable to read {} bytes (read {} instead)", n, read_n));
++          "unable to read " + std::to_string(n) + " bytes (read " +
++          std::to_string(read_n) + " instead)");
+     }
+   };
+   virtual void read(char* data, size_t n, size_t offset) override {
+     auto read_n = vtable.read_at_offset(desc, data, n, offset);
+     if (read_n != n) {
+       reader_error(
+-          std::format("unable to read {} bytes (read {} instead)", n, read_n));
++          "unable to read " + std::to_string(n) + " bytes (read " +
++          std::to_string(read_n) + " instead)");
+     }
+   };
+   virtual std::string label() const override {
+     return vtable.label(desc);
+   };
+   void reader_error(const std::string& msg) {
+-    throw std::runtime_error(
+-        std::format("[mlx_io_reader] {} in {}", msg, label()));
++    throw std::runtime_error("[mlx_io_reader] " + msg + " in " + label());
+   }
+   virtual ~CReader() {
+     vtable.free(desc);
+@@ -110,16 +111,15 @@ class CWriter : public mlx::core::io::Writer {
+     auto wrote_n = vtable.write(desc, data, n);
+     if (wrote_n != n) {
+       writer_error(
+-          std::format(
+-              "unable to write {} bytes (wrote {} instead)", n, wrote_n));
++          "unable to write " + std::to_string(n) + " bytes (wrote " +
++          std::to_string(wrote_n) + " instead)");
+     }
+   };
+   virtual std::string label() const override {
+     return vtable.label(desc);
+   };
+   void writer_error(const std::string& msg) {
+-    throw std::runtime_error(
+-        std::format("[mlx_io_writer] {} in {}", msg, label()));
++    throw std::runtime_error("[mlx_io_writer] " + msg + " in " + label());
+   }
+   virtual ~CWriter() {
+     vtable.free(desc);
