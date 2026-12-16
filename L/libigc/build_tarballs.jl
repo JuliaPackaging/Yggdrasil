@@ -95,6 +95,11 @@ function get_script(; debug::Bool)
         # https://github.com/intel/intel-graphics-compiler/issues/497 (Gen12LP)
         # https://github.com/intel/intel-graphics-compiler/issues/512 (PVC)
         atomic_patch -p0 patches/skip-visa-after-error.patch
+        # Report kernels that compile in no SIMD size instead of leaving them out of the binary
+        atomic_patch -p0 patches/no-simd-size-error.patch
+        # Fail the build instead of asserting when kernel inputs leave no room for register allocation
+        # https://github.com/intel/intel-graphics-compiler/issues/514
+        atomic_patch -p0 patches/inputs-fill-register-file.patch
         # https://reviews.llvm.org/D64388
         sed -i '/add_subdirectory/i add_definitions(-D__STDC_FORMAT_MACROS)' intel-graphics-compiler/external/llvm/llvm.cmake
 
