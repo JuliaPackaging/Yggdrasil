@@ -1,12 +1,12 @@
 using BinaryBuilder, Pkg
 
 name = "Randompack"
-version = v"0.1.12"
+version = v"0.1.13"
 
 sources = [
   GitSource(
     "https://github.com/jonasson2/randompack.git",
-    "38a9e0a358de804cd278855981ae09ffb465852d";
+    "f7e68114685a072d10cc07525d64510df693fe99";
     tag="v$(version)",
   ),
 ]
