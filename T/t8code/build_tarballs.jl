@@ -74,10 +74,7 @@ platforms = supported_platforms(; experimental=false)
 # OCCT_jll is not available for armv6l
 platforms = filter(p -> arch(p) != "armv6l", platforms)
 
-# OpenCASCADE is a C++ library, so we need to distinguish the C++ string ABIs.
-# OCCT_jll is only available for the cxx11 string ABI.
 platforms = expand_cxxstring_abis(platforms)
-platforms = filter(p -> cxxstring_abi(p) != "cxx03", platforms)
 
 platforms, platform_dependencies = MPI.augment_platforms(platforms; MPItrampoline_compat="5.2.1")
 
