@@ -11,3 +11,5 @@ build_tarballs(ARGS, name, version, sources, script, platforms, products, depend
     julia_compat,
     preferred_gcc_version,
 )
+
+# Build trigger: 1
