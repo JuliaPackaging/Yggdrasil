@@ -84,7 +84,7 @@ dependencies = [
 
 # The products that we will ensure are always built
 products = [
-    LibraryProduct("librandompack", :librandompack)
+    LibraryProduct(["librandompack", "randompack"], :librandompack)
 ]
 		
 # Build the tarballs, and possibly a `build.jl` as well.
