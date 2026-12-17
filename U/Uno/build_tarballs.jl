@@ -25,6 +25,21 @@ else
     LBT=blastrampoline
 fi
 
+# macOS: Apple's libc++ stubs declare the typeinfos of std::length_error, std::out_of_range and std::invalid_argument as
+# weak. libuno then binds them weakly, and dyld replaces them with the strong definitions of libstdc++.6.dylib (loaded by
+# Julia), whose type_info vtables are incompatible with libc++abi: catching such an exception by base class segfaults.
+# Declare them as regular symbols, so that libuno always binds them to libc++
+if [[ "${target}" == *apple* ]]; then
+    for tbd in /opt/${target}/${target}/sys-root/usr/lib/libc++*.tbd; do
+        [[ -L "${tbd}" ]] && continue
+        for type in 12length_error 12out_of_range 16invalid_argument; do
+            sed -i -e "s/__ZTISt${type}, *//" \
+                   -e "s/, *__ZTISt${type} \]/ ]/" \
+                   -e "s/__ZTISt11logic_error,/__ZTISt11logic_error, __ZTISt${type},/" "${tbd}"
+        done
+    done
+fi
+
 # FortranCInterface_VERIFY fails on macOS, but it's not actually needed for the current build
 sed -i 's/FortranCInterface_VERIFY(CXX)/# FortranCInterface_VERIFY(CXX)/g' ../CMakeLists.txt
 
