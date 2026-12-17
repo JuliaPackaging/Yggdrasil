@@ -98,6 +98,12 @@ dependencies = [
     # We need at least 3.29 (Ygg version), or 3.30 upstream version for LBT support,
     # so always pull the most recent CMake version.
     HostBuildDependency(PackageSpec(name="CMake_jll", uuid="3f4e10e2-61f2-5801-8945-23b9d642d0e6")),
+
+    # SPRAL requires Hwloc, which requires XML2. XML2_jll 2.15.5 and later (built with BinaryBuilder2)
+    # reference musl 1.2 time64 symbols (`__stat_time64` etc.) on 32-bit musl, which our musl sysroot
+    # lacks, so linking uno_ampl fails. Build against the previous XML2 instead, as H/HDF5 does.
+    BuildDependency(PackageSpec(name="XML2_jll", uuid="02c8fc9c-b97f-50b9-bbe4-9be30ff0a78a", version=v"2.15.4+0");
+                    platforms=filter(p -> Sys.islinux(p) && libc(p) == "musl" && nbits(p) == 32, platforms)),
 ]
 
 build_tarballs(
