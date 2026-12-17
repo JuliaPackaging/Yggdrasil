@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "Graphviz"
-version = v"15.1.0"
+version = v"16.1.3"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://gitlab.com/api/v4/projects/4207231/packages/generic/graphviz-releases/$(version)/graphviz-$(version).tar.gz",
-                  "7aee43f186d6d72d32cbdb243baaa98880d4e709a2937c1ccf0dcc61abd79ec2"),
+                  "af5a548158ed0873eb9ab894a044de0d48ac98ba4d74ea951c7293e07914f298"),
 
     DirectorySource("./bundled"),
 ]
