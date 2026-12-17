@@ -1,11 +1,11 @@
 using BinaryBuilder
 
 name = "Eunoia"
-version = v"1.10.2"
+version = v"1.12.0"
 
 sources = [GitSource(
     "https://github.com/jolars/eunoia.git",
-    "4349ad18e1dbd5a9f7c5069feaa0ac35c4b15303";
+    "3756762e29991e5db517f6e32c697ce5bc62f153";
     tag = "v$(version)",
 )]
 
