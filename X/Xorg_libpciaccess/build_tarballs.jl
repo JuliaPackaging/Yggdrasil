@@ -3,13 +3,13 @@
 using BinaryBuilder
 
 name = "Xorg_libpciaccess"
-version_str = "0.19"
+version_str = "0.19.1"
 version = VersionNumber(version_str)
 
 # Collection of sources required to build Libpciaccess
 sources = [
     ArchiveSource("https://xorg.freedesktop.org/releases/individual/lib/libpciaccess-$(version_str).tar.xz",
-                  "3c55aa86c82e54a4e3109786f0463530d53b36b6d1cfd14616454f985dd2aa43"),
+                  "4fe577ca49bc019a6a7d2250ce17c1b9be50d8e3035959dd51f8c2cf900ebe49"),
 ]
 
 # Bash recipe for building across all platforms
