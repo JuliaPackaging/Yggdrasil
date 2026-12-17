@@ -20,9 +20,12 @@ cd $WORKSPACE/srcdir/t8code
 # Microsoft MPI is still 2.0 but has the required features; remove the strict 3.0 requirement
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/mpi2.patch"
 
-# Show CMake where to find `mpiexec`.
 if [[ "${target}" == *-mingw* ]]; then
+  # Show CMake where to find `mpiexec`.
   ln -s $(which mpiexec.exe) /workspace/destdir/bin/mpiexec
+  # OpenCASCADE's headers mark inline members `dllexport`, which turns off MinGW's automatic
+  # export of all symbols. libt8.dll would then export only those members and not its own symbols.
+  export LDFLAGS="${LDFLAGS} -Wl,--export-all-symbols"
 fi
 
 cmake . \
