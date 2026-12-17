@@ -178,11 +178,20 @@ target_dependencies = [
     JLLSource("Bzip2_jll"; version=v"1.0.10"),
 ]
 
+# The oldest Julia this JLL supports is 1.10 (the LTS).
+julia_compat = "1.10"
+
+# BinaryBuilder2 derives the GCC version from `julia_compat` only for the default build spec
+# generator; ours is custom, so apply the same rule here.  This keeps the libraries within the
+# libstdc++ of the oldest Julia admitted: GCC 14 would need CXXABI_1.3.15 (libstdc++ 6.0.33),
+# first bundled with Julia 1.12, and the `julia_libstdcxx` audit would reject `julia_compat`.
+gcc_version = BinaryBuilder2.default_gcc_version(julia_compat)
+
 # JLLSource has no platform filter, so dlfcn_win32_jll (needed on Windows only) is added
 # through a custom build spec generator instead of `target_dependencies`.
 build_spec_generator = (host, platform) -> BinaryBuilder2.default_build_spec_generator(;
-    target_toolchains = [CToolchain(), CMakeToolchain()],
-    host_toolchains = [CToolchain(), CMakeToolchain(), HostToolsToolchain()],
+    target_toolchains = [CToolchain(; gcc_version), CMakeToolchain()],
+    host_toolchains = [CToolchain(; gcc_version), CMakeToolchain(), HostToolsToolchain()],
     target_dependencies = Sys.iswindows(platform) ? vcat(target_dependencies, [JLLSource("dlfcn_win32_jll"; version=v"1.4.3")]) : target_dependencies,
     host_dependencies = [],
     cross_compiler = isa(platform, CrossPlatform),
@@ -200,7 +209,5 @@ build_tarballs(;
     # boost_jll did).  The auditor no longer accepts that unless the build declares it.
     audit_config = platform -> Sys.isapple(platform isa CrossPlatform ? platform.target : platform) ?
         AuditConfig(; extra_system_libraries = ["libiconv.2.dylib"]) : AuditConfig(),
-    # The libraries need CXXABI_1.3.15 (libstdc++ 6.0.33), first bundled with Julia 1.12; the
-    # `julia_libstdcxx` audit rejects a lower `julia_compat`.
-    julia_compat = "1.12",
+    julia_compat,
 )
