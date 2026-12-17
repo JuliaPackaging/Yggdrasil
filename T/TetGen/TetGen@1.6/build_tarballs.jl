@@ -12,8 +12,8 @@ version = v"1.6.2"
 #
 sources = [
     GitSource("https://codeberg.org/TetGen/TetGen",
-              "9f8ea58e7521f739df2fcaa5bcbe5c9b4c29b0c0",
-              tag="v1.6.2"
+              "1a5be7bb1bbc5b47fe7273100a905be5a6dbcc98",
+              tag="v1.6.3"
               ),
     DirectorySource("cwrapper", target="cwrapper"),
 ]
