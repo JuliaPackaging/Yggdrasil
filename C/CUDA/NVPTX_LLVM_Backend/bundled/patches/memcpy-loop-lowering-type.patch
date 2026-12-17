@@ -1,0 +1,82 @@
+[NVPTX] Use aligned wide accesses when expanding memory intrinsics
+https://github.com/llvm/llvm-project/pull/253673
+
+diff --git a/lib/Target/NVPTX/NVPTXTargetTransformInfo.cpp b/lib/Target/NVPTX/NVPTXTargetTransformInfo.cpp
+index 3bcab1ed461a..05d41a7e96d5 100644
+--- a/lib/Target/NVPTX/NVPTXTargetTransformInfo.cpp
++++ b/lib/Target/NVPTX/NVPTXTargetTransformInfo.cpp
+@@ -742,6 +742,52 @@ unsigned NVPTXTTIImpl::getLoadStoreVecRegBitWidth(unsigned AddrSpace) const {
+   return 128;
+ }
+ 
++// Memory accesses must be naturally aligned, so copy with the widest access
++// that both alignments allow, up to the 128 bits of a v2.b64.
++static Align getMemcpyAccessAlign(Align SrcAlign, Align DestAlign) {
++  return std::min({SrcAlign, DestAlign, Align(16)});
++}
++
++Type *NVPTXTTIImpl::getMemcpyLoopLoweringType(
++    LLVMContext &Context, Value *Length, unsigned SrcAddrSpace,
++    unsigned DestAddrSpace, Align SrcAlign, Align DestAlign,
++    std::optional<uint32_t> AtomicElementSize) const {
++  if (AtomicElementSize)
++    return BaseT::getMemcpyLoopLoweringType(Context, Length, SrcAddrSpace,
++                                            DestAddrSpace, SrcAlign, DestAlign,
++                                            AtomicElementSize);
++
++  // The expansion steps through Length by the access size, so that size must
++  // fit in Length's type.
++  Align AccessAlign = getMemcpyAccessAlign(SrcAlign, DestAlign);
++  if (!isUIntN(Length->getType()->getScalarSizeInBits(), AccessAlign.value()))
++    return BaseT::getMemcpyLoopLoweringType(Context, Length, SrcAddrSpace,
++                                            DestAddrSpace, SrcAlign, DestAlign,
++                                            AtomicElementSize);
++
++  return Type::getIntNTy(Context, AccessAlign.value() * 8);
++}
++
++void NVPTXTTIImpl::getMemcpyLoopResidualLoweringType(
++    SmallVectorImpl<Type *> &OpsOut, LLVMContext &Context,
++    unsigned RemainingBytes, unsigned SrcAddrSpace, unsigned DestAddrSpace,
++    Align SrcAlign, Align DestAlign,
++    std::optional<uint32_t> AtomicCpySize) const {
++  if (AtomicCpySize)
++    return BaseT::getMemcpyLoopResidualLoweringType(
++        OpsOut, Context, RemainingBytes, SrcAddrSpace, DestAddrSpace, SrcAlign,
++        DestAlign, AtomicCpySize);
++
++  // Each size is a power of two that divides the ones before it, so every
++  // access is aligned.
++  unsigned MaxBytes = getMemcpyAccessAlign(SrcAlign, DestAlign).value();
++  while (RemainingBytes) {
++    unsigned Bytes = std::min(MaxBytes, llvm::bit_floor(RemainingBytes));
++    OpsOut.push_back(Type::getIntNTy(Context, Bytes * 8));
++    RemainingBytes -= Bytes;
++  }
++}
++
+ unsigned NVPTXTTIImpl::getAssumedAddrSpace(const Value *V) const {
+   if (isa<AllocaInst>(V))
+     return ADDRESS_SPACE_LOCAL;
+diff --git a/lib/Target/NVPTX/NVPTXTargetTransformInfo.h b/lib/Target/NVPTX/NVPTXTargetTransformInfo.h
+index a2775e35be80..8adac23f436e 100644
+--- a/lib/Target/NVPTX/NVPTXTargetTransformInfo.h
++++ b/lib/Target/NVPTX/NVPTXTargetTransformInfo.h
+@@ -218,6 +218,17 @@ public:
+ 
+   unsigned getLoadStoreVecRegBitWidth(unsigned AddrSpace) const override;
+ 
++  Type *getMemcpyLoopLoweringType(
++      LLVMContext &Context, Value *Length, unsigned SrcAddrSpace,
++      unsigned DestAddrSpace, Align SrcAlign, Align DestAlign,
++      std::optional<uint32_t> AtomicElementSize) const override;
++
++  void getMemcpyLoopResidualLoweringType(
++      SmallVectorImpl<Type *> &OpsOut, LLVMContext &Context,
++      unsigned RemainingBytes, unsigned SrcAddrSpace, unsigned DestAddrSpace,
++      Align SrcAlign, Align DestAlign,
++      std::optional<uint32_t> AtomicCpySize) const override;
++
+   Value *rewriteIntrinsicWithAddressSpace(IntrinsicInst *II, Value *OldV,
+                                           Value *NewV) const override;
+   unsigned getAssumedAddrSpace(const Value *V) const override;

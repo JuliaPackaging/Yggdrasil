@@ -68,6 +68,16 @@ LLVM_SRCDIR=$(pwd)
 # branch): a kernel's byval argument with a use that NVPTXLowerArgs doesn't
 # handle, such as a comparison of its address, is copied to local memory instead
 # of crashing the back-end. Code changes only; the test is left out.
+# Wide accesses in expanded memory intrinsics, all three pending upstream:
+# - https://github.com/llvm/llvm-project/pull/253673 makes memcpy, memmove and
+#   memset loops access memory as widely as the pointers' alignment allows, up to
+#   16 bytes, instead of a byte at a time (memcpy-loop-lowering-type.patch);
+# - https://github.com/llvm/llvm-project/pull/253671 and
+#   https://github.com/llvm/llvm-project/pull/253672 fix the widened
+#   memset.pattern lowering this then also uses on NVPTX, which stored at the
+#   wrong stride and asserted on pointer, aggregate and i1 patterns
+#   (memset-pattern-stride.patch, memset-pattern-bitcastable.patch).
+# Code changes only; the test updates are left out.
 atomic_patch -p1 $WORKSPACE/srcdir/patches/no-process-wide-handlers.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/lower-allocas-to-local-as.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/escape-debug-str-comments.patch
@@ -78,6 +88,9 @@ atomic_patch -p1 $WORKSPACE/srcdir/patches/atomic-fsub-to-fadd.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/reemit-inlined-at-parents.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/line0-reinstate-inlined-at.patch
 atomic_patch -p1 $WORKSPACE/srcdir/patches/byval-unhandled-uses.patch
+atomic_patch -p1 $WORKSPACE/srcdir/patches/memset-pattern-stride.patch
+atomic_patch -p1 $WORKSPACE/srcdir/patches/memset-pattern-bitcastable.patch
+atomic_patch -p1 $WORKSPACE/srcdir/patches/memcpy-loop-lowering-type.patch
 
 install_license LICENSE.TXT
 
