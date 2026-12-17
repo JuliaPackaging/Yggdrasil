@@ -1,0 +1,19 @@
+Link packaged VDB against the imported compression library targets.
+
+--- a/build/env.cmake
++++ b/build/env.cmake
+@@ -47,10 +47,11 @@
+     if(NOT DEFINED CONAN_LIBS)
+         find_package(BZip2 REQUIRED)
+         find_package(ZLIB REQUIRED)
+-        find_package(zstd REQUIRED)
+-        include_directories(${BZip2_INCLUDE_DIRS} ${ZLIB_INCLUDE_DIRS} ${zstd_INCLUDE_DIRS})
++        find_package(PkgConfig REQUIRED)
++        pkg_check_modules(Zstd REQUIRED IMPORTED_TARGET libzstd)
++        include_directories(${BZIP2_INCLUDE_DIRS} ${ZLIB_INCLUDE_DIRS} ${Zstd_INCLUDE_DIRS})
+     	add_compile_definitions( ${BZip2_DEFINITIONS}  ${ZLIB_DEFINITIONS} ${zstd_DEFINITIONS})
+-    	set( CONAN_LIBS ${BZip2_LIBRARIES}  ${ZLIB_LIBRARIES} ${zstd_LIBRARIES})
++    	set( CONAN_LIBS BZip2::BZip2 ZLIB::ZLIB PkgConfig::Zstd)
+     endif()
+ endif()
+ 
