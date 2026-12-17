@@ -17,6 +17,11 @@ sources = [
 script = raw"""
 cd $WORKSPACE/srcdir/graphviz-*/
 
+if [[ "${target}" == *-freebsd* ]]; then
+    # FriBidi installs its pkg-config file in libdata on FreeBSD; Pango needs it.
+    export PKG_CONFIG_PATH="${PKG_CONFIG_PATH}:${prefix}/libdata/pkgconfig"
+fi
+
 if [[ "${target}" == *-mingw* ]]; then
     export LDFLAGS="-lexpat"
     export EXTRA_LDFLAGS="-no-undefined"
