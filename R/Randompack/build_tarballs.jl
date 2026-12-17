@@ -1,12 +1,13 @@
 using BinaryBuilder, Pkg
 
 name = "Randompack"
-version = v"0.1.10"
+version = v"0.1.13"
 
 sources = [
   GitSource(
     "https://github.com/jonasson2/randompack.git",
-    "67b128131973b9d7b38bdad702edba23b39c8fbd",
+    "f7e68114685a072d10cc07525d64510df693fe99";
+    tag="v$(version)",
   ),
 ]
 
@@ -83,7 +84,7 @@ dependencies = [
 
 # The products that we will ensure are always built
 products = [
-    LibraryProduct("librandompack", :librandompack)
+    LibraryProduct(["librandompack", "randompack"], :librandompack)
 ]
 		
 # Build the tarballs, and possibly a `build.jl` as well.
