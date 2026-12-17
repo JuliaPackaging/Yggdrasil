@@ -13,14 +13,17 @@ version = v"3.5.2"
 sources = [
     GitSource("https://gitlab.onelab.info/getdp/getdp.git",
               "c6c73876b2746c44176c875b4aca942d614dc8e6"; tag="getdp_4_0_0_rc2"),
+    # Upstream commit cba70083 is not on master yet: drop this source once the pinned commit contains it.
+    FileSource("https://gitlab.onelab.info/getdp/getdp/-/commit/cba70083dab48374de58e8324e10526da78265d5.diff",
+               "a42c8ccccd7ef04ad723fe451b5d13093822401157ae077bccbadf1451ce236c";
+               filename="mpi-finalize-single-rank.patch"),
     DirectorySource("./bundled"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/getdp
 # Without MPI_Finalize on a single rank, MPICH leaves its shared-memory segment in /dev/shm.
-# Upstream commit cba70083 is not on master yet: drop the patch once the pinned commit contains it.
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/mpi-finalize-single-rank.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/mpi-finalize-single-rank.patch
 mpi_options=(-DMPI_HOME=${prefix})
 # GetDP's PETSc code calls MPI even when FindMPI cannot validate the cross-built libraries.
 mpi_lib=${libdir}/libmpi.${dlext}
