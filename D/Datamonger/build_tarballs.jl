@@ -1,11 +1,11 @@
 using BinaryBuilder
 
 name = "Datamonger"
-version = v"0.7.0"
+version = v"0.9.0"
 
 sources = [GitSource(
     "https://github.com/jolars/datamonger.git",
-    "137b43dd2aaaf27e04a86e1e61f724465e2c1c61";
+    "d9b3bd8e15efc3959522666169b1201002cade44";
     tag = "datamonger-ffi-v$(version)",
 )]
 
@@ -27,6 +27,9 @@ cargo build --release --locked --target=${rust_target} --target-dir target
 install -Dvm755 target/${rust_target}/release/*datamonger_ffi.${dlext} ${libdir}/datamonger_ffi.${dlext}
 install -Dvm644 include/datamonger.h ${includedir}/datamonger.h
 install_license ../../LICENSE
+# Cargo statically links the bundled XZ and Zstandard libraries.
+install_license "${CARGO_HOME}"/registry/src/*/liblzma-sys-*/xz/COPYING.0BSD
+install -Dvm 644 "${CARGO_HOME}"/registry/src/*/zstd-sys-*/zstd/LICENSE "${prefix}/share/licenses/${SRC_NAME}/LICENSE.zstd"
 """
 
 platforms = supported_platforms()
