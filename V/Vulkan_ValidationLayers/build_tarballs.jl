@@ -118,7 +118,6 @@ dependencies = [
     # The image's CMake 3.21 is older than the 3.22.1 upstream and its dependencies require
     HostBuildDependency(PackageSpec(; name="CMake_jll", version="3.22.2")),
     BuildDependency(PackageSpec(name="Vulkan_Headers_jll", version=string(version))),
-    # libstdc++ and libgcc_s; GCC 11 needs GLIBCXX_3.4.29, which 1.0.5 (Julia 1.10) has
     # Julia 1.10 ships 1.0.5. 1.3.0 is the oldest release with artifacts for
     # both libgfortran3 and riscv64.
     Dependency("CompilerSupportLibraries_jll", v"1.3.0"; compat="1.0.5"),
