@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "GTPSA"
-version = v"1.7.1"
+version = v"2.0.0"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/mattsignorelli/gtpsa.git", "28bd95b43b9db7d09d3e8b8f191d9c411f6ba064")
+    GitSource("https://github.com/mattsignorelli/gtpsa.git", "b455e42cf59dc7075b0671d00b789198c4a66beb")
 ]
 
 # Bash recipe for building across all platforms
