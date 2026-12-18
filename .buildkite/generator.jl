@@ -107,6 +107,7 @@ function bb1_build_steps!(group_steps, project)
 
     should_skip_builds = contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
     steps = []
+    builds = BB1BuildStep[]
     for platform in platforms
         if !should_skip_builds
             println("[$(project)] $(platform): building")
@@ -115,6 +116,7 @@ function bb1_build_steps!(group_steps, project)
                 project,
                 platform,
             )
+            push!(builds, bs)
             push!(steps, render(bs))
         end
     end
