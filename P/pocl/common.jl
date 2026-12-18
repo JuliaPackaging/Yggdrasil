@@ -407,9 +407,10 @@ function build_script(standalone=false; spirv32=false)
     # - 0054-0058: without a vector-math library (Windows, macOS, and the architectures
     #   other than x86_64 and aarch64), take pow and pown from SLEEF instead of libclc, whose
     #   versions aren't inlined and so never vectorize (17x slower; JuliaGPU/OpenCL.jl#638),
-    #   after fixing the bundled SLEEF's double pow overflowing below DBL_MAX (upstream SLEEF
-    #   commit b997b2f8a400), its float pown rounding exponents beyond 2^24, its double2 pown
-    #   using the wrong lanes of the exponent on x86, and pow's undefined conversions to int
+    #   after fixing the bundled SLEEF's double exp and pow overflowing below DBL_MAX (exp
+    #   part upstream as cdf877307), its float pown rounding exponents beyond 2^24, its double2
+    #   pown using the wrong lanes of the exponent on x86, and pow's undefined conversions to
+    #   int (upstream PR #2472)
     #
     # The `pocl` series on v7.2 is this series without cl_pocl_host_kernel (0034, 0035, 0039
     # and 0040), plus those of release_next's backports that it needs (upstream PRs #2239,
