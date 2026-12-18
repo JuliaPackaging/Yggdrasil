@@ -106,6 +106,7 @@ const LARGE_MEMORY_PROJECTS = [
     "O/OpenCV/OpenCV",
     "O/OpenCV/OpenCV_CUDA",
     "V/VTK",
+    "V/VTK_julia",
 ]
 
 # Single builds, as `(project, platform)`, that need more memory in projects whose other builds
