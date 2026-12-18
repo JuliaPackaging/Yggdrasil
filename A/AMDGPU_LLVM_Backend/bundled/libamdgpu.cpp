@@ -495,7 +495,12 @@ int AMDGPULink(const char *Object, size_t Length,
   lld::Result Result;
   {
     raw_string_ostream LogOS(Log);
-    std::vector<const char *> Args = {"ld.lld", "-shared", "-o",
+    // Linking a single code object gains nothing from threads, and with more
+    // than one lld starts LLVM's global thread pool. Its static destructor
+    // hangs process exit on Windows: by then the pool's threads have been
+    // killed, and winpthreads' pthread_cond_destroy waits for them forever
+    // (llvm/llvm-project#43556). With one thread no pool is ever created.
+    std::vector<const char *> Args = {"ld.lld", "--threads=1", "-shared", "-o",
                                       Output.Path.c_str(), Input.Path.c_str()};
     Result = lld::lldMain(Args, LogOS, LogOS, {{lld::Gnu, &lld::elf::link}});
   }
