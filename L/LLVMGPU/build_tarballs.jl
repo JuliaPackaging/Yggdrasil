@@ -6,16 +6,16 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "LLVMGPU"
-version = v"1.6.0"
+version = v"1.6.1"
 llvm_version = v"23.1.4"
 
 # This JLL ships `libLLVMGPU`, a shared library that statically links a patched
-# upstream LLVM with the NVPTX, AMDGPU, SPIR-V and BPF back-ends, together with
+# upstream LLVM with the native, NVPTX, AMDGPU, SPIR-V and BPF back-ends and
 # LLVM.jl's LLVMExtra. Every LLVM symbol is hidden except for the LLVM C API,
 # LLVMExtra's functions and the `llvm_orc_*` functions that support JIT-compiled
 # code, so that the library can be used next to Julia's own LLVM in one process,
-# through LLVM.jl. It has no host target. Besides the system and compiler
-# runtime libraries, it only depends on zlib.
+# through LLVM.jl. Besides the system and compiler runtime libraries, it only
+# depends on zlib.
 #
 # It is meant to supersede NVPTX_LLVM_Backend, AMDGPU_LLVM_Backend and
 # SPIRV_LLVM_Backend, and carries the union of their patches. The package
@@ -127,9 +127,10 @@ CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN})
 CMAKE_FLAGS+=(-DCMAKE_CXX_FLAGS="${CXX_FLAGS}")
 CMAKE_FLAGS+=(-DCMAKE_CROSSCOMPILING:BOOL=ON)
 CMAKE_FLAGS+=(-DCMAKE_BUILD_TYPE=Release)
-# The GPU back-ends, and BPF (so that GPUCompiler can use this library for every
-# target but the host); no host target
-CMAKE_FLAGS+=(-DLLVM_TARGETS_TO_BUILD="NVPTX;AMDGPU;SPIRV;BPF")
+# "host" is the machine that will run libLLVMGPU, which is BinaryBuilder's
+# target. The bootstrap tools above run on the build machine instead.
+CMAKE_FLAGS+=(-DLLVM_HOST_TRIPLE=${target})
+CMAKE_FLAGS+=(-DLLVM_TARGETS_TO_BUILD="NVPTX;AMDGPU;SPIRV;BPF;host")
 # Only libraries; the tablegen comes from the bootstrap build
 CMAKE_FLAGS+=(-DLLVM_INCLUDE_TOOLS=OFF)
 CMAKE_FLAGS+=(-DLLVM_INCLUDE_UTILS=OFF)
