@@ -1,0 +1,51 @@
+From 435f7419db37f630b7f30a205cba26bd237a66e7 Mon Sep 17 00:00:00 2001
+From: Tim Besard <tim.besard@gmail.com>
+Date: Fri, 18 Dec 2026 12:40:40 +0100
+Subject: [PATCH 63/65] SLEEF: widen the right lanes in the 128-bit
+ vgt/veq_cvt_vo_vi_vi
+
+For double vectors, vint holds the 32-bit integers in its two lowest
+lanes, as vcast_vd_vi uses. The SSE2 and AVX2-128 versions of
+vgt_cvt_vo_vi_vi and veq_cvt_vo_vi_vi widened lanes 1 and 3 instead of 0
+and 1 (the _mm_shuffle_epi32 order of vcast_vo64_vo32), so the double2
+pown, their only user, took the sign, parity and special cases of both
+lanes from the second lane's exponent, e.g. it returned (2, 3) for
+pown((double2)(2, 3), (int2)(2, 1)).
+---
+ lib/kernel/sleef/arch/helperavx2_128.h | 4 ++--
+ lib/kernel/sleef/arch/helpersse2.h     | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/lib/kernel/sleef/arch/helperavx2_128.h b/lib/kernel/sleef/arch/helperavx2_128.h
+index ae53f8125..1231a7e24 100644
+--- a/lib/kernel/sleef/arch/helperavx2_128.h
++++ b/lib/kernel/sleef/arch/helperavx2_128.h
+@@ -177,8 +177,8 @@ static INLINE vint vgt_vi_vi_vi(vint x, vint y) { return _mm_cmpgt_epi32(x, y);
+ static INLINE vopmask veq_vo_vi_vi(vint x, vint y) { return _mm_cmpeq_epi32(x, y); }
+ static INLINE vopmask vgt_vo_vi_vi(vint x, vint y) { return _mm_cmpgt_epi32(x, y); }
+ 
+-static INLINE vopmask veq_cvt_vo_vi_vi(vint x, vint y) { return _mm_shuffle_epi32(_mm_cmpeq_epi32(x, y), 0xf5); }
+-static INLINE vopmask vgt_cvt_vo_vi_vi(vint x, vint y) { return _mm_shuffle_epi32(_mm_cmpgt_epi32(x, y), 0xf5); }
++static INLINE vopmask veq_cvt_vo_vi_vi(vint x, vint y) { return _mm_shuffle_epi32(_mm_cmpeq_epi32(x, y), 0x50); }
++static INLINE vopmask vgt_cvt_vo_vi_vi(vint x, vint y) { return _mm_shuffle_epi32(_mm_cmpgt_epi32(x, y), 0x50); }
+ 
+ static INLINE vint vsel_vi_vo_vi_vi(vopmask m, vint x, vint y) { return _mm_blendv_epi8(y, x, m); }
+ 
+diff --git a/lib/kernel/sleef/arch/helpersse2.h b/lib/kernel/sleef/arch/helpersse2.h
+index 4f9b02b91..a201236bc 100644
+--- a/lib/kernel/sleef/arch/helpersse2.h
++++ b/lib/kernel/sleef/arch/helpersse2.h
+@@ -205,8 +205,8 @@ static INLINE vint vsra_vi_vi_i(vint x, int c) { return _mm_srai_epi32(x, c); }
+ static INLINE vint veq_vi_vi_vi(vint x, vint y) { return _mm_cmpeq_epi32(x, y); }
+ static INLINE vint vgt_vi_vi_vi(vint x, vint y) { return _mm_cmpgt_epi32(x, y); }
+ 
+-static INLINE vopmask veq_cvt_vo_vi_vi(vint x, vint y) { return _mm_shuffle_epi32(_mm_cmpeq_epi32(x, y), 0xf5); }
+-static INLINE vopmask vgt_cvt_vo_vi_vi(vint x, vint y) { return _mm_shuffle_epi32(_mm_cmpgt_epi32(x, y), 0xf5); }
++static INLINE vopmask veq_cvt_vo_vi_vi(vint x, vint y) { return _mm_shuffle_epi32(_mm_cmpeq_epi32(x, y), 0x50); }
++static INLINE vopmask vgt_cvt_vo_vi_vi(vint x, vint y) { return _mm_shuffle_epi32(_mm_cmpgt_epi32(x, y), 0x50); }
+ 
+ static INLINE vopmask veq_vo_vi_vi(vint x, vint y) { return _mm_cmpeq_epi32(x, y); }
+ static INLINE vopmask vgt_vo_vi_vi(vint x, vint y) { return _mm_cmpgt_epi32(x, y); }
+-- 
+2.56.1
+

@@ -1,0 +1,71 @@
+From 7770221b6155755839a8db0bd2ee0b186496c101 Mon Sep 17 00:00:00 2001
+From: Tim Besard <tim.besard@gmail.com>
+Date: Fri, 18 Dec 2026 12:25:04 +0100
+Subject: [PATCH 55/58] SLEEF: compute pownf with the exact exponent
+
+pownf converted the exponent to float, which can round it beyond 2^24.
+That turned odd exponents into even ones, so pown(-1.0f, INT_MAX)
+returned 1, and lost accuracy for bases close to one, e.g.
+pown(0x1.000002p0f, 536870944) was 40 ulp off. Multiply the logarithm
+by the exponent split into two floats that represent it exactly, as
+libclc does, and take the sign from the exponent's parity.
+---
+ lib/kernel/sleef/libm/sleefsimdsp.c | 16 +++++++++++++++-
+ lib/kernel/sleef/libm/sleefsp.c     | 14 +++++++++++++-
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/lib/kernel/sleef/libm/sleefsimdsp.c b/lib/kernel/sleef/libm/sleefsimdsp.c
+index c229a1a58..7308dbf4d 100644
+--- a/lib/kernel/sleef/libm/sleefsimdsp.c
++++ b/lib/kernel/sleef/libm/sleefsimdsp.c
+@@ -1277,7 +1277,21 @@ EXPORT CONST vfloat xpowf(vfloat x, vfloat y) {
+ 
+ EXPORT CONST vfloat xpownf(vfloat x, vmask ym) {
+     vint2 y = vcast_vi2_vm(ym);
+-    vfloat res = xpowf(x, vcast_vf_vi2(y));
++
++    // as in the scalar version, split y into two floats that represent it
++    // exactly, as vcast_vf_vi2(y) can be inexact for |y| > 2^24
++    vint2 yhi = vand_vi2_vi2_vi2(y, vcast_vi2_i(~0xffff));
++    vfloat yh = vcast_vf_vi2(yhi), yl = vcast_vf_vi2(vsub_vi2_vi2_vi2(y, yhi));
++    vfloat2 l = logkf(vabs_vf_vf(x));
++    vfloat res = expkf(dfadd2_vf2_vf2_vf2(dfmul_vf2_vf2_vf(l, yh), dfmul_vf2_vf2_vf(l, yl)));
++    res = vsel_vf_vo_vf_vf(visnan_vo_vf(res), vcast_vf_f(SLEEF_INFINITYf), res);
++
++    // pown ( ±∞, n ) is ±∞ for odd n > 0, +∞ for even n > 0 and ±0 or +0 for n < 0
++    res = vsel_vf_vo_vf_vf(visinf_vo_vf(x),
++              vsel_vf_vo_vf_vf(vgt_vo_vi2_vi2(y, vcast_vi2_i(0)),
++                               vcast_vf_f(SLEEF_INFINITYf), vcast_vf_f(0.0f)),
++              res);
++    res = vsel_vf_vo_vf_vf(visnan_vo_vf(x), vcast_vf_f(SLEEF_NANf), res);
+ 
+     vint2 is_odd = vand_vi2_vi2_vi2(y, vcast_vi2_i(1));
+     vopmask is_odd_o = vgt_vo_vi2_vi2(is_odd, vcast_vi2_i(0));
+diff --git a/lib/kernel/sleef/libm/sleefsp.c b/lib/kernel/sleef/libm/sleefsp.c
+index 76a4f3469..d7add6cdc 100644
+--- a/lib/kernel/sleef/libm/sleefsp.c
++++ b/lib/kernel/sleef/libm/sleefsp.c
+@@ -1217,7 +1217,19 @@ EXPORT CONST float xpowf(float x, float y) {
+ }
+ 
+ EXPORT CONST float xpownf(float x, int y) {
+-  return xpowf(x, (float)y);
++  // (float)y can be inexact for |y| > 2^24: multiply the logarithm by the sum of
++  // two floats that represent y exactly, and take the parity from y itself
++  float yh = (float)(y & ~0xffff), yl = (float)(y & 0xffff);
++  Sleef_float2 l = logkf(fabsfk(x));
++  float result = expkf(dfadd2_f2_f2_f2(dfmul_f2_f2_f(l, yh), dfmul_f2_f2_f(l, yl)));
++
++  result = xisnanf(result) ? SLEEF_INFINITYf : result;
++  if (xisinff(x) || x == 0) result = ((y < 0) ^ (x == 0)) ? 0 : SLEEF_INFINITYf;
++  if (xisnanf(x)) result = SLEEF_NANf;
++  if (y & 1) result = mulsignf(result, x);
++  if (y == 0) result = 1;
++
++  return result;
+ }
+ 
+ EXPORT CONST float xpowrf(float x, float y) {
+-- 
+2.56.1
+
