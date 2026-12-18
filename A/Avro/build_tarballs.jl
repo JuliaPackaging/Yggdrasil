@@ -3,12 +3,13 @@
 using BinaryBuilder, Pkg
 
 name = "Avro"
-version = v"1.11.3"
+version = v"1.11.5"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/apache/avro.git",
-              "c21a60943e5d1f9375d295809876b7b6dd4d58ae"),
+              "257db287e4cf3f3831013780e709226d4aa188d9";
+              tag="release-$(version)"),
     DirectorySource("./bundled"),
 ]
 
@@ -16,6 +17,7 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/avro/lang/c/
 atomic_patch -p3 ${WORKSPACE}/srcdir/patches/avro-windows.patch
+atomic_patch -p3 ${WORKSPACE}/srcdir/patches/avro-examples.patch
 cmake -B build \
       -DCMAKE_INSTALL_PREFIX=${prefix} \
       -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
@@ -32,6 +34,9 @@ rm ${prefix}/lib/libavro.a
 # These are the platforms we will build for by default, unless further
 # platforms are passed in on the command line
 platforms = supported_platforms()
+# On riscv64 configure finds no jansson in the prefix at this Jansson_jll bound and
+# stops with "libjansson >=2.3 not found"; lift once the bound is a release that ships riscv64
+filter!(p -> arch(p) != "riscv64", platforms)
 
 # The products that we will ensure are always built
 products = [
