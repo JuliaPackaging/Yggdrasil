@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 13 Dec 2026 15:26:48 +0000
+Subject: [PATCH] [AIEVec] Turn on AIE2P saturation for an SRS that absorbed a
+ clamp
+
+ShiftClampTruncToSRSPattern and LowerScalarShiftClampTruncToSRS fold a
+clamp to the result's range into the SRS, which is only right if the SRS
+saturates. AIECoreToStandard writes the saturation mode to register index
+9, which is crSat on AIE2 but crPackSize on AIE2P, so on AIE2P the SRS
+wrapped around and the clamp was lost: `trunci(minsi(maxsi(shrsi(x, k))))`
+gave the same result as `trunci(shrsi(x, k))`.
+
+Mark such an SRS with a new `saturate` unit attribute. A core that contains
+one gets crSat (index 0) set on AIE2P. Other cores keep index 9, so an SRS
+that should wrap around, such as one lowered from a plain trunci, is
+unchanged; turning saturation on for every core with an SRS is what #2993
+reverted. SplitVectorLoadUpsChains now copies the attributes of the SRS it
+splits; it dropped `sign` and `roundingmode` as well.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4197
+
+ include/aie/Dialect/AIEVec/IR/AIEVecOps.td    | 10 +++-
+ .../AIE/Transforms/AIECoreToStandard.cpp      | 20 ++++----
+ .../Transforms/SplitVectorLoadUpsChains.cpp   |  4 ++
+ .../Transforms/VectorToAIEVecConversions.cpp  |  5 ++
+ .../test-srs-compound-patterns.mlir           | 28 ++++++-----
+ .../AIEVec/split-load-ups-chains-aie2p.mlir   | 12 +++++
+ .../srs_saturation_aie2p.mlir                 | 49 +++++++++++++++++++
+ 7 files changed, 104 insertions(+), 24 deletions(-)
+ create mode 100644 test/lower-to-standard/srs_saturation_aie2p.mlir
+
+diff --git a/include/aie/Dialect/AIEVec/IR/AIEVecOps.td b/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
+index 2cd8ca2..ddae29b 100644
+--- a/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
++++ b/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
+@@ -816,7 +816,8 @@ def AIEVec_SRSOp
+           DefaultValuedAttr<
+                      ConfinedAttr<AIEI32Attr, [IntMinValue<0>, IntMaxValue<1>]>,
+                      "1">:$sign,
+-          OptionalAttr<Arith_RoundingModeAttr>:$roundingmode)>,
++          OptionalAttr<Arith_RoundingModeAttr>:$roundingmode,
++          UnitAttr:$saturate)>,
+       Results<(outs AnyVectorOfNonZeroRank:$result)> {
+   let summary = "AIE srs";
+   let description = [{
+@@ -829,13 +830,18 @@ def AIEVec_SRSOp
+     The optional `roundingmode` is the rounding the op it was lowered from
+     asks for (the `roundingmode` of an arith op). The core's rounding mode is
+     set from it; without it, the compiler chooses.
++
++    Whether values out of the result's range saturate or wrap around depends
++    on the core's saturation mode. `saturate` marks an op whose result is only
++    correct with saturation on, such as one that absorbed a clamp to the
++    result's range; the core then turns saturation on.
+   }];
+   let builders = [OpBuilder<(ins "::mlir::Type":$result,
+                                 "::mlir::Value":$source, "::mlir::Value":$shift,
+                                 CArg<"uint32_t", "1">:$sign),
+                             [{
+       build($_builder, $_state, result, source, shift, sign,
+-            ::mlir::arith::RoundingModeAttr{});
++            ::mlir::arith::RoundingModeAttr{}, /*saturate=*/false);
+     }]>];
+   let hasFolder = 1;
+ }
+diff --git a/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp b/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
+index 71e0991..9491f4f 100644
+--- a/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
++++ b/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
+@@ -743,6 +743,8 @@ struct AIECoreToStandardFunc : OpConversionPattern<CoreOp> {
+     // test SSA naming.
+     bool hasSRS = false;
+     bool hasIntegerSRS = false;
++    // Whether an SRS is only correct with saturation on (its `saturate`).
++    bool needsSaturation = false;
+     bool hasBF16Matmul = false;
+     // The rounding an SRS asks for (its roundingmode, as arith encodes it),
+     // and whether two of them disagree.
+@@ -752,6 +754,8 @@ struct AIECoreToStandardFunc : OpConversionPattern<CoreOp> {
+       StringRef opName = childOp->getName().getStringRef();
+       if (opName == "aievec.srs") {
+         hasSRS = true;
++        if (childOp->hasAttr("saturate"))
++          needsSaturation = true;
+         if (auto mode = childOp->getAttrOfType<arith::RoundingModeAttr>(
+                 "roundingmode")) {
+           if (askedRounding && *askedRounding != mode.getValue())
+@@ -825,15 +829,13 @@ struct AIECoreToStandardFunc : OpConversionPattern<CoreOp> {
+             Block &entryBlock = coreFunc.getBody().front();
+             rewriter.setInsertionPointToStart(&entryBlock);
+             Location loc = op.getLoc();
+-            // Rounding register index differs between AIE2 and AIE2P:
+-            //   AIE2:  crRnd=6
+-            //   AIE2P: crRnd=1
+-            // Saturation register uses AIE2 index (9) for both architectures.
+-            // On AIE2P, index 9 maps to crPackSize (no-op for saturation),
+-            // preserving the pre-existing behavior. The AIE2P crSat fix
+-            // (index 0) requires updating downstream tests and is tracked
+-            // separately.
+-            int satRegIdx = 9;
++            // Register indices differ between AIE2 and AIE2P:
++            //   AIE2:  crSat=9, crRnd=6
++            //   AIE2P: crSat=0, crRnd=1
++            // On AIE2P, saturation is turned on only for a core with an SRS
++            // that needs it. Other cores keep the AIE2 index (9), which on
++            // AIE2P is crPackSize, so their SRS ops wrap around as before.
++            int satRegIdx = (arch == AIEArch::AIE2p && needsSaturation) ? 0 : 9;
+             int rndRegIdx = (arch == AIEArch::AIE2p) ? 1 : 6;
+             // saturation_mode::saturate = 1
+             auto cSatIdx = arith::ConstantOp::create(
+diff --git a/lib/Dialect/AIEVec/Transforms/SplitVectorLoadUpsChains.cpp b/lib/Dialect/AIEVec/Transforms/SplitVectorLoadUpsChains.cpp
+index cac2efc..48fb694 100644
+--- a/lib/Dialect/AIEVec/Transforms/SplitVectorLoadUpsChains.cpp
++++ b/lib/Dialect/AIEVec/Transforms/SplitVectorLoadUpsChains.cpp
+@@ -260,6 +260,10 @@ struct SplitVectorSrsStoreChainPattern
+     auto srsHalf1 = SRSOp::create(rewriter, loc, halfResultVecTy,
+                                   srcHalf1.getResult(), srsOp.getShift());
+ 
++    // The halves keep the sign, rounding and saturation of the original.
++    srsHalf0->setAttrs(srsOp->getAttrDictionary());
++    srsHalf1->setAttrs(srsOp->getAttrDictionary());
++
+     // Calculate offset for second half store
+     int64_t elementOffset = halfResultLanes;
+ 
+diff --git a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+index d2028c7..e195f25 100644
+--- a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
++++ b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+@@ -5052,6 +5052,9 @@ struct ShiftClampTruncToSRSPattern : OpConversionPattern<arith::TruncIOp> {
+     }
+     auto srsOp = aievec::SRSOp::create(rewriter, loc, paddedDstType, accValue,
+                                        *shiftVal, sign);
++    // The SRS takes the place of the clamp only if it saturates.
++    if (minOp)
++      srsOp.setSaturate(true);
+ 
+     Value result = srsOp.getResult();
+ 
+@@ -5169,6 +5172,8 @@ struct LowerScalarShiftClampTruncToSRS : OpConversionPattern<arith::TruncIOp> {
+     // SRS: accumulator → narrowed output with shift and sign
+     auto srsOp = aievec::SRSOp::create(rewriter, loc, srsOutType, accValue,
+                                        shiftVal, sign);
++    if (minOp)
++      srsOp.setSaturate(true);
+ 
+     // ExtElem needs 512-bit source. SRS output is 256-bit, so concat to 512.
+     unsigned extLanes = 512 / dstBits; // 64 for i8, 32 for i16
+diff --git a/test/Conversion/VectorToAIEVec/test-srs-compound-patterns.mlir b/test/Conversion/VectorToAIEVec/test-srs-compound-patterns.mlir
+index 595c8ae..bcff184 100644
+--- a/test/Conversion/VectorToAIEVec/test-srs-compound-patterns.mlir
++++ b/test/Conversion/VectorToAIEVec/test-srs-compound-patterns.mlir
+@@ -12,7 +12,9 @@
+ 
+ // Test 1: Full unsigned clamp pattern (shrsi + maxsi(0) + minsi(255) + trunci)
+ // 32×i32 → 32×i8 with unsigned saturation (sign=0)
+-// The maxsi/minsi clamp is absorbed into the SRS.
++// The maxsi/minsi clamp is absorbed into the SRS, which is marked `saturate`:
++// it is correct only with the core's saturation on. An SRS without a clamp
++// (Test 2) is not marked.
+ 
+ // CHECK-LABEL: func.func @test_srs_clamp_unsigned(
+ // CHECK-NOT: arith.shrsi
+@@ -21,7 +23,7 @@
+ // CHECK-NOT: arith.trunci
+ // CHECK: %[[SHIFT:.*]] = arith.constant 4 : i32
+ // CHECK: %[[CAST:.*]] = aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// CHECK: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
++// CHECK: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
+ // CHECK: return %[[SRS]]
+ // AIE2P-LABEL: func.func @test_srs_clamp_unsigned(
+ // AIE2P-NOT: arith.shrsi
+@@ -30,7 +32,7 @@
+ // AIE2P-NOT: arith.trunci
+ // AIE2P: %[[SHIFT:.*]] = arith.constant 4 : i32
+ // AIE2P: %[[CAST:.*]] = aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// AIE2P: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
++// AIE2P: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
+ // AIE2P: return %[[SRS]]
+ func.func @test_srs_clamp_unsigned(%arg0: vector<32xi32>) -> vector<32xi8> {
+   %c0 = arith.constant dense<0> : vector<32xi32>
+@@ -77,7 +79,7 @@ func.func @test_srs_no_clamp(%arg0: vector<16xi32>) -> vector<16xi16> {
+ // CHECK-NOT: arith.trunci
+ // CHECK: %[[SHIFT:.*]] = arith.constant 4 : i32
+ // CHECK: %[[CAST:.*]] = aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// CHECK: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] : vector<32xi32>, i32, vector<32xi8>
++// CHECK: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {saturate} : vector<32xi32>, i32, vector<32xi8>
+ // CHECK: return %[[SRS]]
+ // AIE2P-LABEL: func.func @test_srs_clamp_signed(
+ // AIE2P-NOT: arith.shrsi
+@@ -86,7 +88,7 @@ func.func @test_srs_no_clamp(%arg0: vector<16xi32>) -> vector<16xi16> {
+ // AIE2P-NOT: arith.trunci
+ // AIE2P: %[[SHIFT:.*]] = arith.constant 4 : i32
+ // AIE2P: %[[CAST:.*]] = aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// AIE2P: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] : vector<32xi32>, i32, vector<32xi8>
++// AIE2P: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {saturate} : vector<32xi32>, i32, vector<32xi8>
+ // AIE2P: return %[[SRS]]
+ func.func @test_srs_clamp_signed(%arg0: vector<32xi32>) -> vector<32xi8> {
+   %c_neg128 = arith.constant dense<-128> : vector<32xi32>
+@@ -108,7 +110,7 @@ func.func @test_srs_clamp_signed(%arg0: vector<32xi32>) -> vector<32xi8> {
+ // CHECK: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+ // CHECK: aievec.concat
+ // CHECK: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// CHECK: aievec.srs %{{.*}} : vector<32xi32>, i32, vector<32xi8>
++// CHECK: aievec.srs %{{[0-9]+}}, %{{[a-z0-9_]+}} : vector<32xi32>, i32, vector<32xi8>
+ // CHECK: aievec.concat
+ // CHECK: aievec.ext_elem
+ // AIE2P-LABEL: func.func @test_scalar_srs_no_clamp(
+@@ -117,7 +119,7 @@ func.func @test_srs_clamp_signed(%arg0: vector<32xi32>) -> vector<32xi8> {
+ // AIE2P: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+ // AIE2P: aievec.concat
+ // AIE2P: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// AIE2P: aievec.srs %{{.*}} : vector<32xi32>, i32, vector<32xi8>
++// AIE2P: aievec.srs %{{[0-9]+}}, %{{[a-z0-9_]+}} : vector<32xi32>, i32, vector<32xi8>
+ // AIE2P: aievec.concat
+ // AIE2P: aievec.ext_elem
+ func.func @test_scalar_srs_no_clamp(%arg0: i32) -> i8 {
+@@ -138,7 +140,7 @@ func.func @test_scalar_srs_no_clamp(%arg0: i32) -> i8 {
+ // CHECK: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+ // CHECK: aievec.concat
+ // CHECK: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// CHECK: aievec.srs %{{.*}} {sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
++// CHECK: aievec.srs %{{.*}} {saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
+ // CHECK: aievec.concat
+ // CHECK: aievec.ext_elem
+ // AIE2P-LABEL: func.func @test_scalar_srs_clamp_unsigned(
+@@ -149,7 +151,7 @@ func.func @test_scalar_srs_no_clamp(%arg0: i32) -> i8 {
+ // AIE2P: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+ // AIE2P: aievec.concat
+ // AIE2P: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// AIE2P: aievec.srs %{{.*}} {sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
++// AIE2P: aievec.srs %{{.*}} {saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
+ // AIE2P: aievec.concat
+ // AIE2P: aievec.ext_elem
+ func.func @test_scalar_srs_clamp_unsigned(%arg0: i32) -> i8 {
+@@ -174,7 +176,7 @@ func.func @test_scalar_srs_clamp_unsigned(%arg0: i32) -> i8 {
+ // CHECK: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+ // CHECK: aievec.concat
+ // CHECK: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// CHECK: aievec.srs %{{.*}} : vector<32xi32>, i32, vector<32xi8>
++// CHECK: aievec.srs %{{.*}} {saturate} : vector<32xi32>, i32, vector<32xi8>
+ // CHECK: aievec.concat
+ // CHECK: aievec.ext_elem
+ // AIE2P-LABEL: func.func @test_scalar_srs_clamp_signed(
+@@ -185,7 +187,7 @@ func.func @test_scalar_srs_clamp_unsigned(%arg0: i32) -> i8 {
+ // AIE2P: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+ // AIE2P: aievec.concat
+ // AIE2P: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// AIE2P: aievec.srs %{{.*}} : vector<32xi32>, i32, vector<32xi8>
++// AIE2P: aievec.srs %{{.*}} {saturate} : vector<32xi32>, i32, vector<32xi8>
+ // AIE2P: aievec.concat
+ // AIE2P: aievec.ext_elem
+ func.func @test_scalar_srs_clamp_signed(%arg0: i32) -> i8 {
+@@ -210,7 +212,7 @@ func.func @test_scalar_srs_clamp_signed(%arg0: i32) -> i8 {
+ // CHECK: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+ // CHECK: aievec.concat
+ // CHECK: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// CHECK: aievec.srs %{{.*}} {sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
++// CHECK: aievec.srs %{{.*}} {saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
+ // CHECK: aievec.concat
+ // CHECK: aievec.ext_elem
+ // AIE2P-LABEL: func.func @test_scalar_clamp_only_unsigned(
+@@ -220,7 +222,7 @@ func.func @test_scalar_srs_clamp_signed(%arg0: i32) -> i8 {
+ // AIE2P: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+ // AIE2P: aievec.concat
+ // AIE2P: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// AIE2P: aievec.srs %{{.*}} {sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
++// AIE2P: aievec.srs %{{.*}} {saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi8>
+ // AIE2P: aievec.concat
+ // AIE2P: aievec.ext_elem
+ func.func @test_scalar_clamp_only_unsigned(%arg0: i32) -> i8 {
+diff --git a/test/dialect/AIEVec/split-load-ups-chains-aie2p.mlir b/test/dialect/AIEVec/split-load-ups-chains-aie2p.mlir
+index 078651d..9e1b51f 100644
+--- a/test/dialect/AIEVec/split-load-ups-chains-aie2p.mlir
++++ b/test/dialect/AIEVec/split-load-ups-chains-aie2p.mlir
+@@ -99,6 +99,18 @@ module {
+     return
+   }
+ 
++  // The halves keep the sign, rounding mode and saturation of the SRS.
++  // CHECK-LABEL: func.func @split_srs_store_keeps_attrs
++  func.func @split_srs_store_keeps_attrs(%arg0: vector<64xi32>, %arg1: memref<128xi16>) {
++    %c0 = arith.constant 0 : index
++    %c0_i32 = arith.constant 0 : i32
++    // CHECK: aievec.srs {{.*}} {roundingmode = 2 : i32, saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi16>
++    // CHECK: aievec.srs {{.*}} {roundingmode = 2 : i32, saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi16>
++    %0 = aievec.srs %arg0, %c0_i32 {roundingmode = 2 : i32, saturate, sign = 0 : i32} : vector<64xi32>, i32, vector<64xi16>
++    vector.store %0, %arg1[%c0] : memref<128xi16>, vector<64xi16>
++    return
++  }
++
+   // CHECK-LABEL: func.func @no_split_srs_store_smaller
+   // This should not be transformed (1024-bit, not 2048-bit)
+   func.func @no_split_srs_store_smaller(%arg0: vector<32xi32>, %arg1: memref<64xi16>) {
+diff --git a/test/lower-to-standard/srs_saturation_aie2p.mlir b/test/lower-to-standard/srs_saturation_aie2p.mlir
+new file mode 100644
+index 0000000..6570d74
+--- /dev/null
++++ b/test/lower-to-standard/srs_saturation_aie2p.mlir
+@@ -0,0 +1,49 @@
++//===- srs_saturation_aie2p.mlir - AIE2P saturation mode tests ------------===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++// A core with an aievec.srs marked `saturate` turns saturation on: crSat is
++// index 0 on AIE2P. Without one, the core writes index 9 as before, which on
++// AIE2P is crPackSize, so its SRS ops wrap around.
++//===----------------------------------------------------------------------===//
++
++// RUN: aie-opt --aie-standard-lowering="tilecol=0 tilerow=2" %s | FileCheck --check-prefix=CHECK-SAT %s
++// RUN: aie-opt --aie-standard-lowering="tilecol=0 tilerow=3" %s | FileCheck --check-prefix=CHECK-WRAP %s
++
++// CHECK-SAT:  func.func @core_0_2
++// CHECK-SAT:    %[[IDX:.*]] = arith.constant 0 : i32
++// CHECK-SAT:    %[[ON:.*]] = arith.constant 1 : i32
++// CHECK-SAT:    call @llvm.aie2p.set.ctrl.reg(%[[IDX]], %[[ON]])
++// CHECK-SAT:    %[[RND:.*]] = arith.constant 1 : i32
++// CHECK-SAT:    %[[MODE:.*]] = arith.constant 9 : i32
++// CHECK-SAT:    call @llvm.aie2p.set.ctrl.reg(%[[RND]], %[[MODE]])
++
++// CHECK-WRAP:  func.func @core_0_3
++// CHECK-WRAP:    %[[IDX:.*]] = arith.constant 9 : i32
++// CHECK-WRAP:    %[[ON:.*]] = arith.constant 1 : i32
++// CHECK-WRAP:    call @llvm.aie2p.set.ctrl.reg(%[[IDX]], %[[ON]])
++// CHECK-WRAP:    %[[RND:.*]] = arith.constant 1 : i32
++// CHECK-WRAP:    %[[MODE:.*]] = arith.constant 9 : i32
++// CHECK-WRAP:    call @llvm.aie2p.set.ctrl.reg(%[[RND]], %[[MODE]])
++
++module @test_aie2p_saturation {
++  aie.device(npu2) {
++    %t02 = aie.tile(0, 2)
++    %core02 = aie.core(%t02) {
++      %c4 = arith.constant 4 : i32
++      %v = arith.constant dense<42> : vector<32xi32>
++      %s = aievec.srs %v, %c4 {saturate} : vector<32xi32>, i32, vector<32xi8>
++      aie.end
++    }
++
++    %t03 = aie.tile(0, 3)
++    %core03 = aie.core(%t03) {
++      %c4 = arith.constant 4 : i32
++      %v = arith.constant dense<42> : vector<32xi32>
++      %s = aievec.srs %v, %c4 : vector<32xi32>, i32, vector<32xi8>
++      aie.end
++    }
++  }
++}

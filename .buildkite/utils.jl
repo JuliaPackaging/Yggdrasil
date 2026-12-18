@@ -90,6 +90,7 @@ agent() = Dict(
 # peaks of concurrent jobs rarely coincide (host memory stayed near half the sum of their peaks).
 # Reserving the peak kept jobs queued on agents with hundreds of GiB free.
 const LARGE_MEMORY_PROJECTS = [
+    "A/AIE_LLVM_Toolchain",
     "A/AMDGPU_LLVM_Backend",
     "C/CUDA/CUDA_Tile",
     "C/cupynumeric",
@@ -98,14 +99,23 @@ const LARGE_MEMORY_PROJECTS = [
     "L/LLVMGPU",
     "L/libcxxwrap_julia",
     "L/libigc",
+    "L/libjulia",
     "L/libpolymake_julia",
+    "M/mlir_aie",
     "O/ONNXRuntime/ONNXRuntime_CUDA",
     "O/OpenCV/OpenCV",
     "O/OpenCV/OpenCV_CUDA",
     "V/VTK",
 ]
 
-is_large_memory(project) =
+# Single builds, as `(project, platform)`, that need more memory in projects whose other builds
+# don't. The platform is the one in the build's step label.
+const LARGE_MEMORY_BUILDS = [
+    # Links five GCC executables of riscv64 code in parallel, which takes over 16 GiB
+    ("G/GCC/GCC@14", "riscv64-linux-gnu => riscv64-linux-gnu"),
+]
+
+is_large_memory(project::AbstractString) =
     any(p -> project == p || startswith(project, p * "/"), LARGE_MEMORY_PROJECTS)
 
 large_memory_agent() = merge(agent(), Dict(
@@ -179,7 +189,20 @@ struct BB2BuildStep <: AbstractBuildStep
     platform::String
     build_hash::String
     dependencies::Vector{String}
+    # The registry snapshots that `build_hash` was computed against (see `scheduler.jl`)
+    registry_hashes::String
+    # The archives this build exports, and what they hold (see `archives()` in `scheduler.jl`)
+    archives::Vector{String}
 end
+
+# Pins the registries of a BinaryBuilder2 session to the snapshots that `scheduler.jl`
+# computed the build and package hashes against, so that it computes the same hashes.
+registry_hashes_flag(registry_hashes::AbstractString) =
+    isempty(registry_hashes) ? "" : "--registry-hashes=$(registry_hashes)"
+
+is_large_memory(bs::AbstractBuildStep) =
+    is_large_memory(bs.project) || (bs.project, bs.platform) in LARGE_MEMORY_BUILDS
+
 step_key(bs::BB2BuildStep) = "$(safe_name(bs.project))--$(bs.build_hash[5:13])"
 universe_name(bs::BB2BuildStep) = "$(safe_name(bs.project))-$(YGGDRASIL_COMMIT)"
 
@@ -198,7 +221,7 @@ function render(bs::AbstractBuildStep)
     if isa(bs, BB1BuildStep)
         build_sh_args = "$(bs.platform)"
     else
-        build_sh_args = "$(universe_flag(bs)) --build-hashes=$(bs.build_hash) --archive-dir=products"
+        build_sh_args = "$(universe_flag(bs)) --build-hashes=$(bs.build_hash) $(registry_hashes_flag(bs.registry_hashes)) --archive-dir=products"
     end
 
     build_env = merge(env(), Dict(
@@ -214,11 +237,15 @@ function render(bs::AbstractBuildStep)
         # Set the julia project to either the BB1 or BB2 project
         "JULIA_PROJECT_RELATIVE" => julia_project_relative(bs),
     ))
+    if IS_PR
+        # For the `ContentsStep`.  BinaryBuilder's tarballs tell what they are by their names.
+        build_env["SUMMARIZE_CONTENTS"] = isa(bs, BB1BuildStep) ? "true" : join(bs.archives, "\n")
+    end
 
     return Dict(
         :key => step_key(bs),
         :label => "build -- $(bs.name) -- $(bs.platform)",
-        :agents => is_large_memory(bs.project) ? large_memory_agent() : agent(),
+        :agents => is_large_memory(bs) ? large_memory_agent() : agent(),
         :plugins => build_plugins,
         :timeout_in_minutes => 300,
         :priority => IS_PR ? -2 : -1,
@@ -232,6 +259,33 @@ function render(bs::AbstractBuildStep)
         :artifacts => [
             "$(bs.project)/products/*"
         ]
+    )
+end
+
+# Compares the contents of a project's tarballs with those of the JLL's previous release, from
+# the summaries that its build steps wrote, see `.ci/contents_diff/`.
+struct ContentsStep <: AbstractStep
+    project::String
+    dependencies::Vector{<:AbstractBuildStep}
+    allow_drop::Bool
+end
+step_key(cs::ContentsStep) = limit_key_length("contents--$(safe_name(cs.project))")
+
+function render(cs::ContentsStep)
+    return Dict(
+        :key => step_key(cs),
+        :label => ":mag: compare contents -- $(basename(cs.project))",
+        :depends_on => step_key.(cs.dependencies),
+        :agents => agent(),
+        :plugins => plugins(julia_version(first(cs.dependencies))),
+        :timeout_in_minutes => 15,
+        # A missing summary is reported by `check.jl`, so a download without matches is fine
+        :commands => ["""
+        SUMMARIES="\$(mktemp -d)"
+        buildkite-agent artifact download "$(cs.project)/products/*.contents.toml" "\${SUMMARIES}" || echo "No summaries"
+        julia .ci/contents_diff/check.jl $(cs.project) "\${SUMMARIES}"$(cs.allow_drop ? " --allow-drop" : "")
+        """],
+        :env => env(),
     )
 end
 
@@ -258,6 +312,9 @@ struct BB2RegisterStep <: AbstractRegisterStep
 
     # Build steps, and the step keys of other registrations
     dependencies::Vector{Union{AbstractStep,String}}
+
+    # The registry snapshots that the builds' hashes were computed against (see `scheduler.jl`)
+    registry_hashes::String
 end
 bb2_register_key(name::AbstractString) = limit_key_length("register-bb2-$(safe_name(name))")
 step_key(rs::BB2RegisterStep) = bb2_register_key(rs.name)
@@ -271,6 +328,9 @@ function render(rs::AbstractRegisterStep)
         register_env["PROJECT"] = rs.project
     else
         register_env["PROJECTS"] = join(rs.projects, " ")
+        # Without these, a registry update since the builds would change their hashes, and
+        # registration would rebuild them instead of using their artifacts
+        register_env["BB2_REGISTRY_HASHES"] = rs.registry_hashes
     end
     register_env["BUILD_ID"] = get(ENV, "BUILDKITE_BUILD_ID", "")
     register_env["JULIA_PROJECT_RELATIVE"] = julia_project_relative(rs)
@@ -324,6 +384,8 @@ struct BB2PackageStep <: AbstractStep
     dependencies::Vector{AbstractStep}
     build_hashes::Vector{String}
     package_hashes::Vector{String}
+    # The registry snapshots that these hashes were computed against (see `scheduler.jl`)
+    registry_hashes::String
 end
 step_key(::BB2PackageStep) = "package-bb2-jlls"
 
@@ -335,12 +397,13 @@ function render(ps::BB2PackageStep)
         :agents => agent(),
         :plugins => plugins(BB2_JULIA_VERSION),
         :timeout_in_minutes => 90,
-        :commands => [join([
+        :commands => [join(filter(!isempty, [
             ".ci/bb2_project/load_check/package_jlls.sh",
             "--build-hashes=$(join(ps.build_hashes, ","))",
             "--package-hashes=$(join(ps.package_hashes, ","))",
+            registry_hashes_flag(ps.registry_hashes),
             ps.projects...,
-        ], " ")],
+        ]), " ")],
         :env => env(),
         :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
     )

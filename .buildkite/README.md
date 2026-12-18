@@ -66,7 +66,10 @@ in the trusted registration job.
   on the latest Julia release.  On `master`, the registration doesn't wait for
   these checks.  The checks run on x86_64 Linux (glibc) agents, so only JLLs
   with an artifact for that platform (or for `any`) are checked; a build with
-  none, e.g. one for Windows only, gets no load-check steps at all.
+  none, e.g. one for Windows only, gets no load-check steps at all.  The checks wait
+  only for the builds of those artifacts and, of a JLL's cross-compilers for
+  different targets, only for one: the one that targets x86_64 Linux (glibc)
+  itself, if there is one.
 * **BinaryBuilder (v1) projects** are load-checked the same way, on PRs only,
   on each platform in `BB1_LOAD_CHECK_PLATFORMS` (see [`utils.jl`](./utils.jl))
   that they build for, which is only x86_64 Linux (glibc) as this Buildkite
@@ -81,6 +84,30 @@ in the trusted registration job.
   is at most the Julia that runs BinaryBuilder here.  x86_64 Linux (glibc)
   also checks the `any` JLLs.  There is no check for a
   `[skip build]` commit, or for the projects in `REUSE_TARBALLS`.
+* **Contents comparison:** on PRs, the tarballs of a project are compared with
+  those of the JLL's previous release (see
+  [`.ci/contents_diff/`](../.ci/contents_diff/)), since a build that can't find an
+  optional dependency usually goes on without it and succeeds.  What is compared
+  are the names of the libraries and executables, and of the libraries that each
+  of them links, other than those of the OS and the compiler.  Each build job
+  downloads the previous release for its platform and uploads a summary of both,
+  `*.contents.toml`; that never fails the build.  BinaryBuilder2 names its
+  archives by hashes, so `scheduler.jl` tells each build job which JLL, artifact,
+  version and platform they are.  Then one step per project compares the
+  summaries of all platforms, for each artifact of each JLL:
+
+  | What | How it is reported |
+  | --- | --- |
+  | lost on some platforms, while others still have it | error: the step fails |
+  | lost on every platform that had it | warning |
+  | a comparison that failed | warning |
+  | a library or executable that at most a quarter of the platforms lack, if it, the platform or the JLL is new | info |
+  | the same, but the previous release lacked it already | only in the step's log |
+
+  `[drop contents]` in the message of the PR's last commit turns the error into a
+  warning.  The tests are
+  `julia --project=.ci/bb1_project .ci/contents_diff/test/runtests.jl`; they also
+  run with `.ci/bb2_project`.
 * The `build_step` and `trigger_registration_step` helpers live in
   [`utils.jl`](./utils.jl).
 * Builds upload tarballs and their metadata sidecars as Buildkite artifacts.

@@ -7,7 +7,7 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "CUDA_Compiler"
-version = v"0.6.8"
+version = v"0.6.9"
 
 const toolkit_versions = [CUDA.cuda_full_versions; CUDA.cuda_prerelease_versions]
 const compiler_versions = filter(v -> v >= v"11.4" || Base.thisminor(v) == v"10.2", toolkit_versions)
@@ -278,5 +278,3 @@ for (i,build) in enumerate(builds)
                    julia_compat="1.10", lazy_artifacts=true,
                    augment_platform_block, build.init_block)
 end
-
-# bump

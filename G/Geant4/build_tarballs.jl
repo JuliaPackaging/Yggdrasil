@@ -6,12 +6,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "Geant4"
-version = v"11.4.1"
+version = v"11.5.0"
 
 # Collection of sources required to build
 sources = [
     ArchiveSource("https://gitlab.cern.ch/geant4/geant4/-/archive/v$(version)/geant4-v$(version).tar.gz",
-                  "99dcf5f9d4f806fb8c4fde85cb2674a42e4ca19833143464ff7efa55c1852140"),
+                  "4f2551bca6d6d6a22c4b1855e2dc79d3e33a488bc5085f74fffeb35e997b95a9"),
     DirectorySource("./bundled")
 ]
 
@@ -42,6 +42,12 @@ cmake -DCMAKE_INSTALL_PREFIX=${prefix} \
     ..
 make -j${nproc}
 make install
+
+# geant4-config refers to dependencies (expat, xerces-c, zlib, OpenGL/X11) by absolute
+# paths inside the build sysroot, which do not exist on the user's machine.
+if [[ -f ${bindir}/geant4-config ]]; then
+    sed -i -E 's#(-I)?/opt/[^/ ]+/[^/ ]+/sys-root/[^ "]*##g' ${bindir}/geant4-config
+fi
 
 install_license ../LICENSE
 """

@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "DAQP"
-version = v"0.12.0"
+version = v"0.12.1"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/darnstrom/daqp.git", "f15cfdd2d2e2168c2766ad468231fa6bc68eb953"; tag="v$(version)")
+    GitSource("https://github.com/darnstrom/daqp.git", "08b456a40387969999c977dc51a6b4cbf4569deb"; tag="v$(version)")
 ]
 
 # Bash recipe for building across all platforms

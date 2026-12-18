@@ -45,9 +45,17 @@ if [[ ${target} == *mingw* ]]; then
    # Our mingw32 headers are too old; we need to define `SIO_UDP_NETRESET` manually
    # (This constant is `0x80000000 | 0x18000000 | 15`.)
    export CFLAGS='-DSIO_UDP_NETRESET=2550136847UL'
+
+   # Don't bake build-machine paths (`/workspace/destdir/...`) into OPENSSLDIR,
+   # ENGINESDIR and MODULESDIR on Windows.  With `OSSL_WINCTX` (OpenSSL >= 3.4)
+   # they are read at runtime from the registry key
+   # `HKLM\SOFTWARE\WOW6432Node\OpenSSL-<major>.<minor>-julia` instead, as the
+   # upstream installer does; see NOTES-WINDOWS.md.  `OPENSSL_CONF` and
+   # `OPENSSL_MODULES` still work as before.
+   WINCTX_FLAGS="-DOSSL_WINCTX=julia"
 fi
 
-./Configure shared --prefix=$prefix --libdir=${libdir} $(translate_target)
+./Configure shared --prefix=$prefix --libdir=${libdir} $(translate_target) ${WINCTX_FLAGS}
 make -j${nproc}
 make install_sw
 

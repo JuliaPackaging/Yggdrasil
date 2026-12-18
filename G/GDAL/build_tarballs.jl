@@ -7,7 +7,7 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "GDAL"
-upstream_version = v"3.13.3"
+upstream_version = v"3.13.4"
 # The version offset is used for two purposes:
 # - If we need to release multiple jll packages for the same GDAL
 #   library (usually for weird packaging reasons) then we increase the
@@ -199,33 +199,34 @@ products = [
 dependencies = [
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll", uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")),
     Dependency("Arrow_jll"; compat="24.0.0"),
-    Dependency("Blosc_jll"; compat="1.21.7"),
-    Dependency("Expat_jll"; compat="2.6.5"),
-    Dependency("GEOS_jll"; compat="3.13.1"),
+    Dependency("Blosc_jll"; compat="1.21.8"),
+    Dependency("Expat_jll"; compat="2.11.0"),
+    Dependency("GEOS_jll"; compat="3.15.1"),
+    # HDF4_jll 5.4.0 (upstream 4.4.0) changed the API (e.g. `Vgetclass`); GDAL 3.13 does not support it yet
     Dependency("HDF4_jll"; compat="4.3.1"),
-    Dependency("HDF5_jll"; compat="2.2.1"),
-    Dependency("LERC_jll"; compat="4.0.1"),
+    Dependency("HDF5_jll"; compat="2.3.0"),
+    Dependency("LERC_jll"; compat="4.3.1"),
     Dependency("LibCURL_jll"; compat="7.73,8"),
-    Dependency("LibPQ_jll"; compat="16.8"),
-    Dependency("Libtiff_jll"; compat="4.7.2"),
-    Dependency("Lz4_jll"; compat="1.10.1"),
-    Dependency("NetCDF_jll"; compat="401.1000.101"),
-    Dependency("OpenJpeg_jll"; compat="2.5.4"),
+    Dependency("LibPQ_jll"; compat="16.16"),
+    Dependency("Libtiff_jll"; compat="4.7.3"),
+    Dependency("Lz4_jll"; compat="1.11.1"),
+    Dependency("NetCDF_jll"; compat="401.1000.102"),
+    Dependency("OpenJpeg_jll"; compat="2.5.5"),
     Dependency("PCRE2_jll"; compat="10.42.0"),
-    Dependency("PROJ_jll"; compat="902.500.100"),
+    Dependency("PROJ_jll"; compat="902.900.0"),
     Dependency("Qhull_jll"; compat="10008.0.1004"),
-    Dependency("SQLite_jll"; compat="3.48.0"),
+    Dependency("SQLite_jll"; compat="3.54.1"),
     # We had to restrict compat with XML2 because of ABI breakage:
     # https://github.com/JuliaPackaging/Yggdrasil/pull/10965#issuecomment-2798501268
     # Updating to `compat="~2.14.1"` is likely possible without problems but requires rebuilding this package
     Dependency("XML2_jll"; compat="~2.13.6"),
-    Dependency("XZ_jll"; compat="5.8.3"),
+    Dependency("XZ_jll"; compat="5.8.5"),
     Dependency("Zlib_jll"; compat="1.2.12"),
-    Dependency("Zstd_jll"; compat="1.5.7"),
+    Dependency("Zstd_jll"; compat="1.6.0"),
     Dependency("grok_jll"; compat="20.3.7"),
     Dependency("libgeotiff_jll"; compat="100.702.400"),
-    Dependency("libpng_jll"; compat="1.6.58"),
-    Dependency("libwebp_jll"; compat="1.5.0"),
+    Dependency("libpng_jll"; compat="1.6.59"),
+    Dependency("libwebp_jll"; compat="1.6.1"),
     Dependency("muparser_jll"; compat="2.3.5"),
     # Disable exprtk on Windows, it exports too many symbols (21086, with at most 65535 allowed)
     BuildDependency("exprtk_jll", platforms=filter(!Sys.iswindows, platforms)),
@@ -248,7 +249,5 @@ append!(dependencies, platform_dependencies)
 # that the CPU supports respective hardware instructions so that we
 # don't need soft-fp from libgcc.
 #
-# NOTE: Require at least Julia 1.9 because we use a PCRE2_jll that is
-# not available on earlier versions.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               augment_platform_block, julia_compat="1.9", preferred_gcc_version=v"11")
+               augment_platform_block, julia_compat="1.10", preferred_gcc_version=v"11")

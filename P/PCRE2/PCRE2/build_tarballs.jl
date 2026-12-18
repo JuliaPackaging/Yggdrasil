@@ -1,4 +1,7 @@
+using BinaryBuilder2
+
 include("../common.jl")
 
-# We bump the patch version because this package no longer provides the 16-bit and 32-bit libraries
-build_pcre2(ARGS, "PCRE2", v"10.49.1", [8])
+# Julia 1.9 would select the `sanitize+memory` artifact on x86_64-linux-gnu
+# (it picks the lexicographically last matching triplet), so require Julia 1.10.
+build_pcre2(ARGS, "PCRE2", v"10.50.0", [8]; julia_compat="1.10")

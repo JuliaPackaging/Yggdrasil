@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 13 Dec 2026 17:25:47 +0000
+Subject: [PATCH] [AIE2P] Legalize selects with a vector condition
+
+A G_SELECT with a vector condition, which an integer vector min/max or an
+icmp + select becomes, failed on aie2p at every width: below 512 bits
+legalizeG_SELECT padded the data but not the condition (an assertion in
+validateSelectOp), and at 512 bits the select was "legal" but had no
+instruction for a per-lane condition (UNREACHABLE in RegBankSelect, or
+"cannot select").
+
+At 512 bits it is now a G_AIE_VSEL, whose mask is the condition bitcast
+to a scalar. Narrower selects with a vector condition are scalarized, as
+are vector compares that have no 512-bit form; a <32 x s32> compare is
+split into two 512-bit ones.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1594
+
+ llvm/lib/Target/AIE/AIELegalizerHelper.cpp    |  22 +-
+ .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |  15 +-
+ .../AIE/aie2p/vector-select-lane-mask.ll      | 188 ++++++++++++++++++
+ 3 files changed, 223 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/vector-select-lane-mask.ll
+
+diff --git a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+index 97829211b..c2ac3a841 100644
+--- a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
++++ b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+@@ -1867,6 +1867,7 @@ bool AIELegalizerHelper::legalizeLoopDecrement(LegalizerHelper &Helper,
+ // Legalize < MaxBitSize-bit G_SELECT
+ // Expand the source vectors to MaxBitSize-bits by padding it with undefs.
+ // For pointer selects, convert to s32 select with PTRTOINT/INTTOPTR.
++// A MaxBitSize-bit select with a vector condition becomes a VSEL.
+ bool AIELegalizerHelper::legalizeG_SELECT(LegalizerHelper &Helper,
+                                           MachineInstr &MI,
+                                           const unsigned MaxBitSize) const {
+@@ -1876,9 +1877,28 @@ bool AIELegalizerHelper::legalizeG_SELECT(LegalizerHelper &Helper,
+   const Register DstReg = MI.getOperand(0).getReg();
+   const LLT DstTy = MRI.getType(DstReg);
+ 
++  // VSEL takes the lane mask in a scalar register, one bit per lane: bit I set
++  // selects lane I of its second operand.
++  const Register CondReg = MI.getOperand(1).getReg();
++  const LLT CondTy = MRI.getType(CondReg);
++  if (CondTy.isVector()) {
++    assert(DstTy.getSizeInBits() == MaxBitSize &&
++           CondTy.getNumElements() == DstTy.getNumElements() &&
++           "Expected a full-width select with a lane mask");
++    const unsigned NumLanes = CondTy.getNumElements();
++    Register Mask =
++        MIRBuilder.buildBitcast(LLT::scalar(NumLanes), CondReg).getReg(0);
++    if (NumLanes < 32)
++      Mask = MIRBuilder.buildZExt(S32, Mask).getReg(0);
++    MIRBuilder.buildInstr(
++        ST.getInstrInfo()->getGenericVSelOpcode(), {DstReg},
++        {MI.getOperand(3).getReg(), MI.getOperand(2).getReg(), Mask});
++    MI.eraseFromParent();
++    return true;
++  }
++
+   // Handle pointer selects by converting to s32
+   if (DstTy.isPointer()) {
+-    const Register CondReg = MI.getOperand(1).getReg();
+     const Register TrueReg = MI.getOperand(2).getReg();
+     const Register FalseReg = MI.getOperand(3).getReg();
+ 
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+index 6865a0779..a15c41d29 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+@@ -205,7 +205,12 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+       .legalFor({{S32, S32}, {S32, P0}})
+       .clampScalar(0, S32, S32)
+       .clampScalar(1, S32, S32)
+-      .customFor({{V32S1, V32S16}, {V64S1, V64S8}, {V16S1, V16S32}});
++      .customFor({{V32S1, V32S16}, {V64S1, V64S8}, {V16S1, V16S32}})
++      // The vector unit compares 512-bit vectors only.
++      .fewerElementsIf(
++          typeIs(1, V32S32),
++          [=](const LegalityQuery &Query) { return std::make_pair(0, V16S1); })
++      .scalarize(0);
+ 
+   getActionDefinitionsBuilder(G_FCMP)
+       .clampScalar(0, S32, S32)
+@@ -351,7 +356,15 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+                                                     SrcTy.getElementType()));
+           });
+ 
++  // A select with a vector condition picks each lane on its own. At 512 bits
++  // it is a VSEL; narrower vectors, whose compares have no vector form either,
++  // are scalarized.
++  const LegalityPredicate HasLaneMask = [=](const LegalityQuery &Query) {
++    return Query.Types[0].isVector() && Query.Types[1].isVector();
++  };
+   getActionDefinitionsBuilder(G_SELECT)
++      .customIf(all(HasLaneMask, typeInSet(0, {V16S32, V32S16, V64S8})))
++      .scalarizeIf(all(HasLaneMask, vectorSmallerThan(0, 512)), 0)
+       .bitcastIf(
+           [=](const LegalityQuery &Query) {
+             const LLT &ResTy = Query.Types[0];
+diff --git a/llvm/test/CodeGen/AIE/aie2p/vector-select-lane-mask.ll b/llvm/test/CodeGen/AIE/aie2p/vector-select-lane-mask.ll
+new file mode 100644
+index 000000000..288cb985f
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/vector-select-lane-mask.ll
+@@ -0,0 +1,188 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++;
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++; A select with a vector condition: VSEL with the compare's lane mask at 512
++; bits, lane by lane below.
++; RUN: llc -O2 -mtriple=aie2p --issue-limit=1 %s -o - | FileCheck %s
++
++define <16 x i32> @select_icmp_v16i32(<16 x i32> %a, <16 x i32> %b) {
++; CHECK-LABEL: select_icmp_v16i32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; CHECK-NEXT:    nopx // Delay Slot 5
++; CHECK-NEXT:    vlt.32 r16, x2, x4, vaddsign1 // Delay Slot 4
++; CHECK-NEXT:    nop // Delay Slot 3
++; CHECK-NEXT:    vsel.32 x0, x4, x2, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %m = icmp slt <16 x i32> %a, %b
++  %r = select <16 x i1> %m, <16 x i32> %a, <16 x i32> %b
++  ret <16 x i32> %r
++}
++
++define <32 x i16> @select_icmp_v32i16(<32 x i16> %a, <32 x i16> %b) {
++; CHECK-LABEL: select_icmp_v32i16:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; CHECK-NEXT:    nopx // Delay Slot 5
++; CHECK-NEXT:    vlt.16 r16, x2, x4, vaddsign0 // Delay Slot 4
++; CHECK-NEXT:    nop // Delay Slot 3
++; CHECK-NEXT:    vsel.16 x0, x4, x2, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %m = icmp ult <32 x i16> %a, %b
++  %r = select <32 x i1> %m, <32 x i16> %a, <32 x i16> %b
++  ret <32 x i16> %r
++}
++
++define <64 x i8> @select_icmp_v64i8(<64 x i8> %a, <64 x i8> %b) {
++; CHECK-LABEL: select_icmp_v64i8:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; CHECK-NEXT:    vsub.8 x0, x2, x4 // Delay Slot 5
++; CHECK-NEXT:    veqz.8 r1:r0, x0 // Delay Slot 4
++; CHECK-NEXT:    nop // Delay Slot 3
++; CHECK-NEXT:    vsel.8 x0, x4, x2, r1:r0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %m = icmp eq <64 x i8> %a, %b
++  %r = select <64 x i1> %m, <64 x i8> %a, <64 x i8> %b
++  ret <64 x i8> %r
++}
++
++define <16 x i32> @smax_v16i32(<16 x i32> %a, <16 x i32> %b) {
++; CHECK-LABEL: smax_v16i32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; CHECK-NEXT:    nopx // Delay Slot 5
++; CHECK-NEXT:    vlt.32 r16, x4, x2, vaddsign1 // Delay Slot 4
++; CHECK-NEXT:    nop // Delay Slot 3
++; CHECK-NEXT:    vsel.32 x0, x4, x2, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call <16 x i32> @llvm.smax.v16i32(<16 x i32> %a, <16 x i32> %b)
++  ret <16 x i32> %r
++}
++
++define <64 x i8> @umin_v64i8(<64 x i8> %a, <64 x i8> %b) {
++; CHECK-LABEL: umin_v64i8:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; CHECK-NEXT:    nopx // Delay Slot 5
++; CHECK-NEXT:    vlt.8 r1:r0, x2, x4, vaddsign0 // Delay Slot 4
++; CHECK-NEXT:    nop // Delay Slot 3
++; CHECK-NEXT:    vsel.8 x0, x4, x2, r1:r0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call <64 x i8> @llvm.umin.v64i8(<64 x i8> %a, <64 x i8> %b)
++  ret <64 x i8> %r
++}
++
++define i32 @reduce_smax_v16i32(<16 x i32> %a) {
++; CHECK-LABEL: reduce_smax_v16i32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nops ; vmov wl2, wh0
++; CHECK-NEXT:    vmov wh2, wh0
++; CHECK-NEXT:    vlt.32 r16, x2, x0, vaddsign1
++; CHECK-NEXT:    mova r0, #16
++; CHECK-NEXT:    vsel.32 x0, x2, x0, r16
++; CHECK-NEXT:    mova r16, #15
++; CHECK-NEXT:    vshift x2, x0, x0, r0
++; CHECK-NEXT:    mova r0, #48
++; CHECK-NEXT:    vshift x4, x0, x2, r0
++; CHECK-NEXT:    vsel.32 x2, x4, x2, r16
++; CHECK-NEXT:    vmov wh2, wl2
++; CHECK-NEXT:    vlt.32 r16, x2, x0, vaddsign1
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    vsel.32 x0, x2, x0, r16
++; CHECK-NEXT:    vextbcst.64 x2, x0, #1
++; CHECK-NEXT:    vlt.32 r16, x2, x0, vaddsign1
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    vsel.32 x0, x2, x0, r16
++; CHECK-NEXT:    vextbcst.32 x2, x0, #1
++; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    vlt.32 r16, x2, x0, vaddsign1 // Delay Slot 5
++; CHECK-NEXT:    nop // Delay Slot 4
++; CHECK-NEXT:    vsel.32 x0, x2, x0, r16 // Delay Slot 3
++; CHECK-NEXT:    vextract.32 r0, x0, #0, vaddsign1 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call i32 @llvm.vector.reduce.smax.v16i32(<16 x i32> %a)
++  ret i32 %r
++}
++
++define <32 x i32> @select_icmp_v32i32(<32 x i32> %a, <32 x i32> %b) {
++; CHECK-LABEL: select_icmp_v32i32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; ret lr; nopm ; nops
++; CHECK-NEXT:    vlt.32 r16, x8, x6, vaddsign1 // Delay Slot 5
++; CHECK-NEXT:    vlt.32 r17, x9, x7, vaddsign1 // Delay Slot 4
++; CHECK-NEXT:    vsel.32 x4, x8, x6, r16 // Delay Slot 3
++; CHECK-NEXT:    vsel.32 x5, x9, x7, r17 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %m = icmp sgt <32 x i32> %a, %b
++  %r = select <32 x i1> %m, <32 x i32> %a, <32 x i32> %b
++  ret <32 x i32> %r
++}
++
++define <4 x i32> @smax_v4i32(<4 x i32> %a, <4 x i32> %b) {
++; CHECK-LABEL: smax_v4i32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopx ; vextract.32 r1, x2, #1, vaddsign1
++; CHECK-NEXT:    vextract.32 r3, x4, #1, vaddsign1
++; CHECK-NEXT:    vextract.32 r4, x4, #2, vaddsign1
++; CHECK-NEXT:    vextract.32 r0, x2, #0, vaddsign1
++; CHECK-NEXT:    vextract.32 r2, x4, #0, vaddsign1
++; CHECK-NEXT:    vextract.32 r5, x4, #3, vaddsign1
++; CHECK-NEXT:    lt r27, r2, r0
++; CHECK-NEXT:    sel.nez r0, r0, r2, r27
++; CHECK-NEXT:    lt r27, r3, r1
++; CHECK-NEXT:    vextract.32 r2, x2, #2, vaddsign1
++; CHECK-NEXT:    sel.nez r1, r1, r3, r27
++; CHECK-NEXT:    vpush.hi.32 x0, x0, r0
++; CHECK-NEXT:    mova r0, #48
++; CHECK-NEXT:    vextract.32 r3, x2, #3, vaddsign1
++; CHECK-NEXT:    lt r27, r4, r2
++; CHECK-NEXT:    vpush.hi.32 x0, x0, r1
++; CHECK-NEXT:    sel.nez r2, r2, r4, r27
++; CHECK-NEXT:    lt r27, r5, r3
++; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    sel.nez r3, r3, r5, r27 // Delay Slot 5
++; CHECK-NEXT:    vpush.hi.32 x0, x0, r2 // Delay Slot 4
++; CHECK-NEXT:    vpush.hi.32 x0, x0, r3 // Delay Slot 3
++; CHECK-NEXT:    vshift x0, x0, x0, r0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call <4 x i32> @llvm.smax.v4i32(<4 x i32> %a, <4 x i32> %b)
++  ret <4 x i32> %r
++}
++
++define <4 x i32> @select_icmp_v4i32(<4 x i32> %a, <4 x i32> %b) {
++; CHECK-LABEL: select_icmp_v4i32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopx ; vextract.32 r1, x2, #1, vaddsign1
++; CHECK-NEXT:    vextract.32 r3, x4, #1, vaddsign1
++; CHECK-NEXT:    vextract.32 r4, x4, #2, vaddsign1
++; CHECK-NEXT:    vextract.32 r0, x2, #0, vaddsign1
++; CHECK-NEXT:    vextract.32 r2, x4, #0, vaddsign1
++; CHECK-NEXT:    vextract.32 r5, x4, #3, vaddsign1
++; CHECK-NEXT:    lt r27, r0, r2
++; CHECK-NEXT:    sel.nez r0, r0, r2, r27
++; CHECK-NEXT:    lt r27, r1, r3
++; CHECK-NEXT:    vextract.32 r2, x2, #2, vaddsign1
++; CHECK-NEXT:    sel.nez r1, r1, r3, r27
++; CHECK-NEXT:    vpush.hi.32 x0, x0, r0
++; CHECK-NEXT:    mova r0, #48
++; CHECK-NEXT:    vextract.32 r3, x2, #3, vaddsign1
++; CHECK-NEXT:    lt r27, r2, r4
++; CHECK-NEXT:    vpush.hi.32 x0, x0, r1
++; CHECK-NEXT:    sel.nez r2, r2, r4, r27
++; CHECK-NEXT:    lt r27, r3, r5
++; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    sel.nez r3, r3, r5, r27 // Delay Slot 5
++; CHECK-NEXT:    vpush.hi.32 x0, x0, r2 // Delay Slot 4
++; CHECK-NEXT:    vpush.hi.32 x0, x0, r3 // Delay Slot 3
++; CHECK-NEXT:    vshift x0, x0, x0, r0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %m = icmp slt <4 x i32> %a, %b
++  %r = select <4 x i1> %m, <4 x i32> %a, <4 x i32> %b
++  ret <4 x i32> %r
++}

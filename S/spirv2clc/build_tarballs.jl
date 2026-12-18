@@ -6,12 +6,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "spirv2clc"
-version = v"0.2.8"
+version = v"0.2.9"
 
 # Collection of sources required to build spirv2clc
 sources = [
     GitSource("https://github.com/JuliaGPU/spirv2clc",
-              "4c45134def589b751dc13a49a1c096c42c5ef13e")
+              "488c1fdb32173055293a3d998d0196a5abf158ed")
 ]
 
 # Bash recipe for building across all platforms

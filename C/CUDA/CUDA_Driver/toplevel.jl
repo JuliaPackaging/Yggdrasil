@@ -30,21 +30,27 @@ function inspect_driver(driver, deps=String[]; inspect_devices::Bool=false)
     # without a matching artifact (or before this module has been initialized).
     @isdefined(cuda_inspect_driver_path) || return nothing
     cmd = `$cuda_inspect_driver_path $driver $inspect_devices $deps`
-    out = IOBuffer()
-    err = IOBuffer()
+    # read the output from pipes until EOF: on Julia 1.10, `run` with an `IOBuffer` as
+    # stdout returns before the output has been copied into it (JuliaLang/julia#52461)
+    out = Pipe()
+    err = Pipe()
     proc = try
-        run(pipeline(ignorestatus(cmd); stdout=out, stderr=err))
+        run(pipeline(ignorestatus(cmd); stdout=out, stderr=err); wait=false)
     catch _
         # spawn failure (e.g. missing or non-executable helper)
         @debug "Could not launch the driver inspection helper for $driver"
         return nothing
     end
+    close(out.in)
+    close(err.in)
+    err_task = @async read(err, String)
+    lines = readlines(out)
+    wait(proc)
+    reason = strip(fetch(err_task))
     if !success(proc)
-        reason = strip(String(take!(err)))
         @debug "Inspection of driver $driver failed" * (isempty(reason) ? "" : ": $reason")
         return nothing
     end
-    lines = readlines(seekstart(out))
     if length(lines) < 2
         @debug "Inspection of driver $driver returned unexpected output"
         return nothing

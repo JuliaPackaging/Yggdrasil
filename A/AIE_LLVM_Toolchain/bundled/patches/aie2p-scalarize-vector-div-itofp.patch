@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 13 Dec 2026 17:29:09 +0000
+Subject: [PATCH] [AIE2P] Scalarize vector division and int-to-float conversion
+
+Vector G_SDIV / G_UDIV / G_SREM / G_UREM and G_SITOFP / G_UITOFP had
+scalar rules only, so llc stopped with "unable to legalize instruction".
+The vector unit has neither operation: compute them lane by lane with
+the scalar libcalls, as the scalar rules already do.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1595
+
+ .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |  3 +
+ .../AIE/aie2p/vector-div-itofp-scalarized.ll  | 55 +++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/vector-div-itofp-scalarized.ll
+
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+index a15c41d29..82027a125 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+@@ -222,6 +222,7 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+ 
+   getActionDefinitionsBuilder({G_SITOFP, G_UITOFP})
+       .libcallForCartesianProduct({S32, S64})
++      .scalarize(0)
+       .clampScalar(1, S32, S64)
+       .widenScalarToNextPow2(1)
+       .clampScalar(0, S32, S64);
+@@ -473,8 +474,10 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+   // FIXME: G_SMULO, G_UMULO support
+   getActionDefinitionsBuilder({G_UMULH, G_SMULH}).lower();
+ 
++  // The vector unit has no division: divide the lanes one by one.
+   getActionDefinitionsBuilder({G_SDIV, G_UDIV, G_SREM, G_UREM})
+       .libcallFor({S32, S64})
++      .scalarize(0)
+       .widenScalarToNextPow2(0)
+       .clampScalar(0, S32, S64);
+ 
+diff --git a/llvm/test/CodeGen/AIE/aie2p/vector-div-itofp-scalarized.ll b/llvm/test/CodeGen/AIE/aie2p/vector-div-itofp-scalarized.ll
+new file mode 100644
+index 000000000..2a6259596
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/vector-div-itofp-scalarized.ll
+@@ -0,0 +1,55 @@
++;
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++; The vector unit has no division or int-to-float conversion: vector forms
++; are computed lane by lane with the scalar libcalls.
++; RUN: llc -O2 -mtriple=aie2p %s -o - | FileCheck %s
++
++; CHECK-LABEL: sdiv_v16i32:
++; CHECK-COUNT-16: jl #__divsi3
++; CHECK-NOT: jl #__divsi3
++; CHECK: .Lfunc_end
++define <16 x i32> @sdiv_v16i32(<16 x i32> %a, <16 x i32> %b) {
++  %r = sdiv <16 x i32> %a, %b
++  ret <16 x i32> %r
++}
++
++; CHECK-LABEL: urem_v16i32:
++; CHECK-COUNT-16: jl #__umodsi3
++; CHECK-NOT: jl #__umodsi3
++; CHECK: .Lfunc_end
++define <16 x i32> @urem_v16i32(<16 x i32> %a, <16 x i32> %b) {
++  %r = urem <16 x i32> %a, %b
++  ret <16 x i32> %r
++}
++
++; CHECK-LABEL: sdiv_v32i16:
++; CHECK-COUNT-32: jl #__divsi3
++; CHECK-NOT: jl #__divsi3
++; CHECK: .Lfunc_end
++define <32 x i16> @sdiv_v32i16(<32 x i16> %a, <32 x i16> %b) {
++  %r = sdiv <32 x i16> %a, %b
++  ret <32 x i16> %r
++}
++
++; CHECK-LABEL: sitofp_v16i32:
++; CHECK-COUNT-16: jl #__floatsisf
++; CHECK-NOT: jl #__floatsisf
++; CHECK: .Lfunc_end
++define <16 x float> @sitofp_v16i32(<16 x i32> %a) {
++  %r = sitofp <16 x i32> %a to <16 x float>
++  ret <16 x float> %r
++}
++
++; CHECK-LABEL: uitofp_v4i32:
++; CHECK-COUNT-4: jl #__floatunsisf
++; CHECK-NOT: jl #__floatunsisf
++; CHECK: .Lfunc_end
++define <4 x float> @uitofp_v4i32(<4 x i32> %a) {
++  %r = uitofp <4 x i32> %a to <4 x float>
++  ret <4 x float> %r
++}

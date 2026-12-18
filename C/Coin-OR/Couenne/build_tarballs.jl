@@ -1,7 +1,7 @@
 include("../coin-or-common.jl")
 
 sources = [
-    GitSource("https://github.com/coin-or/Couenne.git", Couenne_gitsha),
+    GitSource("https://github.com/coin-or/Couenne.git", Couenne_gitsha; tag="releases/$(Couenne_upstream_version)"),
     DirectorySource("./bundled")
 ]
 
@@ -18,10 +18,6 @@ if [[ ${target} == *mingw* ]]; then
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/export.patch
 fi
 
-# asl.h defines a macro called `filename`. Very unhelpful.
-sed -i s/'#define filename'/'#define __asl_filename'/ /workspace/destdir/include/asl.h
-sed -i s/'filename;'/'__asl_filename;'/ /workspace/srcdir/Couenne/Couenne/src/readnl/readnl.cpp
-
 # Remove misleading libtool files
 rm -f ${libdir}/*.la
 update_configure_scripts
@@ -35,9 +31,6 @@ export CXXFLAGS="${CXXFLAGS} -std=c++11"
 if [[ ${target} == *mingw* ]]; then
     export LDFLAGS="-L${libdir}"
     export LT_LDFLAGS="-no-undefined"
-elif [[ ${target} == *apple* ]]; then
-    # Turn off the annoying, but harmless, -Wdeprecated-register.
-    export CPPFLAGS="${CPPFLAGS} -Wno-deprecated-register"
 fi
 
 # BLAS and LAPACK
@@ -54,14 +47,17 @@ fi
     --enable-static \
     --enable-shared \
     lt_cv_deplibs_check_method=pass_all \
-    --with-asl-lib="-lasl -lipoptamplinterface" \
-    --with-bonmin-lib="-lbonminampl -lbonmin -lipoptamplinterface -lipopt -lCbc -lCgl -lOsiClp -lClp -lOsi -lCoinUtils -lasl ${LBT}"
+    --with-asl-lib="-lasl" \
+    --with-bonminampl-lib="-lbonminampl" \
+    --with-bonmin-lib="-lbonmin -lipoptamplinterface -lipopt -lCbc -lCgl -lOsiClp -lClp -lOsi -lCoinUtils ${LBT}"
 
 make -j${nproc}
 make install
 """
 
 platforms = filter(x -> cxxstring_abi(x) != "cxx03", platforms)
+# XML2_jll needs time64 symbols missing from the 32-bit musl sysroot.
+filter!(p -> !(libc(p) == "musl" && nbits(p) == 32), platforms)
 
 # The products that we will ensure are always built
 products = [
@@ -71,7 +67,7 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("ASL_jll"),
+    Dependency("ASL_jll"; compat="$(ASL_version)"),
     Dependency("Bonmin_jll", compat="$(Bonmin_version)"),
     Dependency("Cbc_jll", compat="$(Cbc_version)"),
     Dependency("Ipopt_jll", compat="$(Ipopt_version)"),

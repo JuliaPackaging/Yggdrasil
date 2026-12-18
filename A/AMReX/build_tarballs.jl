@@ -58,7 +58,13 @@ if [[ "${target}" == *-apple-* ]]; then
         # cmake doesn't know how to handle the "-framework OpenCL" option
         # and wants to use "-framework" as a stand-alone option. This fails,
         # and cmake concludes that MPI is not available.
-        mpiopts="-DMPI_C_ADDITIONAL_INCLUDE_DIRS='' -DMPI_C_LIBRARIES='-Wl,-flat_namespace;-Wl,-commons,use_dylibs;-lmpi;-lpmpi' -DMPI_CXX_ADDITIONAL_INCLUDE_DIRS='' -DMPI_CXX_LIBRARIES='-Wl,-flat_namespace;-Wl,-commons,use_dylibs;-lmpi;-lpmpi'"
+        # We also omit "-flat_namespace" and "-commons,use_dylibs". MPICH
+        # needs them only for its Fortran bindings, whose MPI constants
+        # (e.g. MPI_BOTTOM, MPI_IN_PLACE) live in common blocks, and AMReX is
+        # built without Fortran. A flat namespace would let dyld bind `omp_*`
+        # to libgomp, which CompilerSupportLibraries_jll loads, instead of
+        # libomp.
+        mpiopts="-DMPI_C_ADDITIONAL_INCLUDE_DIRS='' -DMPI_C_LIBRARIES='-lmpi;-lpmpi' -DMPI_CXX_ADDITIONAL_INCLUDE_DIRS='' -DMPI_CXX_LIBRARIES='-lmpi;-lpmpi'"
     fi
 elif [[ "${target}" == x86_64-w64-mingw32 ]]; then
     mpiopts="-DMPI_HOME=${prefix} -DMPI_GUESS_LIBRARY_NAME=MSMPI -DMPI_C_LIBRARIES=msmpi64 -DMPI_CXX_LIBRARIES=msmpi64"

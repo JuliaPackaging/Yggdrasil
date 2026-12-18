@@ -2,7 +2,7 @@
 # `julia build_tarballs.jl --help` to see a usage message.
 using BinaryBuilder
 name = "ImageMagick"
-upstream_version = v"7.1.2-37"
+upstream_version = v"7.1.2-38"
 version = VersionNumber(
     upstream_version.major,
     upstream_version.minor,
@@ -12,7 +12,7 @@ version = VersionNumber(
 # Collection of sources required to build imagemagick
 sources = [
     GitSource("https://github.com/ImageMagick/ImageMagick",
-              "7f2697b5372ddd9ee47a8ee9ddedfa996090b07f"; tag="$(upstream_version)"),
+              "66f4398441a0cdc08324962a98b0c472f7df0cee"; tag="$(upstream_version)"),
     DirectorySource("./bundled"),
 ]
 
@@ -75,5 +75,6 @@ dependencies = [
 
 # Build the tarballs, and possibly a `build.jl` as well.
 # Using GCC 6 to get a newer libc, required by OpenJpeg that is pulled in by Libtiff
+# Using GCC 11: libLerc (from LERC_jll, pulled in by Libtiff) needs libstdc++ symbols at GLIBCXX_3.4.29
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               clang_use_lld=false, julia_compat="1.10", preferred_gcc_version=v"9")
+               clang_use_lld=false, julia_compat="1.10", preferred_gcc_version=v"11")

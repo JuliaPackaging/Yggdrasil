@@ -8,12 +8,12 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "LLVMExtra"
 repo = "https://github.com/JuliaLLVM/LLVM.jl.git"
-version = v"0.0.61"
+version = v"0.0.62"
 
 llvm_versions = [v"15.0.7+12", v"16.0.6+6", v"18.1.7+5", v"20.1.8+0", v"21.1.8+0", v"22.1.8+0", v"23.1.4+0"]
 
 sources = [
-    GitSource(repo, "54bc7817c8d246dd377c4e46bb2841f75a5c276f"),
+    GitSource(repo, "600f7f3bee917fd9e0873a5e2eddfb9903e98696"),
 ]
 
 # Bash recipe for building across all platforms

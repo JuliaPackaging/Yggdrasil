@@ -13,14 +13,22 @@ gcc_infrastructure_urls(file) = ["https://gcc.gnu.org/pub/gcc/infrastructure/$(f
                                  "https://sourceware.org/pub/gcc/infrastructure/$(file)",
                                  "https://libisl.sourceforge.io/$(file)"]
 
-# GCC cross and native compilers, the compilers behind `CToolchain(; vendor=:gcc)`.
-# Each build is split into four JLLs:
-# - `GCC_jll`: the compiler itself, for the `CrossPlatform(host => target)`
+# GCC cross and native compilers for C, C++ and Fortran, the compilers behind
+# `CToolchain(; vendor=:gcc)` and `FortranToolchain`.  Each build is split into these JLLs:
+# - `GCC_jll`: the C and C++ compilers, for the `CrossPlatform(host => target)`
+# - `GFortran_jll`: the `gfortran` driver and the `f951` compiler proper, for the
+#   `CrossPlatform(host => target)`
+# - `GCC_link_tools_jll`: the link and LTO programs that both of the above run
+#   (see `gcc_link_tools_spec()`)
 # - `LibStdCxx_jll`: the target's C++ headers and `libstdc++`
 # - `GCC_support_libraries_jll`: the target's other runtime libraries (`libgcc_s`,
 #   `libgomp`, `libatomic`, `libssp`, `libquadmath`, ...)
+# - `LibGFortran_jll`: the target's `libgfortran`, Fortran modules (`finclude`) and
+#   `libcaf_single`, tagged with the target's `libgfortran_version`
 # - `GCC_crt_objects_jll`: the target's `libgcc.a` and `crt*.o` startup objects
-# The three target JLLs are identical for every host, so their artifacts are keyed by the
+# C, C++ and Fortran are built together because `libgomp` contains the code of its `openacc`
+# Fortran module only when GCC is configured with Fortran.
+# The four target JLLs are identical for every host, so their artifacts are keyed by the
 # target platform alone.  One more build provides only `LibStdCxx_jll`, a MemorySanitizer
 # `libstdc++` for `x86_64-linux-gnu-sanitize+memory` (GCC 14 only).
 # Each `GCC@<version>/build_tarballs.jl` builds one GCC version from these pieces.
@@ -182,7 +190,7 @@ $WORKSPACE/srcdir/gcc-*/configure \
     --disable-bootstrap \
     --disable-werror \
     --enable-threads=posix \
-    --enable-languages=c,c++ \
+    --enable-languages=c,c++,fortran \
     --with-build-sysroot="${target_prefix}/${target}" \
     --with-sysroot="${host_prefix}/${target}" \
     --program-prefix="${target}-" \
@@ -274,6 +282,7 @@ gcc_products = [
     FileProduct("bin", :bindir),
     ExecutableProduct("\${target}-gcc", :gcc),
     ExecutableProduct("\${target}-g++", :gxx),
+    ExecutableProduct("\${target}-gfortran", :gfortran),
 ]
 
 # GCC is built for `host` with the bootstrap GCC, against the target's C library (and, on
@@ -387,6 +396,9 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
         for tool in collect2 lto-wrapper lto1 liblto_plugin; do
             rm -rf ${extract_dir}/libexec/gcc/${target}/${gcc_version}/${tool}*
         done
+        # The Fortran compiler goes into `GFortran`
+        rm -f ${extract_dir}/bin/*-gfortran*
+        rm -f ${extract_dir}/libexec/gcc/${target}/${gcc_version}/f951*
         """,
         [
             ExecutableProduct("\${target}-gcc", :gcc),
@@ -401,11 +413,12 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
     )
 
     link_tools_spec = gcc_link_tools_spec(host_spec, platform, host_audit_config)
+    gfortran_specs = gfortran_extract_spec_generator(build, platform)
 
     # A Canadian cross builds no target libraries (see the build script)
     build_machine = get_target_spec_by_name(build, "build").platform.target
     if triplet(gcc_platform(platform.host)) != triplet(gcc_platform(build_machine))
-        return ExtractSpec[gcc_spec, link_tools_spec]
+        return ExtractSpec[gcc_spec, link_tools_spec, gfortran_specs...]
     end
 
     return ExtractSpec[
@@ -428,8 +441,9 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
         ExtractSpec(
             raw"""
             extract ${prefix}/${target}/${lib64}
-            # `libstdc++` goes into `LibStdCxx`
+            # `libstdc++` goes into `LibStdCxx` and `libgfortran` into `LibGFortran`
             rm -f ${extract_dir}/${target}/${lib64}/libstdc++*
+            rm -f ${extract_dir}/${target}/${lib64}/libgfortran*
             """,
             [
                 LibraryProduct([
@@ -453,6 +467,9 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
             extract ${prefix}/lib/gcc/${target}/${gcc_version}
             # The plugin headers describe the host GCC runs on, they go with `GCC`
             rm -rf ${extract_dir}/lib/gcc/${target}/${gcc_version}/plugin
+            # The Fortran modules and coarray library go into `LibGFortran`
+            rm -rf ${extract_dir}/lib/gcc/${target}/${gcc_version}/finclude
+            rm -f ${extract_dir}/lib/gcc/${target}/${gcc_version}/libcaf_single*
             """,
             gcc_crt_object_products,
             host_spec;
@@ -461,6 +478,7 @@ function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatfo
         ),
         gcc_spec,
         link_tools_spec,
+        gfortran_specs...,
     ]
 end
 
@@ -515,5 +533,77 @@ function libstdcxx_sanitized_extract_specs(build::BuildConfig, platform::Abstrac
             jll_name = "LibStdCxx",
             platform = platform.target,
         ),
+    ]
+end
+
+# The products of the `GFortran` extraction
+gfortran_products = [
+    ExecutableProduct("\${target}-gfortran", :gfortran),
+]
+
+"""
+    libgfortran_version(gcc_version::VersionNumber)
+
+The `libgfortran` SONAME major version that GCC `gcc_version` ships: 3 up to GCC 6, 4 in
+GCC 7 and 5 from GCC 8 on.
+"""
+libgfortran_version(gcc_version::VersionNumber) =
+    gcc_version.major <= 6 ? v"3" : gcc_version.major == 7 ? v"4" : v"5"
+
+"""
+    gfortran_extract_spec_generator(build::BuildConfig, platform::AbstractPlatform)
+
+The extractions of what Fortran adds to a GCC build: `GFortran` and, unless it is a Canadian
+cross, `LibGFortran`.  `GFortran_jll` is installed with the `GCC_link_tools_jll` of the same
+version, which is all it uses of the rest of GCC.
+"""
+function gfortran_extract_spec_generator(build::BuildConfig, platform::AbstractPlatform)
+    # `libgfortran` links `libquadmath` (where the target has it) and `libgcc_s`, which are in
+    # `GCC_support_libraries_jll`.  The toolchain always installs the two together.  On
+    # macOS, the compiler and `libgfortran` also link the SDK's `libiconv` (see
+    # `gcc_extract_spec_generator()`).
+    libquadmath = ["libquadmath.so.0", "libquadmath.0.dylib", "libquadmath-0.dll"]
+    macos_libs(p) = Sys.isapple(p) ? ["libiconv.2.dylib"] : String[]
+    target_audit_config = AuditConfig(; extra_system_libraries = [libquadmath; macos_libs(platform.target)])
+    host_audit_config = Sys.isapple(platform.host) ? AuditConfig(; extra_system_libraries = macos_libs(platform.host)) : nothing
+    host_spec = get_target_spec_by_name(build, "host")
+    gfortran_spec = ExtractSpec(
+        raw"""
+        extract ${prefix}/bin/${target}-gfortran*
+        extract ${prefix}/libexec/gcc/${target}/${gcc_version}/f951*
+        """,
+        gfortran_products,
+        host_spec;
+        jll_name = "GFortran",
+        platform,
+        audit_config = host_audit_config,
+    )
+
+    # A Canadian cross builds no target libraries (see the build script)
+    build_machine = get_target_spec_by_name(build, "build").platform.target
+    if triplet(gcc_platform(platform.host)) != triplet(gcc_platform(build_machine))
+        return ExtractSpec[gfortran_spec]
+    end
+
+    libgfortran_platform = deepcopy(platform.target)
+    libgfortran_platform["libgfortran_version"] = string(libgfortran_version(VersionNumber(build.src_version)))
+    return ExtractSpec[
+        ExtractSpec(
+            raw"""
+            extract ${prefix}/${target}/${lib64}/libgfortran*
+            extract ${prefix}/lib/gcc/${target}/${gcc_version}/finclude
+            extract ${prefix}/lib/gcc/${target}/${gcc_version}/libcaf_single*
+            """,
+            [
+                FileProduct([raw"${target}/${lib64}/libgfortran.spec"], :libgfortran_spec),
+                # Julia runs with its own libgfortran loaded, so don't load a second one into it
+                LibraryProduct([raw"${target}/${lib64}/libgfortran"], :libgfortran; dont_dlopen=true),
+            ],
+            host_spec;
+            jll_name = "LibGFortran",
+            platform = libgfortran_platform,
+            audit_config = target_audit_config,
+        ),
+        gfortran_spec,
     ]
 end

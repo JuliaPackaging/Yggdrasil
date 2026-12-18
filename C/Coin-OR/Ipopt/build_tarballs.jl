@@ -1,10 +1,10 @@
 # In addition to coin-or-common.jl, we need to modify this file to trigger a rebuild.
-# Last updated: 2026-09-02
+# Last updated: 2026-12-12
 
 include("../coin-or-common.jl")
 
 name = "Ipopt"
-version = Ipopt_version # v3.14.19
+version = Ipopt_version # v3.14.20
 
 sources = [
     GitSource("https://github.com/coin-or/Ipopt.git", Ipopt_gitsha)
@@ -65,6 +65,8 @@ platforms = expand_gfortran_versions(platforms)
 # Disable aarch64-freebsd until we recompile the dependencies.
 filter!(p -> !(os(p) == "freebsd" && arch(p) == "aarch64"), platforms)
 filter!(p -> !(Sys.islinux(p) && libc(p) == "musl" && libgfortran_version(p) == v"4" && arch(p) == "aarch64"), platforms)
+# XML2_jll needs time64 symbols missing from the 32-bit musl sysroot.
+filter!(p -> !(libc(p) == "musl" && nbits(p) == 32), platforms)
 
 # The products that we will ensure are always built
 products = [

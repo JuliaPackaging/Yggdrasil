@@ -1,0 +1,19 @@
+diff -ruN A/src/runtime_src/tools/scripts/loader B/src/runtime_src/tools/scripts/loader
+--- A/src/runtime_src/tools/scripts/loader	2026-07-25 12:37:45.731944243 +0000
++++ B/src/runtime_src/tools/scripts/loader	2026-07-25 12:37:45.746780152 +0000
+@@ -57,7 +57,14 @@
+ esac
+ 
+ # Reset LD_LIBRARY_PATH to avoid Vitis/Vivado libs
+-LD_LIBRARY_PATH=$XILINX_XRT/lib:$(echo $LD_LIBRARY_PATH | tr ':' '\n' | grep -E -v "/(Vitis|Vivado).*/(lnx|lin)" | tr '\n' ':')
++LD_LIBRARY_PATH=$XILINX_XRT/lib:$(
++    echo $LD_LIBRARY_PATH | tr ':' '\n' | while IFS= read -r d; do
++        case "$d" in
++            */Vitis*/lnx*|*/Vitis*/lin*|*/Vivado*/lnx*|*/Vivado*/lin*) ;;
++            *) printf '%s\n' "$d" ;;
++        esac
++    done | tr '\n' ':'
++)
+ 
+ # -- Execute the wrapped program
+ # Use "eval" since we collected args as a string

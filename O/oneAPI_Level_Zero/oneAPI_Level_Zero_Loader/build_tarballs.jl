@@ -4,14 +4,12 @@ using BinaryBuilder, Pkg
 
 include("../common.jl")
 name = "oneAPI_Level_Zero_Loader"
-push!(sources, DirectorySource("./bundled"))
 
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd level-zero
 install_license LICENSE
-atomic_patch -p1 ../patches/strerror_r-musl.patch
 
 mkdir build && cd build
 cmake -DCMAKE_INSTALL_PREFIX=$prefix \

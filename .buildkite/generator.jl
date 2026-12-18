@@ -33,6 +33,7 @@ Pkg.instantiate()
 using YAML
 
 include("utils.jl")
+include(joinpath(dirname(@__DIR__), ".ci", "contents_diff", "contents.jl"))
 
 # Give a warning if the pkgserver is too far behind
 check_pkgserver_latency()
@@ -104,7 +105,7 @@ function bb1_build_steps!(group_steps, project)
 
     should_skip_builds = contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
     steps = []
-    build_steps = BB1BuildStep[]
+    builds = BB1BuildStep[]
     for platform in platforms
         if !should_skip_builds
             println("[$(project)] $(platform): building")
@@ -113,11 +114,15 @@ function bb1_build_steps!(group_steps, project)
                 project,
                 platform,
             )
-            push!(build_steps, bs)
+            push!(builds, bs)
             push!(steps, render(bs))
         end
     end
-    bb1_load_checked(project) && bb1_load_check_steps!(steps, project, build_steps)
+    bb1_load_checked(project) && bb1_load_check_steps!(steps, project, builds)
+
+    if IS_PR && !isempty(builds)
+        push!(steps, render(ContentsStep(project, builds, contains(COMMIT_MSG, DROP_CONTENTS_COOKIE))))
+    end
 
     # If this is not a pull request, we're going to register this project
     if SHOULD_REGISTER
@@ -171,7 +176,11 @@ function bb2_build_steps!(group_steps, projects)
     # Invoke `scheduler.jl` to build up our list of jobs with their dependencies
     io = IOBuffer()
     julia(`$(bb2_julia_project)/scheduler.jl $(projects)`; julia_project=bb2_julia_project, stdout=io)
-    groups = YAML.load(String(take!(io)))
+    schedule = YAML.load(String(take!(io)))
+    groups = schedule["groups"]
+    # The registry snapshots that the build and package hashes were computed against; every
+    # step pins its registries to them, so that it computes the same hashes.
+    registry_hashes = something(schedule["registry_hashes"], "")
 
     # We will create one group per project, holding that project's builds
     build_steps = Dict{String,Vector{BB2BuildStep}}()
@@ -184,15 +193,19 @@ function bb2_build_steps!(group_steps, projects)
                 build["platform"],
                 build["build_hash"],
                 build["dependencies"],
+                registry_hashes,
+                build["archives"],
             ))
         end
         build_steps[group_name] = builds
         if !isempty(builds)
-            push!(group_steps, group_step(group_name, render.(builds)))
+            steps = render.(builds)
+            IS_PR && push!(steps, render(ContentsStep(group_name, builds, contains(COMMIT_MSG, DROP_CONTENTS_COOKIE))))
+            push!(group_steps, group_step(group_name, steps))
         end
     end
 
-    IS_PR && bb2_load_check_steps!(group_steps, groups, build_steps)
+    IS_PR && bb2_load_check_steps!(group_steps, groups, build_steps, registry_hashes)
     SHOULD_REGISTER || return
 
     # `register_package.jl` registers every package that a project's `build_tarballs.jl`
@@ -211,7 +224,7 @@ function bb2_build_steps!(group_steps, projects)
             # The builds of every project that this step registers
             [bs for project in projects for bs in build_steps[project]],
         )
-        push!(group_steps, render(BB2RegisterStep(name, projects, deps)))
+        push!(group_steps, render(BB2RegisterStep(name, projects, deps, registry_hashes)))
     end
 end
 
@@ -279,10 +292,10 @@ end
 # deploying them, into a local universe, whose JLLs, with their artifacts and its registry,
 # become a depot uploaded as an artifact.  Then the JLLs are installed from that depot and
 # loaded.  These steps form the group "Package Tests".  The JLLs are registered with the
-# artifacts of the builds that the agents can load alone, selected by their hashes, so the
-# load check waits only for those builds; if there are none, e.g. for a Windows-only build,
-# there are no such steps.
-function bb2_load_check_steps!(group_steps, groups, build_steps)
+# artifacts of the builds that the check needs alone (see `load_check_extractions()` in
+# `scheduler.jl`), selected by their hashes, so it waits only for those builds; if there
+# are none, e.g. for a Windows-only build, there are no such steps.
+function bb2_load_check_steps!(group_steps, groups, build_steps, registry_hashes)
     packagings = [(group_name, p) for (group_name, group) in groups for p in group["packagings"]]
     checked = filter(((_, p),) -> p["load_check"], packagings)
     isempty(checked) && return
@@ -295,6 +308,7 @@ function bb2_load_check_steps!(group_steps, groups, build_steps)
         loadable_builds,
         [bs.build_hash for bs in loadable_builds],
         [p["package_hash"] for (_, p) in checked],
+        registry_hashes,
     )
     steps = [render(ps)]
 
