@@ -12,3 +12,11 @@ BinaryBuilder.cleanup_merged_object!(merged)
 open(ARGS[2], "w") do io
     println(io, join(triplet.(merged["platforms"]), " "))
 end
+
+# And, if asked to, the `julia` compat: one line for each different one among the calls of
+# `build_tarballs()`
+if length(ARGS) >= 3
+    open(ARGS[3], "w") do io
+        foreach(compat -> println(io, compat), vcat(merged["julia_compat"]))
+    end
+end
