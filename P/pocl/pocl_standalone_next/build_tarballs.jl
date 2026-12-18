@@ -100,6 +100,7 @@ dependencies = [
     HostBuildDependency(PackageSpec(name="LLVM_full_jll", version=string(llvm_version))),
     BuildDependency(PackageSpec(name="LLVM_full_jll", version=string(llvm_version))),
     Dependency("Hwloc_jll"),
+    xml2_build_dependency(platforms), # see common.jl
     Dependency("Zstd_jll"), # our LLVM builds have LLVM_ENABLE_ZSTD=ON
     # Vectorize OpenCL math builtins via SLEEF's libmvec-ABI library (libsleefgnuabi), which
     # the in-process JIT dlopens at run time (see common.jl for the matching CMake flags). Only

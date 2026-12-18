@@ -58,6 +58,15 @@ the default series; without it, the build script is the same as before.
 
 =#
 
+# Hwloc_jll depends on XML2_jll, whose 2.15.5 and later builds (BinaryBuilder2) reference musl
+# 1.2 time64 symbols (`__stat_time64` etc.) on 32-bit musl, which our musl sysroot lacks, so
+# linking PoCL's executables fails. Build against the previous XML2 there instead, as H/HDF5
+# does. This works at run time on musl >= 1.2, and fails with an error message otherwise.
+xml2_build_dependency(platforms) =
+    BuildDependency(PackageSpec(; name="XML2_jll", version=v"2.15.4+0");
+                    platforms=filter(p -> Sys.islinux(p) && libc(p) == "musl" && nbits(p) == 32,
+                                     platforms))
+
 # LLVM 19-22's AArch64 back-end rounds `<8 x bfloat>` arithmetic wrongly on CPUs without
 # FEAT_BF16 (e.g. Neoverse N1, Apple M1): the instruction patterns that promote it to two
 # `<4 x float>` halves take the round-to-nearest-even bit from an *input* instead of the

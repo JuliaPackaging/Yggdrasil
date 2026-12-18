@@ -82,6 +82,7 @@ dependencies = [
     Dependency("OpenCL_jll"),
     Dependency("OpenCL_Headers_jll"),
     Dependency("Hwloc_jll"),
+    xml2_build_dependency(platforms), # see common.jl
     Dependency("Zstd_jll"), # our LLVM 22 build has LLVM_ENABLE_ZSTD=ON
     # Vectorize OpenCL math builtins via SLEEF's libmvec-ABI library (libsleefgnuabi), which
     # the in-process JIT dlopens at run time (see common.jl for the matching CMake flags). Only
