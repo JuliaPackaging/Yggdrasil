@@ -110,16 +110,6 @@ end
 # packages from those builds alone, selected by their `build_hash` and `package_hash` (see
 # `package_jlls.sh`).
 
-# The archives that `build_result` exports for `package_result` (see `--archive-dir`), and
-# what they hold, as `<file> <JLL> <artifact> <version> <platform>`.  The files are named by
-# hashes alone, and `.ci/contents_diff/summarize.jl` needs to know what to compare them with.
-function archives(package_result::PackageResult, build_result::BuildResult)
-    config = package_result.config
-    build_hash = spec_hash(build_result.config)
-    return ["$(build_hash)-$(spec_hash(er.config))-artifact.tar.zst $(config.name) $(artifact) $(config.version) $(triplet(er.config.platform))"
-            for (artifact, ers) in config.named_extractions for er in ers if er.config.build === build_result]
-end
-
 groups = Dict()
 get_group(name) = get!(groups, name, Dict("builds" => [], "packagings" => []))
 
@@ -135,7 +125,6 @@ for (_, package_result) in meta.packagings
             # This build was already scheduled by another of its JLLs
             build = group["builds"][idx]
             union!(build["dependencies"], package_deps)
-            append!(build["archives"], archives(package_result, build_result))
             build["load_check"] |= load_check
             continue
         end
@@ -146,7 +135,6 @@ for (_, package_result) in meta.packagings
             "platform" => platform_label(build_result.config),
             "load_check" => load_check,
             "dependencies" => copy(package_deps),
-            "archives" => archives(package_result, build_result),
         ))
     end
     group = get_group(project_path(first(collect_builds(package_result))))
