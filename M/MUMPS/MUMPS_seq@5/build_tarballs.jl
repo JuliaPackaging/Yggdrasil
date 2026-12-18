@@ -77,6 +77,10 @@ mkdir ${includedir}/libseq
 cp include/*.h ${includedir}
 cp libseq/*.h ${includedir}/libseq
 cp lib/*.${dlext} ${libdir}
+
+# The PORD library is not covered by LICENSE, which refers to PORD/README for its terms
+install_license LICENSE
+install -Dvm 644 PORD/README "${prefix}/share/licenses/${SRC_NAME}/PORD/README"
 """
 
 platforms = supported_platforms()

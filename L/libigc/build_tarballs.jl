@@ -7,7 +7,7 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "libigc"
-version = v"2.41.5"
+version = v"2.43.9"
 
 # IGC depends on LLVM, a custom Clang, and a Khronos tool. Instead of building these pieces
 # separately, taking care to match versions and apply Intel-specific patches where needed
@@ -27,14 +27,12 @@ version = v"2.41.5"
 #       see https://github.com/intel/intel-graphics-compiler/blob/master/.github/workflows/build-IGC.yml
 #
 sources = [
-    GitSource("https://github.com/intel/intel-graphics-compiler.git", "f05f218e6f0b888823c5678e1f64e91e597ea2dc" #= tag v2.41.5 =#),
+    GitSource("https://github.com/intel/intel-graphics-compiler.git", "68759eeda7094ede9682fe61d647cf53efc3b6fd" #= tag v2.43.9 =#),
     GitSource("https://github.com/intel/opencl-clang.git", "b953eceebb0abc6ea954a14545420e3f97540a77" #= branch ocl-open-220 =#),
-    # llvm_release_220 with KhronosGroup/SPIRV-LLVM-Translator#3997, so that OpUMulExtended
-    # calls the unsigned overloads IGC defines (intel/intel-graphics-compiler#432)
-    GitSource("https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git", "c8b2bee8bd90cd2c9045bc140746ffae6a501303" #= branch llvm_release_220 =#),
+    GitSource("https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git", "67b3fc338a3ce0ebce5d249cbc437e8b36ffdeaa" #= branch llvm_release_220 =#),
     GitSource("https://github.com/KhronosGroup/SPIRV-Tools.git", "f80351511e9c4672e284842c7b124315c511078a" #= main =#),
     GitSource("https://github.com/KhronosGroup/SPIRV-Headers.git", "575b6512579ebde466ed3dfc04e413439d14d95d"), #= main =#
-    GitSource("https://github.com/intel/vc-intrinsics.git", "27f7c4f34738f5eaf7a045b77edf8d9e034443d8" #= tag v0.25.0 =#),
+    GitSource("https://github.com/intel/vc-intrinsics.git", "e2bb84f509f613b0e36bd131c3a90800b4fe8f88" #= tag v0.26.0 =#),
     GitSource("https://github.com/llvm/llvm-project.git", "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1" #= tag llvmorg-22.1.8 =#),
     # patches
     DirectorySource("./bundled"),
@@ -86,14 +84,15 @@ function get_script(; debug::Bool)
         # Lower 64-bit llvm.ctpop, which InstCombine creates from (x & (x - 1)) == 0
         # https://github.com/intel/intel-graphics-compiler/issues/487
         atomic_patch -p0 patches/ctpop-i64.patch
-        # Round bfloat16 arithmetic results to nearest, not toward zero
-        # https://github.com/JuliaGPU/oneAPI.jl/issues/783
-        atomic_patch -p0 patches/bf-dst-rounding.patch
-        # Don't apply float source modifiers to the bits of a bfloat16 value
-        atomic_patch -p0 patches/bf-to-f-src-modifier.patch
-        # Report kernel inputs that exceed the register file instead of asserting on Gen12LP
-        # https://github.com/intel/intel-graphics-compiler/issues/497
-        atomic_patch -p0 patches/visa-failure-after-error.patch
+        # Report kernel inputs that exceed the register file instead of asserting in vISA
+        # https://github.com/intel/intel-graphics-compiler/issues/497 (Gen12LP)
+        # https://github.com/intel/intel-graphics-compiler/issues/512 (PVC)
+        atomic_patch -p0 patches/skip-visa-after-error.patch
+        # Report kernels that compile in no SIMD size instead of leaving them out of the binary
+        atomic_patch -p0 patches/no-simd-size-error.patch
+        # Fail the build instead of asserting when kernel inputs leave no room for register allocation
+        # https://github.com/intel/intel-graphics-compiler/issues/514
+        atomic_patch -p0 patches/inputs-fill-register-file.patch
         # https://reviews.llvm.org/D64388
         sed -i '/add_subdirectory/i add_definitions(-D__STDC_FORMAT_MACROS)' intel-graphics-compiler/external/llvm/llvm.cmake
 
@@ -112,10 +111,6 @@ function get_script(; debug::Bool)
 
         # Install things into $prefix
         CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
-
-        # IGC's CMake still defaults to LLVM 17, but releases are built against the LLVM in
-        # their Dependencies revisions table
-        CMAKE_FLAGS+=(-DIGC_OPTION__LLVM_PREFERRED_VERSION=22.1.8)
 
         # NOTE: igc currently can't cross compile due to a variety of issues:
         # - https://github.com/intel/intel-graphics-compiler/issues/131

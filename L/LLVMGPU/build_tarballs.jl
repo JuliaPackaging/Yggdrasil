@@ -6,16 +6,16 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "LLVMGPU"
-version = v"1.6.0"
+version = v"1.6.1"
 llvm_version = v"23.1.4"
 
 # This JLL ships `libLLVMGPU`, a shared library that statically links a patched
-# upstream LLVM with the NVPTX, AMDGPU, SPIR-V and BPF back-ends, together with
+# upstream LLVM with the native, NVPTX, AMDGPU, SPIR-V and BPF back-ends and
 # LLVM.jl's LLVMExtra. Every LLVM symbol is hidden except for the LLVM C API,
 # LLVMExtra's functions and the `llvm_orc_*` functions that support JIT-compiled
 # code, so that the library can be used next to Julia's own LLVM in one process,
-# through LLVM.jl. It has no host target. Besides the system and compiler
-# runtime libraries, it only depends on zlib.
+# through LLVM.jl. Besides the system and compiler runtime libraries, it only
+# depends on zlib.
 #
 # It is meant to supersede NVPTX_LLVM_Backend, AMDGPU_LLVM_Backend and
 # SPIRV_LLVM_Backend, and carries the union of their patches. The package
@@ -47,9 +47,11 @@ install_license ${LLVM_SRCDIR}/LICENSE.TXT
 #   those handlers are fatal.
 # - NVPTX_LLVM_Backend: lowering allocas to the local address space, escaped
 #   debug strings, ordered atomics and loads/stores before sm_70, atomic fsub as
-#   fadd, two inlined-function line info fixes, and copying byval kernel
-#   arguments with uses it doesn't handle. Its allow-ftz-atomics-by-default
-#   patch is part of 23.1.4.
+#   fadd, two inlined-function line info fixes, copying byval kernel arguments
+#   with uses it doesn't handle, and wide accesses in expanded memory
+#   intrinsics. The last comes with two fixes to the widened memset.pattern
+#   lowering, which AMDGPU uses as well. Its allow-ftz-atomics-by-default patch
+#   is part of 23.1.4.
 # - AMDGPU_LLVM_Backend: the i128 datalayout default (which changes the default
 #   for every target, not only AMDGPU), the si-pre-emit-peephole and usub_sat
 #   fixes, endpgm in divergent code, and the `i128:64` ABI name.
@@ -59,7 +61,8 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/no-process-wide-handlers.patch
 for f in lower-allocas-to-local-as escape-debug-str-comments \
          pre-sm70-ordered-atomics pre-sm70-ordered-loads-stores atomic-fsub-to-fadd \
          reemit-inlined-at-parents line0-reinstate-inlined-at \
-         byval-unhandled-uses; do
+         byval-unhandled-uses memset-pattern-stride memset-pattern-bitcastable \
+         memcpy-loop-lowering-type; do
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/nvptx/${f}.patch
 done
 for f in avoid_builtin_available minmax_i1 nested_aggregate_insertvalue \
@@ -124,9 +127,10 @@ CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN})
 CMAKE_FLAGS+=(-DCMAKE_CXX_FLAGS="${CXX_FLAGS}")
 CMAKE_FLAGS+=(-DCMAKE_CROSSCOMPILING:BOOL=ON)
 CMAKE_FLAGS+=(-DCMAKE_BUILD_TYPE=Release)
-# The GPU back-ends, and BPF (so that GPUCompiler can use this library for every
-# target but the host); no host target
-CMAKE_FLAGS+=(-DLLVM_TARGETS_TO_BUILD="NVPTX;AMDGPU;SPIRV;BPF")
+# "host" is the machine that will run libLLVMGPU, which is BinaryBuilder's
+# target. The bootstrap tools above run on the build machine instead.
+CMAKE_FLAGS+=(-DLLVM_HOST_TRIPLE=${target})
+CMAKE_FLAGS+=(-DLLVM_TARGETS_TO_BUILD="NVPTX;AMDGPU;SPIRV;BPF;host")
 # Only libraries; the tablegen comes from the bootstrap build
 CMAKE_FLAGS+=(-DLLVM_INCLUDE_TOOLS=OFF)
 CMAKE_FLAGS+=(-DLLVM_INCLUDE_UTILS=OFF)

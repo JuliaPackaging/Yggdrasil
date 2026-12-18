@@ -2,7 +2,8 @@ using BinaryBuilder2, YAML
 
 # Given a list of projects (which each have a `build_tarballs.jl` file), use BB2's dry-run capability
 # to get a list of `BuildConfig` objects.  We will then emit a structured output back to the calling
-# script that allows it to emit buildkite jobs.
+# script that allows it to emit buildkite jobs: the groups of builds and packagings, and the
+# registry snapshots that their hashes were computed against.
 
 # Start by ingesting all build_tarballs into `meta`
 const YGGDRASIL_BASE = dirname(dirname(@__DIR__))
@@ -150,6 +151,15 @@ for (_, package_result) in meta.packagings
     ))
 end
 
+# The build hashes depend on the registries (see `spec_hash(::JLLSource)`), so the build,
+# package and register steps pin their registries to the snapshots these hashes were
+# computed against (`--registry-hashes`).  Otherwise a JLL registered in `General` in the
+# meantime changes the build hashes, so that builds are skipped and registration rebuilds.
+registry_snapshots = BinaryBuilder2.registry_hashes(meta.universe)
+
 # Emit structured output that our caller can interpret.
 # We use YAML because it already exists in the `.buildkite` project
-YAML.write(stdout, groups)
+YAML.write(stdout, Dict(
+    "registry_hashes" => join(["$(name)=$(tree)" for (name, tree) in sort(collect(registry_snapshots))], ","),
+    "groups" => groups,
+))

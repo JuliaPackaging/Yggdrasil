@@ -175,7 +175,11 @@ function bb2_build_steps!(group_steps, projects)
     # Invoke `scheduler.jl` to build up our list of jobs with their dependencies
     io = IOBuffer()
     julia(`$(bb2_julia_project)/scheduler.jl $(projects)`; julia_project=bb2_julia_project, stdout=io)
-    groups = YAML.load(String(take!(io)))
+    schedule = YAML.load(String(take!(io)))
+    groups = schedule["groups"]
+    # The registry snapshots that the build and package hashes were computed against; every
+    # step pins its registries to them, so that it computes the same hashes.
+    registry_hashes = something(schedule["registry_hashes"], "")
     IS_PR && bb2_platform_diff(groups)
 
     # We will create one group per project, holding that project's builds
@@ -189,6 +193,7 @@ function bb2_build_steps!(group_steps, projects)
                 build["platform"],
                 build["build_hash"],
                 build["dependencies"],
+                registry_hashes,
             ))
         end
         build_steps[group_name] = builds
@@ -197,7 +202,7 @@ function bb2_build_steps!(group_steps, projects)
         end
     end
 
-    IS_PR && bb2_load_check_steps!(group_steps, groups, build_steps)
+    IS_PR && bb2_load_check_steps!(group_steps, groups, build_steps, registry_hashes)
     SHOULD_REGISTER || return
 
     # `register_package.jl` registers every package that a project's `build_tarballs.jl`
@@ -216,7 +221,7 @@ function bb2_build_steps!(group_steps, projects)
             # The builds of every project that this step registers
             [bs for project in projects for bs in build_steps[project]],
         )
-        push!(group_steps, render(BB2RegisterStep(name, projects, deps)))
+        push!(group_steps, render(BB2RegisterStep(name, projects, deps, registry_hashes)))
     end
 end
 
@@ -287,7 +292,7 @@ end
 # artifacts of the builds that the check needs alone (see `load_check_extractions()` in
 # `scheduler.jl`), selected by their hashes, so it waits only for those builds; if there
 # are none, e.g. for a Windows-only build, there are no such steps.
-function bb2_load_check_steps!(group_steps, groups, build_steps)
+function bb2_load_check_steps!(group_steps, groups, build_steps, registry_hashes)
     packagings = [(group_name, p) for (group_name, group) in groups for p in group["packagings"]]
     checked = filter(((_, p),) -> p["load_check"], packagings)
     isempty(checked) && return
@@ -300,6 +305,7 @@ function bb2_load_check_steps!(group_steps, groups, build_steps)
         loadable_builds,
         [bs.build_hash for bs in loadable_builds],
         [p["package_hash"] for (_, p) in checked],
+        registry_hashes,
     )
     steps = [render(ps)]
 

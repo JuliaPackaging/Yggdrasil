@@ -2,11 +2,11 @@ using BinaryBuilder, Pkg
 using BinaryBuilderBase: sanitize
 
 name = "LibGit2"
-version = v"1.9.7"
+version = v"1.9.8"
 
 # Collection of sources required to build libgit2
 sources = [
-    GitSource("https://github.com/libgit2/libgit2.git", "49e408b3208bc3093757a1c2db938d3590f3f412"),
+    GitSource("https://github.com/libgit2/libgit2.git", "22ebbe6b04048de51b74d4735de48503f9f3a7b6"; tag="v$(version)"),
 ]
 
 # Bash recipe for building across all platforms
@@ -73,4 +73,4 @@ dependencies = [
 
 # Build the tarballs, and possibly a `build.jl` as well.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat="1.9", preferred_llvm_version=llvm_version)
+               julia_compat="1.10", preferred_llvm_version=llvm_version)
