@@ -31,13 +31,7 @@ go build -mod=readonly -trimpath -buildvcs=false -buildmode=c-shared \
 mv "${libdir}/libjacquard.h" "${includedir}/"
 """
 
-platforms = [
-    Platform("x86_64", "linux"),
-    Platform("aarch64", "linux"),
-    Platform("x86_64", "macos"),
-    Platform("aarch64", "macos"),
-    Platform("x86_64", "windows"),
-]
+platforms = supported_platforms(exclude=[Platform("aarch64", "freebsd")])
 products = [LibraryProduct("libjacquard", :libjacquard)]
 
 build_tarballs(ARGS, name, version, sources, script, platforms, products, Dependency[];
