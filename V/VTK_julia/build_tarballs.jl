@@ -6,8 +6,8 @@ version = v"0.1.0"
 sources = [
     GitSource(
         "https://github.com/ffrancesco94/VTK_cxxwrap.git",
-        "c4e77590ee854480821233058304bf30fbfb5f21";
-        tag="v$(version)+vtk9.7",
+        "d5287be2d96488ad09f02d3fbc58a428b532762c";
+        tag="v0.2.0",
     ),
 ]
 
