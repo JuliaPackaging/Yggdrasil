@@ -191,6 +191,8 @@ struct BB2BuildStep <: AbstractBuildStep
     dependencies::Vector{String}
     # The registry snapshots that `build_hash` was computed against (see `scheduler.jl`)
     registry_hashes::String
+    # The archives this build exports, and what they hold (see `archives()` in `scheduler.jl`)
+    archives::Vector{String}
 end
 
 # Pins the registries of a BinaryBuilder2 session to the snapshots that `scheduler.jl`
@@ -235,6 +237,10 @@ function render(bs::AbstractBuildStep)
         # Set the julia project to either the BB1 or BB2 project
         "JULIA_PROJECT_RELATIVE" => julia_project_relative(bs),
     ))
+    if IS_PR
+        # For the `ContentsStep`.  BinaryBuilder's tarballs tell what they are by their names.
+        build_env["SUMMARIZE_CONTENTS"] = isa(bs, BB1BuildStep) ? "true" : join(bs.archives, "\n")
+    end
 
     return Dict(
         :key => step_key(bs),
@@ -253,6 +259,33 @@ function render(bs::AbstractBuildStep)
         :artifacts => [
             "$(bs.project)/products/*"
         ]
+    )
+end
+
+# Compares the contents of a project's tarballs with those of the JLL's previous release, from
+# the summaries that its build steps wrote, see `.ci/contents_diff/`.
+struct ContentsStep <: AbstractStep
+    project::String
+    dependencies::Vector{<:AbstractBuildStep}
+    allow_drop::Bool
+end
+step_key(cs::ContentsStep) = limit_key_length("contents--$(safe_name(cs.project))")
+
+function render(cs::ContentsStep)
+    return Dict(
+        :key => step_key(cs),
+        :label => ":mag: compare contents -- $(basename(cs.project))",
+        :depends_on => step_key.(cs.dependencies),
+        :agents => agent(),
+        :plugins => plugins(julia_version(first(cs.dependencies))),
+        :timeout_in_minutes => 15,
+        # A missing summary is reported by `check.jl`, so a download without matches is fine
+        :commands => ["""
+        SUMMARIES="\$(mktemp -d)"
+        buildkite-agent artifact download "$(cs.project)/products/*.contents.toml" "\${SUMMARIES}" || echo "No summaries"
+        julia .ci/contents_diff/check.jl $(cs.project) "\${SUMMARIES}"$(cs.allow_drop ? " --allow-drop" : "")
+        """],
+        :env => env(),
     )
 end
 
