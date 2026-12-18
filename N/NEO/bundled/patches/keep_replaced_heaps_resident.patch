@@ -1,0 +1,65 @@
+Keep heaps that an immediate command list replaces during an append resident for the
+submission that still uses them, and only recycle them after it was flushed.
+
+--- compute-runtime/shared/source/command_container/cmdcontainer.cpp
++++ compute-runtime/shared/source/command_container/cmdcontainer.cpp
+@@ -82,6 +82,9 @@ CommandContainer::~CommandContainer() {
+                 getHeapHelper()->storeHeapAllocation(deallocation);
+             }
+         }
++        for (auto replacedHeap : replacedHeaps) {
++            heapHelper->storeHeapAllocation(replacedHeap);
++        }
+     }
+ }
+ 
+@@ -226,6 +229,13 @@ void CommandContainer::addToResidencyContainer(GraphicsAllocation *alloc) {
+ void CommandContainer::clearResidencyContainer() {
+     this->residencyContainer.clear();
+     this->residencyContainerStamp = acquireResidencyContainerStamp();
++
++    // the submission that made the replaced heaps resident also updated their task counts,
++    // so they can only be reused once it completed
++    for (auto replacedHeap : this->replacedHeaps) {
++        getHeapHelper()->storeHeapAllocation(replacedHeap);
++    }
++    this->replacedHeaps.clear();
+ }
+ 
+ bool CommandContainer::swapStreams() {
+@@ -381,7 +391,10 @@ void CommandContainer::createAndAssignNewHeap(HeapType heapType, size_t size) {
+     auto newBase = indirectHeap->getHeapGpuBase();
+     addToResidencyContainer(newAlloc);
+     if (this->immediateCmdListCsr) {
+-        this->storeAllocationAndFlushTagUpdate(oldAlloc);
++        // commands appended since the last submission may use the old heap: keep it resident
++        // for the pending submission, and only recycle it after that has been flushed
++        addToResidencyContainer(oldAlloc);
++        this->replacedHeaps.push_back(oldAlloc);
+     } else {
+         getDeallocationContainer().push_back(oldAlloc);
+     }
+@@ -786,6 +799,11 @@ GraphicsAllocation *CommandContainer::findGraphicsAllocationForCpuAddress(void *
+             return deallocation;
+         }
+     }
++    for (auto *replacedHeap : replacedHeaps) {
++        if (containsCpuAddress(replacedHeap)) {
++            return replacedHeap;
++        }
++    }
+ 
+     return nullptr;
+ }
+--- compute-runtime/shared/source/command_container/cmdcontainer.h
++++ compute-runtime/shared/source/command_container/cmdcontainer.h
+@@ -249,6 +249,9 @@ class CommandContainer : public NonCopyableAndNonMovableClass {
+     CmdBufferContainer cmdBufferAllocations;
+     ResidencyContainer residencyContainer;
+     std::vector<GraphicsAllocation *> deallocationContainer;
++    // heaps of an immediate command list replaced since its last submission, which commands
++    // in the pending submission may still use: recycled once that submission was flushed
++    std::vector<GraphicsAllocation *> replacedHeaps;
+     HeapContainer sshAllocations;
+ 
+     HeapReserveData dynamicStateHeapReserveData;
