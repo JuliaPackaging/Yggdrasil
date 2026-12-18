@@ -48,10 +48,3 @@ if [[ -n "${too_large}" ]]; then
     echo "Try passing compression_format=\"xz\" to build_tarballs, if the recipe doesn't already." >&2
     exit 1
 fi
-
-# For the comparison with the previous release, see `.ci/contents_diff/`.  That is no reason
-# to fail the build.
-if [[ -n "${SUMMARIZE_CONTENTS:-}" ]]; then
-    echo "--- Summarize contents"
-    timeout 30m julia "${YGGDRASIL_BASE}/.ci/contents_diff/summarize.jl" products || echo "WARNING: Could not summarize the contents" >&2
-fi

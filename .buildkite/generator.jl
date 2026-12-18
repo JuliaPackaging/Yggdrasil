@@ -33,7 +33,6 @@ Pkg.instantiate()
 using YAML
 
 include("utils.jl")
-include(joinpath(dirname(@__DIR__), ".ci", "contents_diff", "contents.jl"))
 
 # Give a warning if the pkgserver is too far behind
 check_pkgserver_latency()
@@ -105,7 +104,6 @@ function bb1_build_steps!(group_steps, project)
 
     should_skip_builds = contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
     steps = []
-    builds = BB1BuildStep[]
     for platform in platforms
         if !should_skip_builds
             println("[$(project)] $(platform): building")
@@ -114,15 +112,10 @@ function bb1_build_steps!(group_steps, project)
                 project,
                 platform,
             )
-            push!(builds, bs)
             push!(steps, render(bs))
         end
     end
     bb1_load_checked(project) && bb1_load_check_steps!(steps, project, builds)
-
-    if IS_PR && !isempty(builds)
-        push!(steps, render(ContentsStep(project, builds, contains(COMMIT_MSG, DROP_CONTENTS_COOKIE))))
-    end
 
     # If this is not a pull request, we're going to register this project
     if SHOULD_REGISTER
@@ -194,14 +187,11 @@ function bb2_build_steps!(group_steps, projects)
                 build["build_hash"],
                 build["dependencies"],
                 registry_hashes,
-                build["archives"],
             ))
         end
         build_steps[group_name] = builds
         if !isempty(builds)
-            steps = render.(builds)
-            IS_PR && push!(steps, render(ContentsStep(group_name, builds, contains(COMMIT_MSG, DROP_CONTENTS_COOKIE))))
-            push!(group_steps, group_step(group_name, steps))
+            push!(group_steps, group_step(group_name, render.(builds)))
         end
     end
 
