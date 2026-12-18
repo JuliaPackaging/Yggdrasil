@@ -16,6 +16,10 @@ script = raw"""
 cd ${WORKSPACE}/srcdir/ncbi-vdb
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/compression-jlls.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/musl-gettid.patch
+# VDB's CMake picks the platform headers from the build host's OS; pick them from the target's
+sed -i 's/CMAKE_HOST_SYSTEM_NAME/CMAKE_SYSTEM_NAME/g' build/env.cmake
+# On macOS it also passes Apple ranlib's flags, which llvm-ranlib rejects; use CMake's defaults
+sed -i -e '/_ARCHIVE_CREATE/d' -e '/_ARCHIVE_FINISH/d' build/env.cmake
 
 # Packaging mode skips the installer that updates /usr/include and /etc.
 cmake -B build-bb \
@@ -41,8 +45,8 @@ install_license /usr/share/licenses/LGPL-2.1+
 """
 
 platforms = supported_platforms()
-# VDB's CMake setup selects platform headers from the build host OS.
-filter!(Sys.islinux, platforms)
+# VDB's Windows build expects MSVC. On FreeBSD, Zstd_jll has no libzstd.pc for the pkg-config lookup.
+filter!(p -> Sys.islinux(p) || Sys.isapple(p), platforms)
 # Upstream only detects x86_64, AArch64, and an ARMv7 mode with forced CPU features.
 filter!(p -> arch(p) in ("x86_64", "aarch64"), platforms)
 
