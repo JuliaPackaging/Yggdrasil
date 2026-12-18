@@ -82,12 +82,12 @@ function build_julia(ARGS, version::VersionNumber; jllversion=version)
 
     if version == v"1.14.0-DEV"
         sources = [
-            GitSource("https://github.com/JuliaLang/julia.git", "a29842ef00fe990511eaf7c64ab6d4f4ba81323d"),
+            GitSource("https://github.com/JuliaLang/julia.git", "ae67d51790a4f5425d7ccf21a7203d6c1035681b"; tag="v1.14.0-beta2"),
             DirectorySource("./bundled"),
         ]
     elseif version == v"1.15.0-DEV"
         sources = [
-            GitSource("https://github.com/JuliaLang/julia.git", "a6868197b6baae0a2fd9d1af2be9540e80aca061"),
+            GitSource("https://github.com/JuliaLang/julia.git", "d1be4fee1021f5e7810d42df475908c70c66d438"),
             DirectorySource("./bundled"),
         ]
     else
@@ -420,7 +420,7 @@ function build_julia(ARGS, version::VersionNumber; jllversion=version)
     elseif version.major == 1 && version.minor == 15
         push!(dependencies, BuildDependency("OpenSSL_jll")),
         push!(dependencies, BuildDependency("Zstd_jll")),
-        push!(dependencies, BuildDependency(get_addable_spec("LLVM_full_jll", v"23.1.4+1")))
+        push!(dependencies, BuildDependency(get_addable_spec("LLVM_full_jll", v"23.1.4+3")))
     else
         error("Unsupported Julia version")
     end

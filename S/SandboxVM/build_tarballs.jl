@@ -1,7 +1,7 @@
 using BinaryBuilder
 
 name = "SandboxVM"
-version = v"2026.12.5"
+version = v"2026.12.14"
 guest_version = v"2026.12.1"
 
 # Sandbox.jl's macOS helper, which runs the Linux launcher in a libkrun VM, from `deps/`;
@@ -9,7 +9,7 @@ guest_version = v"2026.12.1"
 # the same `deps/vm_protocol.h`
 sources = [
     GitSource("https://github.com/JuliaContainerization/Sandbox.jl.git",
-              "1867ee88fe927cae1c82e84c258b2998344428bf"),
+              "13eb8f8e942223afcc844d7a2f02b08aa2fc3495"),
     ArchiveSource("https://github.com/JuliaBinaryWrappers/UserNSSandbox_jll.jl/releases/download/UserNSSandbox-v$(guest_version)/UserNSSandbox.v$(guest_version).aarch64-linux-musl.tar.gz",
                   "7abe932930061fb6a8339fd8ca560468dc268f145f6682dc8f3e309d6b14670c";
                   unpack_target="guest"),

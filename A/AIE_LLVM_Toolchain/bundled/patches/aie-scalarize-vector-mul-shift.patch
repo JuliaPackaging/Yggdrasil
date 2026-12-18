@@ -1,0 +1,1854 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Sv. Lockal" <lockalsash@gmail.com>
+Date: Sat, 12 Dec 2026 13:51:43 +0800
+Subject: [PATCH 1/2] [AIE2P][AIE2PS][AIE4] Scalarize add and sub on vectors of
+ 64-bit elements
+
+G_ADD and G_SUB on vectors of 64-bit elements had no legalization rule.
+The vector unit adds 64-bit lanes only in accumulators; compute them
+lane by lane, each as a 64-bit scalar add / sub.
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1428
+
+ .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |   3 +
+ .../Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp |   3 +
+ .../lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp |   3 +
+ .../aie2p/GlobalIsel/legalize-vector-add.mir  |  89 ++++++
+ .../aie2p/GlobalIsel/legalize-vector-sub.mir  |  81 ++++++
+ .../CodeGen/AIE/aie2p/vector-s64-elements.ll  | 269 +++++++++++++++++-
+ 6 files changed, 447 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+index 39b124146..b66f7c0ba 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+@@ -409,6 +409,9 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+       .widenScalarToNextPow2(0)
+       .clampScalar(0, S32, S32)
+       .scalarizeIf(typeIs(0, V2S32), 0)
++      // The vector unit adds 64-bit lanes only in accumulators: add them one
++      // by one.
++      .scalarizeIf(elementTypeIs(0, S64), 0)
+       // AIE ISA supports only 512-bit vector add/sub
+       .clampMaxNumElements(0, S8, 64)
+       .clampMaxNumElements(0, S16, 32)
+diff --git a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+index 7015486b1..a799e6134 100644
+--- a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+@@ -419,6 +419,9 @@ AIE2PSLegalizerInfo::AIE2PSLegalizerInfo(const AIE2PSSubtarget &ST)
+       .widenScalarToNextPow2(0)
+       .clampScalar(0, S32, S32)
+       .scalarizeIf(typeIs(0, V2S32), 0)
++      // The vector unit adds 64-bit lanes only in accumulators: add them one
++      // by one.
++      .scalarizeIf(elementTypeIs(0, S64), 0)
+       // AIE ISA supports only 512-bit vector add/sub
+       .clampMaxNumElements(0, S8, 64)
+       .clampMaxNumElements(0, S16, 32)
+diff --git a/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp b/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
+index 02029e6b6..272e79018 100644
+--- a/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
+@@ -459,6 +459,9 @@ AIE4LegalizerInfo::AIE4LegalizerInfo(const AIE4Subtarget &ST) : AIEHelper(ST) {
+       .widenScalarToNextPow2(0)
+       .clampScalar(0, S32, S32)
+       .scalarizeIf(typeIs(0, V2S32), 0)
++      // The vector unit adds 64-bit lanes only in accumulators: add them one
++      // by one.
++      .scalarizeIf(elementTypeIs(0, S64), 0)
+       // Wider vectors are split into 512-bit add / sub
+       .clampMaxNumElements(0, S8, 64)
+       .clampMaxNumElements(0, S16, 32)
+diff --git a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-add.mir b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-add.mir
+index 94721e5a9..e6d44fcbf 100644
+--- a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-add.mir
++++ b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-add.mir
+@@ -365,3 +365,92 @@ body:             |
+     $wl0 = COPY %5(<32 x s8>)
+     PseudoRET implicit $lr, implicit $wl0
+ ...
++---
++name:            test_add_s64_256
++alignment:       16
++body:             |
++  bb.1:
++    liveins: $wl2, $wl4
++    ; CHECK-LABEL: name: test_add_s64_256
++    ; CHECK: liveins: $wl2, $wl4
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<4 x s64>) = COPY $wl2
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<4 x s64>) = COPY $wl4
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<4 x s64>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY]](<4 x s64>), [[COPY2]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<8 x s64>), [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[COPY3:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY]](<4 x s64>), [[COPY3]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<8 x s64>), [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; CHECK-NEXT: [[COPY4:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY]](<4 x s64>), [[COPY4]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<8 x s64>), [[C2]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; CHECK-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY]](<4 x s64>), [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<8 x s64>), [[C3]](s32)
++    ; CHECK-NEXT: [[COPY5:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY1]](<4 x s64>), [[COPY5]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<8 x s64>), [[C]](s32)
++    ; CHECK-NEXT: [[COPY6:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY1]](<4 x s64>), [[COPY6]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<8 x s64>), [[C1]](s32)
++    ; CHECK-NEXT: [[COPY7:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY1]](<4 x s64>), [[COPY7]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<8 x s64>), [[C2]](s32)
++    ; CHECK-NEXT: [[COPY8:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY1]](<4 x s64>), [[COPY8]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<8 x s64>), [[C3]](s32)
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(s32), [[UV1:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT]](s64)
++    ; CHECK-NEXT: [[UV2:%[0-9]+]]:_(s32), [[UV3:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s64)
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s32) = G_ADD [[UV]], [[UV2]]
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[ADD]](s32), [[UV2]]
++    ; CHECK-NEXT: [[COPY9:%[0-9]+]]:_(s32) = COPY [[ADD]](s32)
++    ; CHECK-NEXT: [[ADD1:%[0-9]+]]:_(s32) = G_ADD [[UV1]], [[UV3]]
++    ; CHECK-NEXT: [[ADD2:%[0-9]+]]:_(s32) = G_ADD [[ADD1]], [[ICMP]]
++    ; CHECK-NEXT: [[COPY10:%[0-9]+]]:_(s32) = COPY [[ADD2]](s32)
++    ; CHECK-NEXT: [[MV:%[0-9]+]]:_(s64) = G_MERGE_VALUES [[COPY9]](s32), [[COPY10]](s32)
++    ; CHECK-NEXT: [[UV4:%[0-9]+]]:_(s32), [[UV5:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT1]](s64)
++    ; CHECK-NEXT: [[UV6:%[0-9]+]]:_(s32), [[UV7:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s64)
++    ; CHECK-NEXT: [[ADD3:%[0-9]+]]:_(s32) = G_ADD [[UV4]], [[UV6]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[ADD3]](s32), [[UV6]]
++    ; CHECK-NEXT: [[COPY11:%[0-9]+]]:_(s32) = COPY [[ADD3]](s32)
++    ; CHECK-NEXT: [[ADD4:%[0-9]+]]:_(s32) = G_ADD [[UV5]], [[UV7]]
++    ; CHECK-NEXT: [[ADD5:%[0-9]+]]:_(s32) = G_ADD [[ADD4]], [[ICMP1]]
++    ; CHECK-NEXT: [[COPY12:%[0-9]+]]:_(s32) = COPY [[ADD5]](s32)
++    ; CHECK-NEXT: [[MV1:%[0-9]+]]:_(s64) = G_MERGE_VALUES [[COPY11]](s32), [[COPY12]](s32)
++    ; CHECK-NEXT: [[UV8:%[0-9]+]]:_(s32), [[UV9:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT2]](s64)
++    ; CHECK-NEXT: [[UV10:%[0-9]+]]:_(s32), [[UV11:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s64)
++    ; CHECK-NEXT: [[ADD6:%[0-9]+]]:_(s32) = G_ADD [[UV8]], [[UV10]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[ADD6]](s32), [[UV10]]
++    ; CHECK-NEXT: [[COPY13:%[0-9]+]]:_(s32) = COPY [[ADD6]](s32)
++    ; CHECK-NEXT: [[ADD7:%[0-9]+]]:_(s32) = G_ADD [[UV9]], [[UV11]]
++    ; CHECK-NEXT: [[ADD8:%[0-9]+]]:_(s32) = G_ADD [[ADD7]], [[ICMP2]]
++    ; CHECK-NEXT: [[COPY14:%[0-9]+]]:_(s32) = COPY [[ADD8]](s32)
++    ; CHECK-NEXT: [[MV2:%[0-9]+]]:_(s64) = G_MERGE_VALUES [[COPY13]](s32), [[COPY14]](s32)
++    ; CHECK-NEXT: [[UV12:%[0-9]+]]:_(s32), [[UV13:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT3]](s64)
++    ; CHECK-NEXT: [[UV14:%[0-9]+]]:_(s32), [[UV15:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s64)
++    ; CHECK-NEXT: [[ADD9:%[0-9]+]]:_(s32) = G_ADD [[UV12]], [[UV14]]
++    ; CHECK-NEXT: [[ICMP3:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[ADD9]](s32), [[UV14]]
++    ; CHECK-NEXT: [[COPY15:%[0-9]+]]:_(s32) = COPY [[ADD9]](s32)
++    ; CHECK-NEXT: [[ADD10:%[0-9]+]]:_(s32) = G_ADD [[UV13]], [[UV15]]
++    ; CHECK-NEXT: [[ADD11:%[0-9]+]]:_(s32) = G_ADD [[ADD10]], [[ICMP3]]
++    ; CHECK-NEXT: [[COPY16:%[0-9]+]]:_(s32) = COPY [[ADD11]](s32)
++    ; CHECK-NEXT: [[MV3:%[0-9]+]]:_(s64) = G_MERGE_VALUES [[COPY15]](s32), [[COPY16]](s32)
++    ; CHECK-NEXT: [[DEF1:%[0-9]+]]:_(<8 x s64>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<8 x s64>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[MV]](s64)
++    ; CHECK-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<8 x s64>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[MV1]](s64)
++    ; CHECK-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<8 x s64>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[MV2]](s64)
++    ; CHECK-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<8 x s64>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[MV3]](s64)
++    ; CHECK-NEXT: [[UV16:%[0-9]+]]:_(<4 x s64>), [[UV17:%[0-9]+]]:_(<4 x s64>) = G_UNMERGE_VALUES [[AIE_ADD_VECTOR_ELT_HI3]](<8 x s64>)
++    ; CHECK-NEXT: $wl0 = COPY [[UV17]](<4 x s64>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $wl0
++    %1:_(<4 x s64>) = COPY $wl2
++    %2:_(<4 x s64>) = COPY $wl4
++    %0:_(<4 x s64>) = G_ADD %1, %2
++    $wl0 = COPY %0(<4 x s64>)
++    PseudoRET implicit $lr, implicit $wl0
++...
+diff --git a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-sub.mir b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-sub.mir
+index 63c198afe..94c3f6467 100644
+--- a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-sub.mir
++++ b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-sub.mir
+@@ -365,3 +365,84 @@ body:             |
+     $wl0 = COPY %5(<32 x s8>)
+     PseudoRET implicit $lr, implicit $wl0
+ ...
++---
++name:            test_sub_s64_256
++alignment:       16
++body:             |
++  bb.1:
++    liveins: $wl2, $wl4
++    ; CHECK-LABEL: name: test_sub_s64_256
++    ; CHECK: liveins: $wl2, $wl4
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<4 x s64>) = COPY $wl2
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<4 x s64>) = COPY $wl4
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<4 x s64>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY]](<4 x s64>), [[COPY2]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<8 x s64>), [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[COPY3:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY]](<4 x s64>), [[COPY3]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<8 x s64>), [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; CHECK-NEXT: [[COPY4:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY]](<4 x s64>), [[COPY4]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<8 x s64>), [[C2]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; CHECK-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY]](<4 x s64>), [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<8 x s64>), [[C3]](s32)
++    ; CHECK-NEXT: [[COPY5:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY1]](<4 x s64>), [[COPY5]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<8 x s64>), [[C]](s32)
++    ; CHECK-NEXT: [[COPY6:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY1]](<4 x s64>), [[COPY6]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<8 x s64>), [[C1]](s32)
++    ; CHECK-NEXT: [[COPY7:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY1]](<4 x s64>), [[COPY7]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<8 x s64>), [[C2]](s32)
++    ; CHECK-NEXT: [[COPY8:%[0-9]+]]:_(<4 x s64>) = COPY [[DEF]](<4 x s64>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<8 x s64>) = G_CONCAT_VECTORS [[COPY1]](<4 x s64>), [[COPY8]](<4 x s64>)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s64) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<8 x s64>), [[C3]](s32)
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(s32), [[UV1:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT]](s64)
++    ; CHECK-NEXT: [[UV2:%[0-9]+]]:_(s32), [[UV3:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s64)
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[UV]], [[UV2]]
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[UV]](s32), [[UV2]]
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(s32) = G_SUB [[UV1]], [[UV3]]
++    ; CHECK-NEXT: [[SUB2:%[0-9]+]]:_(s32) = G_SUB [[SUB1]], [[ICMP]]
++    ; CHECK-NEXT: [[MV:%[0-9]+]]:_(s64) = G_MERGE_VALUES [[SUB]](s32), [[SUB2]](s32)
++    ; CHECK-NEXT: [[UV4:%[0-9]+]]:_(s32), [[UV5:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT1]](s64)
++    ; CHECK-NEXT: [[UV6:%[0-9]+]]:_(s32), [[UV7:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s64)
++    ; CHECK-NEXT: [[SUB3:%[0-9]+]]:_(s32) = G_SUB [[UV4]], [[UV6]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[UV4]](s32), [[UV6]]
++    ; CHECK-NEXT: [[SUB4:%[0-9]+]]:_(s32) = G_SUB [[UV5]], [[UV7]]
++    ; CHECK-NEXT: [[SUB5:%[0-9]+]]:_(s32) = G_SUB [[SUB4]], [[ICMP1]]
++    ; CHECK-NEXT: [[MV1:%[0-9]+]]:_(s64) = G_MERGE_VALUES [[SUB3]](s32), [[SUB5]](s32)
++    ; CHECK-NEXT: [[UV8:%[0-9]+]]:_(s32), [[UV9:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT2]](s64)
++    ; CHECK-NEXT: [[UV10:%[0-9]+]]:_(s32), [[UV11:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s64)
++    ; CHECK-NEXT: [[SUB6:%[0-9]+]]:_(s32) = G_SUB [[UV8]], [[UV10]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[UV8]](s32), [[UV10]]
++    ; CHECK-NEXT: [[SUB7:%[0-9]+]]:_(s32) = G_SUB [[UV9]], [[UV11]]
++    ; CHECK-NEXT: [[SUB8:%[0-9]+]]:_(s32) = G_SUB [[SUB7]], [[ICMP2]]
++    ; CHECK-NEXT: [[MV2:%[0-9]+]]:_(s64) = G_MERGE_VALUES [[SUB6]](s32), [[SUB8]](s32)
++    ; CHECK-NEXT: [[UV12:%[0-9]+]]:_(s32), [[UV13:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT3]](s64)
++    ; CHECK-NEXT: [[UV14:%[0-9]+]]:_(s32), [[UV15:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s64)
++    ; CHECK-NEXT: [[SUB9:%[0-9]+]]:_(s32) = G_SUB [[UV12]], [[UV14]]
++    ; CHECK-NEXT: [[ICMP3:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[UV12]](s32), [[UV14]]
++    ; CHECK-NEXT: [[SUB10:%[0-9]+]]:_(s32) = G_SUB [[UV13]], [[UV15]]
++    ; CHECK-NEXT: [[SUB11:%[0-9]+]]:_(s32) = G_SUB [[SUB10]], [[ICMP3]]
++    ; CHECK-NEXT: [[MV3:%[0-9]+]]:_(s64) = G_MERGE_VALUES [[SUB9]](s32), [[SUB11]](s32)
++    ; CHECK-NEXT: [[DEF1:%[0-9]+]]:_(<8 x s64>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<8 x s64>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[MV]](s64)
++    ; CHECK-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<8 x s64>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[MV1]](s64)
++    ; CHECK-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<8 x s64>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[MV2]](s64)
++    ; CHECK-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<8 x s64>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[MV3]](s64)
++    ; CHECK-NEXT: [[UV16:%[0-9]+]]:_(<4 x s64>), [[UV17:%[0-9]+]]:_(<4 x s64>) = G_UNMERGE_VALUES [[AIE_ADD_VECTOR_ELT_HI3]](<8 x s64>)
++    ; CHECK-NEXT: $wl0 = COPY [[UV17]](<4 x s64>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $wl0
++    %1:_(<4 x s64>) = COPY $wl2
++    %2:_(<4 x s64>) = COPY $wl4
++    %0:_(<4 x s64>) = G_SUB %1, %2
++    $wl0 = COPY %0(<4 x s64>)
++    PseudoRET implicit $lr, implicit $wl0
++...
+diff --git a/llvm/test/CodeGen/AIE/aie2p/vector-s64-elements.ll b/llvm/test/CodeGen/AIE/aie2p/vector-s64-elements.ll
+index 7df48cc89..294b5f424 100644
+--- a/llvm/test/CodeGen/AIE/aie2p/vector-s64-elements.ll
++++ b/llvm/test/CodeGen/AIE/aie2p/vector-s64-elements.ll
+@@ -10,7 +10,7 @@
+ ; RUN: llc -O2 -mtriple=aie4 -verify-machineinstrs %s -o - | FileCheck %s --check-prefixes=CHECK,AIE4
+ 
+ ; Operations on vectors of 64-bit elements. Bitwise operations are computed on
+-; 32-bit elements.
++; 32-bit elements, add and sub lane by lane.
+ 
+ define void @or_v16i64_splat(ptr %p) {
+ ; AIE2P-LABEL: or_v16i64_splat:
+@@ -227,5 +227,272 @@ define void @and_v4i64(ptr %p, ptr %q) {
+   store <4 x i64> %r, ptr %p, align 32
+   ret void
+ }
++
++define void @add_v4i64(ptr %p, ptr %q) {
++; AIE2P-LABEL: add_v4i64:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    vldb wl2, [p0, #0]; nopx
++; AIE2P-NEXT:    vldb wl0, [p1, #0]
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    vextract.64 r1:r0, x2, #0, vaddsign1
++; AIE2P-NEXT:    vextract.64 r3:r2, x0, #0, vaddsign1
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    add r0, r0, r2
++; AIE2P-NEXT:    add r1, r1, r3; vextract.64 r5:r4, x2, #1, vaddsign1
++; AIE2P-NEXT:    ltu r2, r0, r2; vextract.64 r7:r6, x0, #1, vaddsign1
++; AIE2P-NEXT:    add r1, r1, r2
++; AIE2P-NEXT:    add r2, r4, r6
++; AIE2P-NEXT:    add r4, r5, r7; vextract.64 r17:r16, x2, #2, vaddsign1
++; AIE2P-NEXT:    ltu r3, r2, r6; vextract.64 r19:r18, x0, #2, vaddsign1
++; AIE2P-NEXT:    add r3, r4, r3
++; AIE2P-NEXT:    add r4, r16, r18; vextract.64 r21:r20, x0, #3, vaddsign1
++; AIE2P-NEXT:    add r16, r17, r19; vextract.64 r7:r6, x2, #3, vaddsign1
++; AIE2P-NEXT:    ltu r5, r4, r18
++; AIE2P-NEXT:    add r6, r6, r20
++; AIE2P-NEXT:    add r0, r7, r21; vpush.hi.64 x0, x0, r1:r0
++; AIE2P-NEXT:    add r5, r16, r5
++; AIE2P-NEXT:    ltu r16, r6, r20
++; AIE2P-NEXT:    ret lr; vpush.hi.64 x0, x0, r3:r2
++; AIE2P-NEXT:    add r7, r0, r16; vpush.hi.64 x0, x0, r5:r4 // Delay Slot 5
++; AIE2P-NEXT:    vpush.hi.64 x0, x0, r7:r6 // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    vst wh0, [p0, #0] // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: add_v4i64:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    vldb wl0, [p0, #0]; nopx
++; AIE2PS-NEXT:    vldb wl2, [p1, #0]
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    vextract.64 r1:r0, x0, #0, vaddsign1
++; AIE2PS-NEXT:    vextract.64 r3:r2, x2, #0, vaddsign1
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    add r0, r0, r2
++; AIE2PS-NEXT:    add r16, r1, r3; vextract.64 r5:r4, x0, #1, vaddsign1
++; AIE2PS-NEXT:    ltu r2, r0, r2; vextract.64 r7:r6, x2, #1, vaddsign1
++; AIE2PS-NEXT:    add r1, r16, r2
++; AIE2PS-NEXT:    add r2, r4, r6
++; AIE2PS-NEXT:    ltu r4, r2, r6; vextract.64 r19:r18, x2, #2, vaddsign1
++; AIE2PS-NEXT:    add r6, r5, r7; vextract.64 r17:r16, x0, #2, vaddsign1
++; AIE2PS-NEXT:    add r3, r6, r4
++; AIE2PS-NEXT:    add r4, r16, r18
++; AIE2PS-NEXT:    ltu r16, r4, r18; vextract.64 r21:r20, x2, #3, vaddsign1
++; AIE2PS-NEXT:    add r18, r17, r19; vextract.64 r7:r6, x0, #3, vaddsign1
++; AIE2PS-NEXT:    add r5, r18, r16
++; AIE2PS-NEXT:    add r6, r6, r20
++; AIE2PS-NEXT:    add r0, r7, r21; vpush.hi.64 x0, x0, r1:r0
++; AIE2PS-NEXT:    ltu r16, r6, r20
++; AIE2PS-NEXT:    ret lr; vpush.hi.64 x0, x0, r3:r2
++; AIE2PS-NEXT:    add r7, r0, r16; vpush.hi.64 x0, x0, r5:r4 // Delay Slot 5
++; AIE2PS-NEXT:    vpush.hi.64 x0, x0, r7:r6 // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    vst wh0, [p0, #0] // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++;
++; AIE4-LABEL: add_v4i64:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    vldb wl0, [p0, #0]
++; AIE4-NEXT:    vldb wl2, [p1, #0]
++; AIE4-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv ; nopv2
++; AIE4-NEXT:    nop
++; AIE4-NEXT:    nop
++; AIE4-NEXT:    vextract.64 r1:r0, x0, #0, vaddsign1
++; AIE4-NEXT:    vextract.64 r3:r2, x2, #0, vaddsign1
++; AIE4-NEXT:    nop
++; AIE4-NEXT:    add r0, r0, r2
++; AIE4-NEXT:    add r16, r1, r3; vextract.64 r5:r4, x0, #1, vaddsign1
++; AIE4-NEXT:    ltu r2, r0, r2; vextract.64 r7:r6, x2, #1, vaddsign1
++; AIE4-NEXT:    add r1, r16, r2
++; AIE4-NEXT:    add r2, r4, r6
++; AIE4-NEXT:    ltu r4, r2, r6; vextract.64 r19:r18, x2, #2, vaddsign1
++; AIE4-NEXT:    add r6, r5, r7; vextract.64 r17:r16, x0, #2, vaddsign1
++; AIE4-NEXT:    add r3, r6, r4
++; AIE4-NEXT:    add r4, r16, r18
++; AIE4-NEXT:    ltu r16, r4, r18; vextract.64 r21:r20, x2, #3, vaddsign1
++; AIE4-NEXT:    add r18, r17, r19; vextract.64 r7:r6, x0, #3, vaddsign1
++; AIE4-NEXT:    add r5, r18, r16
++; AIE4-NEXT:    add r6, r6, r20
++; AIE4-NEXT:    add r0, r7, r21; vpush.hi.64 x0, r1:r0, x0
++; AIE4-NEXT:    ltu r16, r6, r20
++; AIE4-NEXT:    add r7, r0, r16; vpush.hi.64 x0, r3:r2, x0
++; AIE4-NEXT:    ret lr; vpush.hi.64 x0, r5:r4, x0
++; AIE4-NEXT:    vpush.hi.64 x0, r7:r6, x0 // Delay Slot 5
++; AIE4-NEXT:    vst wh0, [p0, #0] // Delay Slot 4
++; AIE4-NEXT:    nop // Delay Slot 3
++; AIE4-NEXT:    nop // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %a = load <4 x i64>, ptr %p, align 32
++  %b = load <4 x i64>, ptr %q, align 32
++  %r = add <4 x i64> %a, %b
++  store <4 x i64> %r, ptr %p, align 32
++  ret void
++}
++
++define void @sub_v8i64(ptr %p, ptr %q) {
++; AIE2P-LABEL: sub_v8i64:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    vlda bmll0, [p0, #0]; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    vlda bmll1, [p1, #0]; nopx
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    vmov x0, bmll0
++; AIE2P-NEXT:    vmov x2, bmll1
++; AIE2P-NEXT:    vextract.64 r3:r2, x0, #0, vaddsign1
++; AIE2P-NEXT:    vextract.64 r5:r4, x2, #0, vaddsign1
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    sub r0, r2, r4; vextract.64 r7:r6, x0, #1, vaddsign1
++; AIE2P-NEXT:    ltu r1, r2, r4; vextract.64 r17:r16, x2, #1, vaddsign1
++; AIE2P-NEXT:    sub r2, r3, r5; vextract.64 r19:r18, x0, #2, vaddsign1
++; AIE2P-NEXT:    ltu r3, r6, r16; vextract.64 r21:r20, x2, #2, vaddsign1
++; AIE2P-NEXT:    sub r4, r7, r17
++; AIE2P-NEXT:    ltu r5, r18, r20
++; AIE2P-NEXT:    sub r1, r2, r1
++; AIE2P-NEXT:    sub r2, r6, r16
++; AIE2P-NEXT:    sub r3, r4, r3
++; AIE2P-NEXT:    sub r4, r18, r20; vextract.64 r23:r22, x2, #3, vaddsign1
++; AIE2P-NEXT:    sub r6, r19, r21; vextract.64 r17:r16, x0, #3, vaddsign1
++; AIE2P-NEXT:    sub r5, r6, r5
++; AIE2P-NEXT:    sub r6, r16, r22; vextract.64 r19:r18, x0, #4, vaddsign1
++; AIE2P-NEXT:    ltu r7, r16, r22; vextract.64 r21:r20, x2, #4, vaddsign1
++; AIE2P-NEXT:    sub r16, r17, r23
++; AIE2P-NEXT:    ltu r17, r18, r20
++; AIE2P-NEXT:    sub r19, r19, r21
++; AIE2P-NEXT:    sub r7, r16, r7; vextract.64 r25:r24, x2, #5, vaddsign1
++; AIE2P-NEXT:    sub r16, r18, r20; vextract.64 r23:r22, x0, #5, vaddsign1
++; AIE2P-NEXT:    sub r17, r19, r17
++; AIE2P-NEXT:    ltu r19, r22, r24
++; AIE2P-NEXT:    sub r23, r23, r25; vextract.64 r21:r20, x0, #6, vaddsign1
++; AIE2P-NEXT:    sub r18, r22, r24; vextract.64 r25:r24, x2, #6, vaddsign1
++; AIE2P-NEXT:    sub r19, r23, r19; vpush.hi.64 x4, x0, r1:r0
++; AIE2P-NEXT:    ltu r0, r20, r24; vpush.hi.64 x4, x4, r3:r2
++; AIE2P-NEXT:    sub r1, r21, r25; vextract.64 r3:r2, x0, #7, vaddsign1
++; AIE2P-NEXT:    sub r20, r20, r24; vextract.64 r23:r22, x2, #7, vaddsign1
++; AIE2P-NEXT:    sub r21, r1, r0
++; AIE2P-NEXT:    ltu r0, r2, r22; vpush.hi.64 x0, x4, r5:r4
++; AIE2P-NEXT:    sub r1, r3, r23; vpush.hi.64 x0, x0, r7:r6
++; AIE2P-NEXT:    sub r2, r2, r22; vpush.hi.64 x0, x0, r17:r16
++; AIE2P-NEXT:    sub r3, r1, r0; vpush.hi.64 x0, x0, r19:r18
++; AIE2P-NEXT:    ret lr; vpush.hi.64 x0, x0, r21:r20
++; AIE2P-NEXT:    vpush.hi.64 x0, x0, r3:r2 // Delay Slot 5
++; AIE2P-NEXT:    vmov bmll0, x0 // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    vst bmll0, [p0, #0] // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: sub_v8i64:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vldb x2, [p0, #0]; nopxm ; nops
++; AIE2PS-NEXT:    vldb x0, [p1, #0]
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    vextract.64 r3:r2, x2, #0, vaddsign1
++; AIE2PS-NEXT:    vextract.64 r5:r4, x0, #0, vaddsign1
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    sub r0, r2, r4
++; AIE2PS-NEXT:    ltu r2, r2, r4; vextract.64 r7:r6, x2, #1, vaddsign1
++; AIE2PS-NEXT:    sub r4, r3, r5; vextract.64 r17:r16, x0, #1, vaddsign1
++; AIE2PS-NEXT:    sub r1, r4, r2
++; AIE2PS-NEXT:    sub r2, r6, r16
++; AIE2PS-NEXT:    ltu r4, r6, r16; vextract.64 r19:r18, x2, #2, vaddsign1
++; AIE2PS-NEXT:    sub r6, r7, r17; vextract.64 r21:r20, x0, #2, vaddsign1
++; AIE2PS-NEXT:    sub r3, r6, r4
++; AIE2PS-NEXT:    sub r4, r18, r20
++; AIE2PS-NEXT:    ltu r6, r18, r20; vextract.64 r23:r22, x0, #3, vaddsign1
++; AIE2PS-NEXT:    sub r18, r19, r21; vextract.64 r17:r16, x2, #3, vaddsign1
++; AIE2PS-NEXT:    sub r5, r18, r6
++; AIE2PS-NEXT:    sub r6, r16, r22
++; AIE2PS-NEXT:    ltu r16, r16, r22; vextract.64 r21:r20, x0, #4, vaddsign1
++; AIE2PS-NEXT:    sub r22, r17, r23; vextract.64 r19:r18, x2, #4, vaddsign1
++; AIE2PS-NEXT:    sub r7, r22, r16
++; AIE2PS-NEXT:    ltu r22, r18, r20; vextract.64 r25:r24, x2, #5, vaddsign1
++; AIE2PS-NEXT:    sub r26, r19, r21; vextract.64 r29:r28, x0, #5, vaddsign1
++; AIE2PS-NEXT:    sub r16, r18, r20
++; AIE2PS-NEXT:    ltu r20, r24, r28
++; AIE2PS-NEXT:    sub r18, r24, r28
++; AIE2PS-NEXT:    sub r17, r26, r22; vextract.64 r23:r22, x2, #6, vaddsign1
++; AIE2PS-NEXT:    sub r26, r25, r29; vextract.64 r25:r24, x0, #6, vaddsign1
++; AIE2PS-NEXT:    sub r19, r26, r20; vpush.hi.64 x4, x0, r1:r0
++; AIE2PS-NEXT:    ltu r0, r22, r24; vpush.hi.64 x4, x4, r3:r2
++; AIE2PS-NEXT:    sub r20, r23, r25; vextract.64 r3:r2, x2, #7, vaddsign1
++; AIE2PS-NEXT:    sub r22, r22, r24; vextract.64 r25:r24, x0, #7, vaddsign1
++; AIE2PS-NEXT:    sub r23, r20, r0
++; AIE2PS-NEXT:    ltu r0, r2, r24; vpush.hi.64 x0, x4, r5:r4
++; AIE2PS-NEXT:    sub r4, r3, r25; vpush.hi.64 x0, x0, r7:r6
++; AIE2PS-NEXT:    sub r2, r2, r24; vpush.hi.64 x0, x0, r17:r16
++; AIE2PS-NEXT:    ret lr; vpush.hi.64 x0, x0, r19:r18
++; AIE2PS-NEXT:    sub r3, r4, r0; vpush.hi.64 x0, x0, r23:r22 // Delay Slot 5
++; AIE2PS-NEXT:    vpush.hi.64 x0, x0, r3:r2 // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    vst x0, [p0, #0] // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++;
++; AIE4-LABEL: sub_v8i64:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    vldb x2, [p0, #0]; nopx
++; AIE4-NEXT:    vldb x0, [p1, #0]
++; AIE4-NEXT:    nop
++; AIE4-NEXT:    nop
++; AIE4-NEXT:    nop
++; AIE4-NEXT:    vextract.64 r3:r2, x2, #0, vaddsign1
++; AIE4-NEXT:    vextract.64 r5:r4, x0, #0, vaddsign1
++; AIE4-NEXT:    nop
++; AIE4-NEXT:    sub r0, r2, r4
++; AIE4-NEXT:    ltu r2, r2, r4; vextract.64 r7:r6, x2, #1, vaddsign1
++; AIE4-NEXT:    sub r4, r3, r5; vextract.64 r17:r16, x0, #1, vaddsign1
++; AIE4-NEXT:    sub r1, r4, r2
++; AIE4-NEXT:    sub r2, r6, r16
++; AIE4-NEXT:    ltu r4, r6, r16; vextract.64 r19:r18, x2, #2, vaddsign1
++; AIE4-NEXT:    sub r6, r7, r17; vextract.64 r21:r20, x0, #2, vaddsign1
++; AIE4-NEXT:    sub r3, r6, r4
++; AIE4-NEXT:    sub r4, r18, r20
++; AIE4-NEXT:    ltu r6, r18, r20; vextract.64 r23:r22, x0, #3, vaddsign1
++; AIE4-NEXT:    sub r18, r19, r21; vextract.64 r17:r16, x2, #3, vaddsign1
++; AIE4-NEXT:    sub r5, r18, r6
++; AIE4-NEXT:    sub r6, r16, r22
++; AIE4-NEXT:    ltu r16, r16, r22; vextract.64 r21:r20, x0, #4, vaddsign1
++; AIE4-NEXT:    sub r22, r17, r23; vextract.64 r19:r18, x2, #4, vaddsign1
++; AIE4-NEXT:    sub r7, r22, r16
++; AIE4-NEXT:    ltu r22, r18, r20; vextract.64 r25:r24, x2, #5, vaddsign1
++; AIE4-NEXT:    sub r26, r19, r21; vextract.64 r29:r28, x0, #5, vaddsign1
++; AIE4-NEXT:    sub r16, r18, r20
++; AIE4-NEXT:    ltu r20, r24, r28
++; AIE4-NEXT:    sub r18, r24, r28
++; AIE4-NEXT:    sub r17, r26, r22; vextract.64 r23:r22, x2, #6, vaddsign1
++; AIE4-NEXT:    sub r26, r25, r29; vextract.64 r25:r24, x0, #6, vaddsign1
++; AIE4-NEXT:    sub r19, r26, r20; vpush.hi.64 x4, r1:r0, x0
++; AIE4-NEXT:    ltu r0, r22, r24; vpush.hi.64 x4, r3:r2, x4
++; AIE4-NEXT:    sub r20, r23, r25; vextract.64 r3:r2, x2, #7, vaddsign1
++; AIE4-NEXT:    sub r22, r22, r24; vextract.64 r25:r24, x0, #7, vaddsign1
++; AIE4-NEXT:    sub r23, r20, r0
++; AIE4-NEXT:    ltu r0, r2, r24; vpush.hi.64 x0, r5:r4, x4
++; AIE4-NEXT:    sub r4, r3, r25; vpush.hi.64 x0, r7:r6, x0
++; AIE4-NEXT:    sub r2, r2, r24; vpush.hi.64 x0, r17:r16, x0
++; AIE4-NEXT:    sub r3, r4, r0; vpush.hi.64 x0, r19:r18, x0
++; AIE4-NEXT:    ret lr; vpush.hi.64 x0, r23:r22, x0
++; AIE4-NEXT:    vpush.hi.64 x0, r3:r2, x0 // Delay Slot 5
++; AIE4-NEXT:    vst x0, [p0, #0] // Delay Slot 4
++; AIE4-NEXT:    nop // Delay Slot 3
++; AIE4-NEXT:    nop // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %a = load <8 x i64>, ptr %p, align 64
++  %b = load <8 x i64>, ptr %q, align 64
++  %r = sub <8 x i64> %a, %b
++  store <8 x i64> %r, ptr %p, align 64
++  ret void
++}
+ ;; NOTE: These prefixes are unused and the list is autogenerated. Do not add tests below this line:
+ ; CHECK: {{.*}}
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Sv. Lockal" <lockalsash@gmail.com>
+Date: Sat, 24 Oct 2026 19:41:53 +0800
+Subject: [PATCH 2/2] [AIE2P][AIE2PS][AIE4] Scalarize vector G_MUL and shifts
+
+Vector G_MUL, G_SHL, G_LSHR and G_ASHR had no legalization rule at any
+width and stopped with "unable to legalize instruction". The vector
+unit multiplies only into accumulators and has no lane-wise shift by a
+vector of amounts, so compute them lane by lane with the scalar rules.
+
+Fixes #1426
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1428
+
+ .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |   6 +
+ .../Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp |   6 +
+ .../lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp |   6 +
+ .../aie2p/GlobalIsel/legalize-vector-mul.mir  | 253 ++++++
+ .../GlobalIsel/legalize-vector-shift.mir      | 749 ++++++++++++++++++
+ .../AIE/aie2p/vector-mul-shift-scalarized.ll  | 191 +++++
+ 6 files changed, 1211 insertions(+)
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-mul.mir
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-shift.mir
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/vector-mul-shift-scalarized.ll
+
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+index b66f7c0ba..431990cf1 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+@@ -302,8 +302,11 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+ 
+   getActionDefinitionsBuilder(G_SEXT_INREG).custom();
+ 
++  // The vector unit has no lane-wise shift by a vector of amounts: shift the
++  // lanes one by one.
+   getActionDefinitionsBuilder({G_ASHR, G_LSHR, G_SHL})
+       .legalFor({{S32, S32}})
++      .scalarize(0)
+       .widenScalarToNextPow2(0)
+       .clampScalar(0, S32, S32)
+       .clampScalar(1, S32, S32);
+@@ -445,8 +448,11 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+                                G_SADDSAT, G_SSUBSAT})
+       .lower();
+ 
++  // The vector unit multiplies into accumulators only: multiply the lanes of a
++  // vector G_MUL one by one.
+   getActionDefinitionsBuilder(G_MUL)
+       .legalFor({S32})
++      .scalarize(0)
+       .widenScalarToNextPow2(0)
+       .minScalar(0, S32)
+       .libcallFor({S64});
+diff --git a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+index a799e6134..0857717b0 100644
+--- a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+@@ -308,8 +308,11 @@ AIE2PSLegalizerInfo::AIE2PSLegalizerInfo(const AIE2PSSubtarget &ST)
+ 
+   getActionDefinitionsBuilder(G_SEXT_INREG).custom();
+ 
++  // The vector unit has no lane-wise shift by a vector of amounts: shift the
++  // lanes one by one.
+   getActionDefinitionsBuilder({G_ASHR, G_LSHR, G_SHL})
+       .legalFor({{S32, S32}})
++      .scalarize(0)
+       .widenScalarToNextPow2(0)
+       .clampScalar(0, S32, S32)
+       .clampScalar(1, S32, S32);
+@@ -455,8 +458,11 @@ AIE2PSLegalizerInfo::AIE2PSLegalizerInfo(const AIE2PSSubtarget &ST)
+                                G_SADDSAT, G_SSUBSAT})
+       .lower();
+ 
++  // The vector unit multiplies into accumulators only: multiply the lanes of a
++  // vector G_MUL one by one.
+   getActionDefinitionsBuilder(G_MUL)
+       .legalFor({S32})
++      .scalarize(0)
+       .widenScalarToNextPow2(0)
+       .minScalar(0, S32)
+       .libcallFor({S64});
+diff --git a/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp b/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
+index 272e79018..d61a2c2f8 100644
+--- a/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
+@@ -348,8 +348,11 @@ AIE4LegalizerInfo::AIE4LegalizerInfo(const AIE4Subtarget &ST) : AIEHelper(ST) {
+ 
+   getActionDefinitionsBuilder(G_SEXT_INREG).custom();
+ 
++  // The vector unit has no lane-wise shift by a vector of amounts: shift the
++  // lanes one by one.
+   getActionDefinitionsBuilder({G_ASHR, G_LSHR, G_SHL})
+       .legalFor({{S32, S32}})
++      .scalarize(0)
+       .widenScalarToNextPow2(0)
+       .clampScalar(0, S32, S32)
+       .clampScalar(1, S32, S32);
+@@ -478,8 +481,11 @@ AIE4LegalizerInfo::AIE4LegalizerInfo(const AIE4Subtarget &ST) : AIEHelper(ST) {
+                                G_SADDSAT, G_SSUBSAT})
+       .lower();
+ 
++  // The vector unit multiplies into accumulators only: multiply the lanes of a
++  // vector G_MUL one by one.
+   getActionDefinitionsBuilder(G_MUL)
+       .legalFor({S32})
++      .scalarize(0)
+       .widenScalarToNextPow2(0)
+       .minScalar(0, S32)
+       .libcallFor({S64});
+diff --git a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-mul.mir b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-mul.mir
+new file mode 100644
+index 000000000..894e9ba2f
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-mul.mir
+@@ -0,0 +1,253 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++# RUN: llc -mtriple aie2p -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefixes=CHECK,AIE2P
++# RUN: llc -mtriple aie2ps -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefixes=CHECK,AIE2PS
++# RUN: llc -mtriple aie4 -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefixes=CHECK,AIE4
++# RUN: llc -mtriple aie4a -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefixes=CHECK,AIE4
++
++---
++name:            test_mul_v4s8
++body:             |
++  bb.1:
++    liveins: $r1, $r2
++    ; CHECK-LABEL: name: test_mul_v4s8
++    ; CHECK: liveins: $r1, $r2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<4 x s8>) = COPY $r1
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<4 x s8>) = COPY $r2
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(s32) = G_BITCAST [[COPY]](<4 x s8>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 8
++    ; CHECK-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[LSHR1:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 24
++    ; CHECK-NEXT: [[LSHR2:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C2]](s32)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s32) = G_BITCAST [[COPY1]](<4 x s8>)
++    ; CHECK-NEXT: [[LSHR3:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C]](s32)
++    ; CHECK-NEXT: [[LSHR4:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C1]](s32)
++    ; CHECK-NEXT: [[LSHR5:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C2]](s32)
++    ; CHECK-NEXT: [[MUL:%[0-9]+]]:_(s32) = G_MUL [[BITCAST]], [[BITCAST1]]
++    ; CHECK-NEXT: [[MUL1:%[0-9]+]]:_(s32) = G_MUL [[LSHR]], [[LSHR3]]
++    ; CHECK-NEXT: [[MUL2:%[0-9]+]]:_(s32) = G_MUL [[LSHR1]], [[LSHR4]]
++    ; CHECK-NEXT: [[MUL3:%[0-9]+]]:_(s32) = G_MUL [[LSHR2]], [[LSHR5]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 255
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[MUL]], [[C4]]
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[C3]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[MUL1]], [[C4]]
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[AND1]], [[C]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[OR]], [[SHL]]
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[MUL2]], [[C4]]
++    ; CHECK-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[AND2]], [[C1]](s32)
++    ; CHECK-NEXT: [[OR2:%[0-9]+]]:_(s32) = G_OR [[OR1]], [[SHL1]]
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[MUL3]], [[C4]]
++    ; CHECK-NEXT: [[SHL2:%[0-9]+]]:_(s32) = G_SHL [[AND3]], [[C2]](s32)
++    ; CHECK-NEXT: [[OR3:%[0-9]+]]:_(s32) = G_OR [[OR2]], [[SHL2]]
++    ; CHECK-NEXT: [[BITCAST2:%[0-9]+]]:_(<4 x s8>) = G_BITCAST [[OR3]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[BITCAST2]](<4 x s8>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
++    %1:_(<4 x s8>) = COPY $r1
++    %2:_(<4 x s8>) = COPY $r2
++    %0:_(<4 x s8>) = G_MUL %1, %2
++    $r0 = COPY %0(<4 x s8>)
++    PseudoRET implicit $lr, implicit $r0
++...
++---
++name:            test_mul_v2s32
++body:             |
++  bb.1:
++    liveins: $l1, $l2
++    ; CHECK-LABEL: name: test_mul_v2s32
++    ; CHECK: liveins: $l1, $l2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<2 x s32>) = COPY $l1
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<2 x s32>) = COPY $l2
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(s32), [[UV1:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[COPY]](<2 x s32>)
++    ; CHECK-NEXT: [[UV2:%[0-9]+]]:_(s32), [[UV3:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[COPY1]](<2 x s32>)
++    ; CHECK-NEXT: [[MUL:%[0-9]+]]:_(s32) = G_MUL [[UV]], [[UV2]]
++    ; CHECK-NEXT: [[MUL1:%[0-9]+]]:_(s32) = G_MUL [[UV1]], [[UV3]]
++    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<2 x s32>) = G_BUILD_VECTOR [[MUL]](s32), [[MUL1]](s32)
++    ; CHECK-NEXT: $l0 = COPY [[BUILD_VECTOR]](<2 x s32>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $l0
++    %1:_(<2 x s32>) = COPY $l1
++    %2:_(<2 x s32>) = COPY $l2
++    %0:_(<2 x s32>) = G_MUL %1, %2
++    $l0 = COPY %0(<2 x s32>)
++    PseudoRET implicit $lr, implicit $l0
++...
++---
++name:            test_mul_v4s32
++body:             |
++  bb.1:
++    liveins: $wl2, $wl4
++    ; AIE2P-LABEL: name: test_mul_v4s32
++    ; AIE2P: liveins: $wl2, $wl4
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE2P-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2P-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE2P-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE2P-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2P-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE2P-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE2P-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE2P-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE2P-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE2P-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE2P-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE2P-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE2P-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE2P-NEXT: [[MUL:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]]
++    ; AIE2P-NEXT: [[MUL1:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]]
++    ; AIE2P-NEXT: [[MUL2:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]]
++    ; AIE2P-NEXT: [[MUL3:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]]
++    ; AIE2P-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[MUL]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[MUL1]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[MUL2]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[MUL3]](s32)
++    ; AIE2P-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie2p.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE2P-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE2P-NEXT: PseudoRET implicit $lr, implicit $wl0
++    ;
++    ; AIE2PS-LABEL: name: test_mul_v4s32
++    ; AIE2PS: liveins: $wl2, $wl4
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE2PS-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2PS-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE2PS-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE2PS-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2PS-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE2PS-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE2PS-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE2PS-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE2PS-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE2PS-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE2PS-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE2PS-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE2PS-NEXT: [[MUL:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]]
++    ; AIE2PS-NEXT: [[MUL1:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]]
++    ; AIE2PS-NEXT: [[MUL2:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]]
++    ; AIE2PS-NEXT: [[MUL3:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]]
++    ; AIE2PS-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[MUL]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[MUL1]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[MUL2]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[MUL3]](s32)
++    ; AIE2PS-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie2ps.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE2PS-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE2PS-NEXT: PseudoRET implicit $lr, implicit $wl0
++    ;
++    ; AIE4-LABEL: name: test_mul_v4s32
++    ; AIE4: liveins: $wl2, $wl4
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE4-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE4-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE4-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE4-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE4-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE4-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE4-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE4-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE4-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE4-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE4-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE4-NEXT: [[MUL:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]]
++    ; AIE4-NEXT: [[MUL1:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]]
++    ; AIE4-NEXT: [[MUL2:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]]
++    ; AIE4-NEXT: [[MUL3:%[0-9]+]]:_(s32) = G_MUL [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]]
++    ; AIE4-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[MUL]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[MUL1]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[MUL2]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[MUL3]](s32)
++    ; AIE4-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE4-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie4.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE4-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit $wl0
++    %1:_(<8 x s32>) = COPY $wl2
++    %2:_(<8 x s32>) = COPY $wl4
++    %3:_(<4 x s32>) = G_AIE_UNPAD_VECTOR %1(<8 x s32>)
++    %4:_(<4 x s32>) = G_AIE_UNPAD_VECTOR %2(<8 x s32>)
++    %0:_(<4 x s32>) = G_MUL %3, %4
++    %5:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF %0(<4 x s32>)
++    $wl0 = COPY %5(<8 x s32>)
++    PseudoRET implicit $lr, implicit $wl0
++...
+diff --git a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-shift.mir b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-shift.mir
+new file mode 100644
+index 000000000..3f7ee0c1a
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-shift.mir
+@@ -0,0 +1,749 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++# RUN: llc -mtriple aie2p -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefixes=CHECK,AIE2P
++# RUN: llc -mtriple aie2ps -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefixes=CHECK,AIE2PS
++# RUN: llc -mtriple aie4 -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefixes=CHECK,AIE4
++# RUN: llc -mtriple aie4a -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefixes=CHECK,AIE4
++
++---
++name:            test_shl_v4s8
++body:             |
++  bb.1:
++    liveins: $r1, $r2
++    ; CHECK-LABEL: name: test_shl_v4s8
++    ; CHECK: liveins: $r1, $r2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<4 x s8>) = COPY $r1
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<4 x s8>) = COPY $r2
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(s32) = G_BITCAST [[COPY]](<4 x s8>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 8
++    ; CHECK-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[LSHR1:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 24
++    ; CHECK-NEXT: [[LSHR2:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C2]](s32)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s32) = G_BITCAST [[COPY1]](<4 x s8>)
++    ; CHECK-NEXT: [[LSHR3:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C]](s32)
++    ; CHECK-NEXT: [[LSHR4:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C1]](s32)
++    ; CHECK-NEXT: [[LSHR5:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C2]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 255
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[BITCAST1]], [[C3]]
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[BITCAST]], [[AND]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[LSHR3]], [[C3]]
++    ; CHECK-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[LSHR]], [[AND1]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[LSHR4]], [[C3]]
++    ; CHECK-NEXT: [[SHL2:%[0-9]+]]:_(s32) = G_SHL [[LSHR1]], [[AND2]](s32)
++    ; CHECK-NEXT: [[SHL3:%[0-9]+]]:_(s32) = G_SHL [[LSHR2]], [[LSHR5]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[SHL]], [[C3]]
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[C4]], [[AND3]]
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[SHL1]], [[C3]]
++    ; CHECK-NEXT: [[SHL4:%[0-9]+]]:_(s32) = G_SHL [[AND4]], [[C]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[OR]], [[SHL4]]
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(s32) = G_AND [[SHL2]], [[C3]]
++    ; CHECK-NEXT: [[SHL5:%[0-9]+]]:_(s32) = G_SHL [[AND5]], [[C1]](s32)
++    ; CHECK-NEXT: [[OR2:%[0-9]+]]:_(s32) = G_OR [[OR1]], [[SHL5]]
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(s32) = G_AND [[SHL3]], [[C3]]
++    ; CHECK-NEXT: [[SHL6:%[0-9]+]]:_(s32) = G_SHL [[AND6]], [[C2]](s32)
++    ; CHECK-NEXT: [[OR3:%[0-9]+]]:_(s32) = G_OR [[OR2]], [[SHL6]]
++    ; CHECK-NEXT: [[BITCAST2:%[0-9]+]]:_(<4 x s8>) = G_BITCAST [[OR3]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[BITCAST2]](<4 x s8>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
++    %1:_(<4 x s8>) = COPY $r1
++    %2:_(<4 x s8>) = COPY $r2
++    %0:_(<4 x s8>) = G_SHL %1, %2
++    $r0 = COPY %0(<4 x s8>)
++    PseudoRET implicit $lr, implicit $r0
++...
++---
++name:            test_shl_v2s32
++body:             |
++  bb.1:
++    liveins: $l1, $l2
++    ; CHECK-LABEL: name: test_shl_v2s32
++    ; CHECK: liveins: $l1, $l2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<2 x s32>) = COPY $l1
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<2 x s32>) = COPY $l2
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(s32), [[UV1:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[COPY]](<2 x s32>)
++    ; CHECK-NEXT: [[UV2:%[0-9]+]]:_(s32), [[UV3:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[COPY1]](<2 x s32>)
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[UV]], [[UV2]](s32)
++    ; CHECK-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[UV1]], [[UV3]](s32)
++    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<2 x s32>) = G_BUILD_VECTOR [[SHL]](s32), [[SHL1]](s32)
++    ; CHECK-NEXT: $l0 = COPY [[BUILD_VECTOR]](<2 x s32>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $l0
++    %1:_(<2 x s32>) = COPY $l1
++    %2:_(<2 x s32>) = COPY $l2
++    %0:_(<2 x s32>) = G_SHL %1, %2
++    $l0 = COPY %0(<2 x s32>)
++    PseudoRET implicit $lr, implicit $l0
++...
++---
++name:            test_shl_v4s32
++body:             |
++  bb.1:
++    liveins: $wl2, $wl4
++    ; AIE2P-LABEL: name: test_shl_v4s32
++    ; AIE2P: liveins: $wl2, $wl4
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE2P-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2P-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE2P-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE2P-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2P-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE2P-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE2P-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE2P-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE2P-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE2P-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE2P-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE2P-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE2P-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE2P-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE2P-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE2P-NEXT: [[SHL2:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE2P-NEXT: [[SHL3:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE2P-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[SHL]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[SHL1]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[SHL2]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[SHL3]](s32)
++    ; AIE2P-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie2p.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE2P-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE2P-NEXT: PseudoRET implicit $lr, implicit $wl0
++    ;
++    ; AIE2PS-LABEL: name: test_shl_v4s32
++    ; AIE2PS: liveins: $wl2, $wl4
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE2PS-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2PS-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE2PS-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE2PS-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2PS-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE2PS-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE2PS-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE2PS-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE2PS-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE2PS-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE2PS-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE2PS-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE2PS-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE2PS-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE2PS-NEXT: [[SHL2:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE2PS-NEXT: [[SHL3:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE2PS-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[SHL]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[SHL1]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[SHL2]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[SHL3]](s32)
++    ; AIE2PS-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie2ps.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE2PS-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE2PS-NEXT: PseudoRET implicit $lr, implicit $wl0
++    ;
++    ; AIE4-LABEL: name: test_shl_v4s32
++    ; AIE4: liveins: $wl2, $wl4
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE4-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE4-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE4-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE4-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE4-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE4-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE4-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE4-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE4-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE4-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE4-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE4-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE4-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE4-NEXT: [[SHL2:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE4-NEXT: [[SHL3:%[0-9]+]]:_(s32) = G_SHL [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE4-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[SHL]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[SHL1]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[SHL2]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[SHL3]](s32)
++    ; AIE4-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE4-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie4.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE4-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit $wl0
++    %1:_(<8 x s32>) = COPY $wl2
++    %2:_(<8 x s32>) = COPY $wl4
++    %3:_(<4 x s32>) = G_AIE_UNPAD_VECTOR %1(<8 x s32>)
++    %4:_(<4 x s32>) = G_AIE_UNPAD_VECTOR %2(<8 x s32>)
++    %0:_(<4 x s32>) = G_SHL %3, %4
++    %5:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF %0(<4 x s32>)
++    $wl0 = COPY %5(<8 x s32>)
++    PseudoRET implicit $lr, implicit $wl0
++...
++---
++name:            test_lshr_v4s8
++body:             |
++  bb.1:
++    liveins: $r1, $r2
++    ; CHECK-LABEL: name: test_lshr_v4s8
++    ; CHECK: liveins: $r1, $r2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<4 x s8>) = COPY $r1
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<4 x s8>) = COPY $r2
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(s32) = G_BITCAST [[COPY]](<4 x s8>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 8
++    ; CHECK-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[LSHR1:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 24
++    ; CHECK-NEXT: [[LSHR2:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C2]](s32)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s32) = G_BITCAST [[COPY1]](<4 x s8>)
++    ; CHECK-NEXT: [[LSHR3:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C]](s32)
++    ; CHECK-NEXT: [[LSHR4:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C1]](s32)
++    ; CHECK-NEXT: [[LSHR5:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C2]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 255
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[BITCAST]], [[C3]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[BITCAST1]], [[C3]]
++    ; CHECK-NEXT: [[LSHR6:%[0-9]+]]:_(s32) = G_LSHR [[AND]], [[AND1]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[LSHR]], [[C3]]
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[LSHR3]], [[C3]]
++    ; CHECK-NEXT: [[LSHR7:%[0-9]+]]:_(s32) = G_LSHR [[AND2]], [[AND3]](s32)
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[LSHR1]], [[C3]]
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(s32) = G_AND [[LSHR4]], [[C3]]
++    ; CHECK-NEXT: [[LSHR8:%[0-9]+]]:_(s32) = G_LSHR [[AND4]], [[AND5]](s32)
++    ; CHECK-NEXT: [[LSHR9:%[0-9]+]]:_(s32) = G_LSHR [[LSHR2]], [[LSHR5]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[C4]], [[LSHR6]]
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[LSHR7]], [[C]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[OR]], [[SHL]]
++    ; CHECK-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[LSHR8]], [[C1]](s32)
++    ; CHECK-NEXT: [[OR2:%[0-9]+]]:_(s32) = G_OR [[OR1]], [[SHL1]]
++    ; CHECK-NEXT: [[SHL2:%[0-9]+]]:_(s32) = G_SHL [[LSHR9]], [[C2]](s32)
++    ; CHECK-NEXT: [[OR3:%[0-9]+]]:_(s32) = G_OR [[OR2]], [[SHL2]]
++    ; CHECK-NEXT: [[BITCAST2:%[0-9]+]]:_(<4 x s8>) = G_BITCAST [[OR3]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[BITCAST2]](<4 x s8>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
++    %1:_(<4 x s8>) = COPY $r1
++    %2:_(<4 x s8>) = COPY $r2
++    %0:_(<4 x s8>) = G_LSHR %1, %2
++    $r0 = COPY %0(<4 x s8>)
++    PseudoRET implicit $lr, implicit $r0
++...
++---
++name:            test_lshr_v2s32
++body:             |
++  bb.1:
++    liveins: $l1, $l2
++    ; CHECK-LABEL: name: test_lshr_v2s32
++    ; CHECK: liveins: $l1, $l2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<2 x s32>) = COPY $l1
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<2 x s32>) = COPY $l2
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(s32), [[UV1:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[COPY]](<2 x s32>)
++    ; CHECK-NEXT: [[UV2:%[0-9]+]]:_(s32), [[UV3:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[COPY1]](<2 x s32>)
++    ; CHECK-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[UV]], [[UV2]](s32)
++    ; CHECK-NEXT: [[LSHR1:%[0-9]+]]:_(s32) = G_LSHR [[UV1]], [[UV3]](s32)
++    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<2 x s32>) = G_BUILD_VECTOR [[LSHR]](s32), [[LSHR1]](s32)
++    ; CHECK-NEXT: $l0 = COPY [[BUILD_VECTOR]](<2 x s32>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $l0
++    %1:_(<2 x s32>) = COPY $l1
++    %2:_(<2 x s32>) = COPY $l2
++    %0:_(<2 x s32>) = G_LSHR %1, %2
++    $l0 = COPY %0(<2 x s32>)
++    PseudoRET implicit $lr, implicit $l0
++...
++---
++name:            test_lshr_v4s32
++body:             |
++  bb.1:
++    liveins: $wl2, $wl4
++    ; AIE2P-LABEL: name: test_lshr_v4s32
++    ; AIE2P: liveins: $wl2, $wl4
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE2P-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2P-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE2P-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE2P-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2P-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE2P-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE2P-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE2P-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE2P-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE2P-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE2P-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE2P-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE2P-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE2P-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE2P-NEXT: [[LSHR1:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE2P-NEXT: [[LSHR2:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE2P-NEXT: [[LSHR3:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE2P-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[LSHR]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[LSHR1]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[LSHR2]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[LSHR3]](s32)
++    ; AIE2P-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie2p.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE2P-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE2P-NEXT: PseudoRET implicit $lr, implicit $wl0
++    ;
++    ; AIE2PS-LABEL: name: test_lshr_v4s32
++    ; AIE2PS: liveins: $wl2, $wl4
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE2PS-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2PS-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE2PS-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE2PS-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2PS-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE2PS-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE2PS-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE2PS-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE2PS-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE2PS-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE2PS-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE2PS-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE2PS-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE2PS-NEXT: [[LSHR1:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE2PS-NEXT: [[LSHR2:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE2PS-NEXT: [[LSHR3:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE2PS-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[LSHR]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[LSHR1]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[LSHR2]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[LSHR3]](s32)
++    ; AIE2PS-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie2ps.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE2PS-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE2PS-NEXT: PseudoRET implicit $lr, implicit $wl0
++    ;
++    ; AIE4-LABEL: name: test_lshr_v4s32
++    ; AIE4: liveins: $wl2, $wl4
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE4-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE4-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE4-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE4-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE4-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE4-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE4-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE4-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE4-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE4-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE4-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE4-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE4-NEXT: [[LSHR1:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE4-NEXT: [[LSHR2:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE4-NEXT: [[LSHR3:%[0-9]+]]:_(s32) = G_LSHR [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE4-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[LSHR]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[LSHR1]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[LSHR2]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[LSHR3]](s32)
++    ; AIE4-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE4-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie4.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE4-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit $wl0
++    %1:_(<8 x s32>) = COPY $wl2
++    %2:_(<8 x s32>) = COPY $wl4
++    %3:_(<4 x s32>) = G_AIE_UNPAD_VECTOR %1(<8 x s32>)
++    %4:_(<4 x s32>) = G_AIE_UNPAD_VECTOR %2(<8 x s32>)
++    %0:_(<4 x s32>) = G_LSHR %3, %4
++    %5:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF %0(<4 x s32>)
++    $wl0 = COPY %5(<8 x s32>)
++    PseudoRET implicit $lr, implicit $wl0
++...
++---
++name:            test_ashr_v4s8
++body:             |
++  bb.1:
++    liveins: $r1, $r2
++    ; CHECK-LABEL: name: test_ashr_v4s8
++    ; CHECK: liveins: $r1, $r2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<4 x s8>) = COPY $r1
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<4 x s8>) = COPY $r2
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(s32) = G_BITCAST [[COPY]](<4 x s8>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 8
++    ; CHECK-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[LSHR1:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 24
++    ; CHECK-NEXT: [[LSHR2:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST]], [[C2]](s32)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s32) = G_BITCAST [[COPY1]](<4 x s8>)
++    ; CHECK-NEXT: [[LSHR3:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C]](s32)
++    ; CHECK-NEXT: [[LSHR4:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C1]](s32)
++    ; CHECK-NEXT: [[LSHR5:%[0-9]+]]:_(s32) = G_LSHR [[BITCAST1]], [[C2]](s32)
++    ; CHECK-NEXT: [[SEXT_INREG:%[0-9]+]]:_(s32) = G_SEXT_INREG [[BITCAST]], 8
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 255
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[BITCAST1]], [[C3]]
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[SEXT_INREG]], [[AND]](s32)
++    ; CHECK-NEXT: [[SEXT_INREG1:%[0-9]+]]:_(s32) = G_SEXT_INREG [[LSHR]], 8
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[LSHR3]], [[C3]]
++    ; CHECK-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[SEXT_INREG1]], [[AND1]](s32)
++    ; CHECK-NEXT: [[SEXT_INREG2:%[0-9]+]]:_(s32) = G_SEXT_INREG [[LSHR1]], 8
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[LSHR4]], [[C3]]
++    ; CHECK-NEXT: [[ASHR2:%[0-9]+]]:_(s32) = G_ASHR [[SEXT_INREG2]], [[AND2]](s32)
++    ; CHECK-NEXT: [[SEXT_INREG3:%[0-9]+]]:_(s32) = G_SEXT_INREG [[LSHR2]], 8
++    ; CHECK-NEXT: [[ASHR3:%[0-9]+]]:_(s32) = G_ASHR [[SEXT_INREG3]], [[LSHR5]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C3]]
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[C4]], [[AND3]]
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[ASHR1]], [[C3]]
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[AND4]], [[C]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[OR]], [[SHL]]
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(s32) = G_AND [[ASHR2]], [[C3]]
++    ; CHECK-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[AND5]], [[C1]](s32)
++    ; CHECK-NEXT: [[OR2:%[0-9]+]]:_(s32) = G_OR [[OR1]], [[SHL1]]
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(s32) = G_AND [[ASHR3]], [[C3]]
++    ; CHECK-NEXT: [[SHL2:%[0-9]+]]:_(s32) = G_SHL [[AND6]], [[C2]](s32)
++    ; CHECK-NEXT: [[OR3:%[0-9]+]]:_(s32) = G_OR [[OR2]], [[SHL2]]
++    ; CHECK-NEXT: [[BITCAST2:%[0-9]+]]:_(<4 x s8>) = G_BITCAST [[OR3]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[BITCAST2]](<4 x s8>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
++    %1:_(<4 x s8>) = COPY $r1
++    %2:_(<4 x s8>) = COPY $r2
++    %0:_(<4 x s8>) = G_ASHR %1, %2
++    $r0 = COPY %0(<4 x s8>)
++    PseudoRET implicit $lr, implicit $r0
++...
++---
++name:            test_ashr_v2s32
++body:             |
++  bb.1:
++    liveins: $l1, $l2
++    ; CHECK-LABEL: name: test_ashr_v2s32
++    ; CHECK: liveins: $l1, $l2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<2 x s32>) = COPY $l1
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<2 x s32>) = COPY $l2
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(s32), [[UV1:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[COPY]](<2 x s32>)
++    ; CHECK-NEXT: [[UV2:%[0-9]+]]:_(s32), [[UV3:%[0-9]+]]:_(s32) = G_UNMERGE_VALUES [[COPY1]](<2 x s32>)
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[UV]], [[UV2]](s32)
++    ; CHECK-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[UV1]], [[UV3]](s32)
++    ; CHECK-NEXT: [[BUILD_VECTOR:%[0-9]+]]:_(<2 x s32>) = G_BUILD_VECTOR [[ASHR]](s32), [[ASHR1]](s32)
++    ; CHECK-NEXT: $l0 = COPY [[BUILD_VECTOR]](<2 x s32>)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit $l0
++    %1:_(<2 x s32>) = COPY $l1
++    %2:_(<2 x s32>) = COPY $l2
++    %0:_(<2 x s32>) = G_ASHR %1, %2
++    $l0 = COPY %0(<2 x s32>)
++    PseudoRET implicit $lr, implicit $l0
++...
++---
++name:            test_ashr_v4s32
++body:             |
++  bb.1:
++    liveins: $wl2, $wl4
++    ; AIE2P-LABEL: name: test_ashr_v4s32
++    ; AIE2P: liveins: $wl2, $wl4
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE2P-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2P-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE2P-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE2P-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2P-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE2P-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE2P-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE2P-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE2P-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE2P-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE2P-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE2P-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE2P-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2P-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE2P-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE2P-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE2P-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE2P-NEXT: [[ASHR2:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE2P-NEXT: [[ASHR3:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE2P-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[ASHR]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[ASHR1]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[ASHR2]](s32)
++    ; AIE2P-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[ASHR3]](s32)
++    ; AIE2P-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie2p.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE2P-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE2P-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE2P-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE2P-NEXT: PseudoRET implicit $lr, implicit $wl0
++    ;
++    ; AIE2PS-LABEL: name: test_ashr_v4s32
++    ; AIE2PS: liveins: $wl2, $wl4
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE2PS-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2PS-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE2PS-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE2PS-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2PS-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE2PS-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE2PS-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE2PS-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE2PS-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE2PS-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE2PS-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE2PS-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE2PS-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE2PS-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE2PS-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE2PS-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE2PS-NEXT: [[ASHR2:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE2PS-NEXT: [[ASHR3:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE2PS-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[ASHR]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[ASHR1]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[ASHR2]](s32)
++    ; AIE2PS-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[ASHR3]](s32)
++    ; AIE2PS-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie2ps.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE2PS-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE2PS-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE2PS-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE2PS-NEXT: PseudoRET implicit $lr, implicit $wl0
++    ;
++    ; AIE4-LABEL: name: test_ashr_v4s32
++    ; AIE4: liveins: $wl2, $wl4
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl2
++    ; AIE4-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl4
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR1:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[COPY1]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR]](<4 x s32>)
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; AIE4-NEXT: [[COPY2:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY2]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS]](<16 x s32>), [[C]](s32)
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE4-NEXT: [[COPY3:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY3]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT1:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS1]](<16 x s32>), [[C1]](s32)
++    ; AIE4-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; AIE4-NEXT: [[COPY4:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS2:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[COPY4]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT2:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS2]](<16 x s32>), [[C2]](s32)
++    ; AIE4-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; AIE4-NEXT: [[CONCAT_VECTORS3:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT3:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS3]](<16 x s32>), [[C3]](s32)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF1:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR1]](<4 x s32>)
++    ; AIE4-NEXT: [[COPY5:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS4:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY5]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT4:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS4]](<16 x s32>), [[C]](s32)
++    ; AIE4-NEXT: [[COPY6:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS5:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY6]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT5:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS5]](<16 x s32>), [[C1]](s32)
++    ; AIE4-NEXT: [[COPY7:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS6:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY7]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT6:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS6]](<16 x s32>), [[C2]](s32)
++    ; AIE4-NEXT: [[COPY8:%[0-9]+]]:_(<8 x s32>) = COPY [[DEF]](<8 x s32>)
++    ; AIE4-NEXT: [[CONCAT_VECTORS7:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[AIE_PAD_VECTOR_UNDEF1]](<8 x s32>), [[COPY8]](<8 x s32>)
++    ; AIE4-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT7:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[CONCAT_VECTORS7]](<16 x s32>), [[C3]](s32)
++    ; AIE4-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT]], [[AIE_SEXT_EXTRACT_VECTOR_ELT4]](s32)
++    ; AIE4-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT1]], [[AIE_SEXT_EXTRACT_VECTOR_ELT5]](s32)
++    ; AIE4-NEXT: [[ASHR2:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT2]], [[AIE_SEXT_EXTRACT_VECTOR_ELT6]](s32)
++    ; AIE4-NEXT: [[ASHR3:%[0-9]+]]:_(s32) = G_ASHR [[AIE_SEXT_EXTRACT_VECTOR_ELT3]], [[AIE_SEXT_EXTRACT_VECTOR_ELT7]](s32)
++    ; AIE4-NEXT: [[DEF1:%[0-9]+]]:_(<16 x s32>) = G_IMPLICIT_DEF
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[DEF1]], [[ASHR]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI1:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI]], [[ASHR1]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI2:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI1]], [[ASHR2]](s32)
++    ; AIE4-NEXT: [[AIE_ADD_VECTOR_ELT_HI3:%[0-9]+]]:_(<16 x s32>) = G_AIE_ADD_VECTOR_ELT_HI [[AIE_ADD_VECTOR_ELT_HI2]], [[ASHR3]](s32)
++    ; AIE4-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 48
++    ; AIE4-NEXT: [[INT:%[0-9]+]]:_(<16 x s32>) = G_INTRINSIC intrinsic(@llvm.aie4.vshift.I512.I512), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[AIE_ADD_VECTOR_ELT_HI3]](<16 x s32>), [[C]](s32), [[C4]](s32)
++    ; AIE4-NEXT: [[AIE_UNPAD_VECTOR2:%[0-9]+]]:_(<4 x s32>) = G_AIE_UNPAD_VECTOR [[INT]](<16 x s32>)
++    ; AIE4-NEXT: [[AIE_PAD_VECTOR_UNDEF2:%[0-9]+]]:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF [[AIE_UNPAD_VECTOR2]](<4 x s32>)
++    ; AIE4-NEXT: $wl0 = COPY [[AIE_PAD_VECTOR_UNDEF2]](<8 x s32>)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit $wl0
++    %1:_(<8 x s32>) = COPY $wl2
++    %2:_(<8 x s32>) = COPY $wl4
++    %3:_(<4 x s32>) = G_AIE_UNPAD_VECTOR %1(<8 x s32>)
++    %4:_(<4 x s32>) = G_AIE_UNPAD_VECTOR %2(<8 x s32>)
++    %0:_(<4 x s32>) = G_ASHR %3, %4
++    %5:_(<8 x s32>) = G_AIE_PAD_VECTOR_UNDEF %0(<4 x s32>)
++    $wl0 = COPY %5(<8 x s32>)
++    PseudoRET implicit $lr, implicit $wl0
++...
+diff --git a/llvm/test/CodeGen/AIE/aie2p/vector-mul-shift-scalarized.ll b/llvm/test/CodeGen/AIE/aie2p/vector-mul-shift-scalarized.ll
+new file mode 100644
+index 000000000..35de9ef20
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/vector-mul-shift-scalarized.ll
+@@ -0,0 +1,191 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++;
++; RUN: llc -O2 -mtriple=aie2p -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE2P
++; RUN: llc -O2 -mtriple=aie2ps -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE2PS
++; RUN: llc -O2 -mtriple=aie4 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE4
++
++; Vector multiplies and shifts have no lane-wise vector instruction: they are
++; computed lane by lane.
++
++define <2 x i16> @mul_v2i16(<2 x i16> %a, <2 x i16> %b) {
++; AIE2P-LABEL: mul_v2i16:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-16; nopb ; nopxm ; nops
++; AIE2P-NEXT:    lshl r3, r1, r0
++; AIE2P-NEXT:    lshl r0, r2, r0
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    mul r1, r1, r2 // Delay Slot 5
++; AIE2P-NEXT:    mul r0, r3, r0 // Delay Slot 4
++; AIE2P-NEXT:    extend.u16 r1, r1; mov r2, #16 // Delay Slot 3
++; AIE2P-NEXT:    lshl r0, r0, r2 // Delay Slot 2
++; AIE2P-NEXT:    or r0, r1, r0 // Delay Slot 1
++;
++; AIE2PS-LABEL: mul_v2i16:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-16; nopb ; nopxm
++; AIE2PS-NEXT:    lshl r4, r1, r0
++; AIE2PS-NEXT:    lshl r0, r2, r0
++; AIE2PS-NEXT:    mul r2, r1, r2
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    mul r0, r4, r0 // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    mova r4, #16; extend.u16 r2, r2 // Delay Slot 3
++; AIE2PS-NEXT:    lshl r0, r0, r4 // Delay Slot 2
++; AIE2PS-NEXT:    or r0, r2, r0 // Delay Slot 1
++;
++; AIE4-LABEL: mul_v2i16:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nop ; mova r0, #-16; nopb ; nops ; nopxm ; nopv ; nopv2
++; AIE4-NEXT:    lshl r4, r1, r0
++; AIE4-NEXT:    lshl r0, r2, r0
++; AIE4-NEXT:    mul r2, r1, r2
++; AIE4-NEXT:    mul r0, r4, r0
++; AIE4-NEXT:    ret lr
++; AIE4-NEXT:    nop // Delay Slot 5
++; AIE4-NEXT:    nop ; mova r4, #16; nopb ; nops ; extend.u16 r2, r2; nopm ; nopv ; nopv2 // Delay Slot 4
++; AIE4-NEXT:    lshl r0, r0, r4 // Delay Slot 3
++; AIE4-NEXT:    or r0, r2, r0 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = mul <2 x i16> %a, %b
++  ret <2 x i16> %r
++}
++
++define <2 x i32> @shl_v2i32(<2 x i32> %a, <2 x i32> %b) {
++; AIE2P-LABEL: shl_v2i32:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2P-NEXT:    nopx // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    lshl r0, r2, r4 // Delay Slot 2
++; AIE2P-NEXT:    lshl r1, r3, r5 // Delay Slot 1
++;
++; AIE2PS-LABEL: shl_v2i32:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2PS-NEXT:    nopx // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    lshl r0, r2, r4 // Delay Slot 2
++; AIE2PS-NEXT:    lshl r1, r3, r5 // Delay Slot 1
++;
++; AIE4-LABEL: shl_v2i32:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nopa ; ret lr; nopm ; nops ; nopb ; nopv
++; AIE4-NEXT:    nop // Delay Slot 5
++; AIE4-NEXT:    nop // Delay Slot 4
++; AIE4-NEXT:    lshl r0, r2, r4 // Delay Slot 3
++; AIE4-NEXT:    lshl r1, r3, r5 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = shl <2 x i32> %a, %b
++  ret <2 x i32> %r
++}
++
++define <2 x i16> @lshr_v2i16(<2 x i16> %a, <2 x i16> %b) {
++; AIE2P-LABEL: lshr_v2i16:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-16; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    lshl r3, r1, r0
++; AIE2P-NEXT:    lshl r0, r2, r0
++; AIE2P-NEXT:    extend.u16 r1, r1
++; AIE2P-NEXT:    mova r4, #0; extend.u16 r2, r2
++; AIE2P-NEXT:    sub r2, r4, r2
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    sub r0, r4, r0 // Delay Slot 5
++; AIE2P-NEXT:    lshl r1, r1, r2 // Delay Slot 4
++; AIE2P-NEXT:    mova r2, #16; lshl r0, r3, r0 // Delay Slot 3
++; AIE2P-NEXT:    lshl r0, r0, r2 // Delay Slot 2
++; AIE2P-NEXT:    or r0, r1, r0 // Delay Slot 1
++;
++; AIE2PS-LABEL: lshr_v2i16:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-16; nopb ; nops ; extend.u16 r6, r1; nopm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; lshl r4, r1, r0
++; AIE2PS-NEXT:    lshl r0, r2, r0
++; AIE2PS-NEXT:    mova r16, #0; extend.u16 r2, r2
++; AIE2PS-NEXT:    sub r2, r16, r2
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    sub r0, r16, r0 // Delay Slot 5
++; AIE2PS-NEXT:    lshl r2, r6, r2 // Delay Slot 4
++; AIE2PS-NEXT:    mova r6, #16; lshl r0, r4, r0 // Delay Slot 3
++; AIE2PS-NEXT:    lshl r0, r0, r6 // Delay Slot 2
++; AIE2PS-NEXT:    or r0, r2, r0 // Delay Slot 1
++;
++; AIE4-LABEL: lshr_v2i16:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    mova r0, #-16; extend.u16 r6, r1; nopm ; nops
++; AIE4-NEXT:    lshl r4, r1, r0
++; AIE4-NEXT:    lshl r0, r2, r0
++; AIE4-NEXT:    mova r16, #0; extend.u16 r2, r2
++; AIE4-NEXT:    sub r2, r16, r2
++; AIE4-NEXT:    sub r0, r16, r0
++; AIE4-NEXT:    ret lr
++; AIE4-NEXT:    lshl r2, r6, r2 // Delay Slot 5
++; AIE4-NEXT:    mova r6, #16; lshl r0, r4, r0 // Delay Slot 4
++; AIE4-NEXT:    lshl r0, r0, r6 // Delay Slot 3
++; AIE4-NEXT:    or r0, r2, r0 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = lshr <2 x i16> %a, %b
++  ret <2 x i16> %r
++}
++
++define <4 x i32> @ashr_v4i32(<4 x i32> %a, <4 x i32> %b) {
++; AIE2P-LABEL: ashr_v4i32:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nops ; vextract.32 r1, x4, #0, vaddsign1
++; AIE2P-NEXT:    mova r3, #0; vextract.32 r4, x4, #1, vaddsign1
++; AIE2P-NEXT:    sub r1, r3, r1; vextract.32 r0, x2, #0, vaddsign1
++; AIE2P-NEXT:    sub r4, r3, r4; vextract.32 r2, x2, #1, vaddsign1
++; AIE2P-NEXT:    ashl r0, r0, r1; vextract.32 r1, x4, #2, vaddsign1
++; AIE2P-NEXT:    ashl r2, r2, r4; vextract.32 r4, x4, #3, vaddsign1
++; AIE2P-NEXT:    sub r1, r3, r1; vextract.32 r5, x2, #2, vaddsign1
++; AIE2P-NEXT:    sub r0, r3, r4; vpush.hi.32 x0, x0, r0
++; AIE2P-NEXT:    ret lr; vextract.32 r6, x2, #3, vaddsign1
++; AIE2P-NEXT:    ashl r1, r5, r1; vpush.hi.32 x0, x0, r2 // Delay Slot 5
++; AIE2P-NEXT:    ashl r0, r6, r0; vpush.hi.32 x0, x0, r1 // Delay Slot 4
++; AIE2P-NEXT:    mova r0, #48; vpush.hi.32 x0, x0, r0 // Delay Slot 3
++; AIE2P-NEXT:    vshift x0, x0, x0, r0 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: ashr_v4i32:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nops ; vextract.32 r2, x4, #0, vaddsign1
++; AIE2PS-NEXT:    mova r6, #0; vextract.32 r16, x4, #1, vaddsign1
++; AIE2PS-NEXT:    sub r2, r6, r2; vextract.32 r0, x2, #0, vaddsign1
++; AIE2PS-NEXT:    sub r16, r6, r16; vextract.32 r4, x2, #1, vaddsign1
++; AIE2PS-NEXT:    ashl r0, r0, r2; vextract.32 r2, x4, #2, vaddsign1
++; AIE2PS-NEXT:    ashl r4, r4, r16; vextract.32 r16, x4, #3, vaddsign1
++; AIE2PS-NEXT:    sub r2, r6, r2; vextract.32 r18, x2, #2, vaddsign1
++; AIE2PS-NEXT:    sub r0, r6, r16; vpush.hi.32 x0, x0, r0
++; AIE2PS-NEXT:    ret lr; vextract.32 r20, x2, #3, vaddsign1
++; AIE2PS-NEXT:    ashl r2, r18, r2; vpush.hi.32 x0, x0, r4 // Delay Slot 5
++; AIE2PS-NEXT:    ashl r0, r20, r0; vpush.hi.32 x0, x0, r2 // Delay Slot 4
++; AIE2PS-NEXT:    mova r0, #48; vpush.hi.32 x0, x0, r0 // Delay Slot 3
++; AIE2PS-NEXT:    vshift x0, x0, x0, r0 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++;
++; AIE4-LABEL: ashr_v4i32:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nop ; nopa ; nopb ; nops ; nopx ; vextract.32 r2, x4, #0, vaddsign1; nopv ; nopv2
++; AIE4-NEXT:    mova r6, #0; vextract.32 r16, x4, #1, vaddsign1
++; AIE4-NEXT:    sub r2, r6, r2; vextract.32 r0, x2, #0, vaddsign1
++; AIE4-NEXT:    sub r16, r6, r16; vextract.32 r4, x2, #1, vaddsign1
++; AIE4-NEXT:    ashl r0, r0, r2; vextract.32 r2, x4, #2, vaddsign1
++; AIE4-NEXT:    ashl r4, r4, r16; vextract.32 r16, x4, #3, vaddsign1
++; AIE4-NEXT:    sub r2, r6, r2; vextract.32 r18, x2, #2, vaddsign1
++; AIE4-NEXT:    sub r0, r6, r16; vpush.hi.32 x0, r0, x0
++; AIE4-NEXT:    ashl r2, r18, r2; vextract.32 r20, x2, #3, vaddsign1
++; AIE4-NEXT:    ret lr; vpush.hi.32 x0, r4, x0
++; AIE4-NEXT:    ashl r0, r20, r0; vpush.hi.32 x0, r2, x0 // Delay Slot 5
++; AIE4-NEXT:    mova r0, #48; vpush.hi.32 x0, r0, x0 // Delay Slot 4
++; AIE4-NEXT:    vshift x0, x0, x0, r0 // Delay Slot 3
++; AIE4-NEXT:    nop // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = ashr <4 x i32> %a, %b
++  ret <4 x i32> %r
++}

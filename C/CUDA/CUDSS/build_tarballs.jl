@@ -10,7 +10,7 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 name = "CUDSS"
 version = v"1.0.0"
 # A new JLL version for the CUDA_Runtime_jll compat bound below, which a rebuild cannot add
-ygg_version = v"1.0.1"
+ygg_version = v"1.0.2"
 full_version = "1.0.0.35"
 
 script = raw"""
@@ -100,5 +100,5 @@ for (i, build) in enumerate(builds)
     build_tarballs(i == lastindex(builds) ? non_platform_ARGS : non_reg_ARGS,
                    name, ygg_version, build.sources, script,
                    build.platforms, build.products, dependencies;
-                   julia_compat="1.10", augment_platform_block, dont_dlopen=true)
+                   julia_compat="1.10", augment_platform_block, dont_dlopen=true, lazy_artifacts=true)
 end

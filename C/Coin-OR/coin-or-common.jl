@@ -55,19 +55,20 @@ llvm_version = v"13.0.1"
 
 Bonmin_upstream_version = v"1.8.9"
 Bonmin_gitsha = "030d111af16a0f30b6fff851ba7f983bea14f982"
-Bonmin_version_offset = v"0.0.2"
+Bonmin_version_offset = v"0.0.3"
 Bonmin_version = offset_version(Bonmin_upstream_version, Bonmin_version_offset)
 
-Couenne_version = offset_version(v"0.5.8", v"0.0.2")
-Couenne_gitsha = "7154f7a9b3cd84be378d02b483d090b76fc79ce8"
+Couenne_upstream_version = v"0.5.9"
+Couenne_version = offset_version(Couenne_upstream_version, v"0.0.0")
+Couenne_gitsha = "fb930178e08e275c9a7908cbb32c90996dfa1a04"
 
-Cbc_version = offset_version(v"2.10.13", v"0.0.0")
+Cbc_version = offset_version(v"2.10.13", v"0.0.1")
 Cbc_gitsha = "8e898d0a4ab7bb5b202c2ebbf3f2d2c0823c1e9d"
 
-Cgl_version = offset_version(v"0.60.10", v"0.0.0")
+Cgl_version = offset_version(v"0.60.10", v"0.0.1")
 Cgl_gitsha = "1a63715dbb33997701b896f62afec7651a2b3cac"
 
-Clp_version = offset_version(v"1.17.11", v"0.0.1")
+Clp_version = offset_version(v"1.17.11", v"0.0.2")
 Clp_gitsha = "9310c186d546e21d482be3455166ee6fb4cd6302"
 
 Osi_version = offset_version(v"0.108.12", v"0.0.0")
@@ -76,7 +77,7 @@ Osi_gitsha = "b3dbb7c910a9992717b1107542606262296a0e7e"
 CoinUtils_version = offset_version(v"2.11.13", v"0.0.0")
 CoinUtils_gitsha = "1f3484e0578944a506452e1e35360c09e1490315"
 
-Ipopt_version = offset_version(v"3.14.20", v"0.0.0")
+Ipopt_version = offset_version(v"3.14.20", v"0.0.1")
 Ipopt_gitsha = "1e71ba4eeef0514549587448123ea6fdcb2b0ccd"
 
 ALPS_version = offset_version(v"1.5.12", v"0.0.0")
@@ -100,8 +101,8 @@ SHOT_version = offset_version(v"1.1.0", v"0.0.0")
 # Third-party packages needed by COIN-OR libraries.
 Julia_compat_version = "1.6"
 ASL_version = v"0.1.5"
-METIS_version = v"5.1.3"
-MUMPS_seq_version_LBT = v"500.900.100"
+METIS_version = v"5.1.4"
+MUMPS_seq_version_LBT = v"500.900.200"
 SPRAL_version_LBT = v"2025.9.18"
 OpenBLAS32_version = v"0.3.26"
 

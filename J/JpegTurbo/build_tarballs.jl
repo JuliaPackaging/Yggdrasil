@@ -1,23 +1,16 @@
-using BinaryBuilder
+using BinaryBuilder2
 
 name = "JpegTurbo"
-version = v"3.2.1"
+version = v"3.2.2"
 
-# Collection of sources required to build Ogg
 sources = [
     # The release notes say that this is the official source tarball for this release
     ArchiveSource("https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$(version)/libjpeg-turbo-$(version).tar.gz",
-                  "c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f"),
-    DirectorySource("bundled"),
+                  "6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a"),
 ]
 
-# Bash recipe for building across all platforms
 script = raw"""
-cd $WORKSPACE/srcdir/libjpeg-turbo*
-
-# Explicitly link against libm, this is necessary on older glibc systems
-atomic_patch -p1 $WORKSPACE/srcdir/patches/libjpeg-turbo-toplevel-libm.patch
-atomic_patch -p1 $WORKSPACE/srcdir/patches/libjpeg-turbo-sharedlib-libm.patch
+cd ${WORKSPACE}/srcdir/libjpeg-turbo-*
 
 options=(
     -DCMAKE_INSTALL_PREFIX=${prefix}
@@ -25,21 +18,23 @@ options=(
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON
 )
 
-if [[ $target == riscv64-* ]]; then
+if [[ ${target} == riscv64-* ]]; then
     # Disable SIMD to avoid build error
     options+=(-DWITH_SIMD=OFF)
 fi
 
-cmake -Bbuild "${options[@]}"
+cmake -B build "${options[@]}"
 cmake --build build --parallel ${nproc}
 cmake --install build
+
+install_license LICENSE.md README.ijg src/spng/libpng-LICENSE.txt
+# The bundled libspng and zlib licenses are both named LICENSE
+install -Dvm 644 src/spng/LICENSE ${prefix}/share/licenses/${SRC_NAME}/libspng-LICENSE
+install -Dvm 644 src/spng/zlib/LICENSE ${prefix}/share/licenses/${SRC_NAME}/zlib-LICENSE
 """
 
-# These are the platforms we will build for by default, unless further
-# platforms are passed in on the command line
 platforms = supported_platforms()
 
-# The products that we will ensure are always built
 products = [
     LibraryProduct("libjpeg", :libjpeg),
     LibraryProduct("libturbojpeg", :libturbojpeg),
@@ -48,12 +43,17 @@ products = [
     ExecutableProduct("jpegtran", :jpegtran),
 ]
 
-# Dependencies that must be installed before this package can be built
-dependencies = [
-    # Avengers; ASSEMBLE!
-    HostBuildDependency("NASM_jll"),
+host_dependencies = [
+    JLLSource("NASM_jll"),
 ]
 
-# Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat="1.6", preferred_gcc_version=v"6")
+build_tarballs(;
+    src_name = name,
+    src_version = version,
+    sources,
+    script,
+    platforms,
+    products,
+    host_dependencies,
+    julia_compat = "1.6",
+)

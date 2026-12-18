@@ -42,7 +42,7 @@ end
 # once per project in the same checkout, and the launcher uploads the files of every project
 # afterwards, so this must not touch the files of other projects.
 function cleanup_metadata!(project_basename)
-    for ext in (".meta.json", ".platforms.list", ".reuse.json")
+    for ext in (".meta.json", ".platforms.list", ".reuse.json", ".julia_compat")
         rm(joinpath(YGGDRASIL_BASE, project_basename * ext); force=true)
     end
 end
@@ -90,6 +90,7 @@ agent() = Dict(
 # peaks of concurrent jobs rarely coincide (host memory stayed near half the sum of their peaks).
 # Reserving the peak kept jobs queued on agents with hundreds of GiB free.
 const LARGE_MEMORY_PROJECTS = [
+    "A/AIE_LLVM_Toolchain",
     "A/AMDGPU_LLVM_Backend",
     "C/CUDA/CUDA_Tile",
     "C/cupynumeric",
@@ -98,14 +99,23 @@ const LARGE_MEMORY_PROJECTS = [
     "L/LLVMGPU",
     "L/libcxxwrap_julia",
     "L/libigc",
+    "L/libjulia",
     "L/libpolymake_julia",
+    "M/mlir_aie",
     "O/ONNXRuntime/ONNXRuntime_CUDA",
     "O/OpenCV/OpenCV",
     "O/OpenCV/OpenCV_CUDA",
     "V/VTK",
 ]
 
-is_large_memory(project) =
+# Single builds, as `(project, platform)`, that need more memory in projects whose other builds
+# don't. The platform is the one in the build's step label.
+const LARGE_MEMORY_BUILDS = [
+    # Links five GCC executables of riscv64 code in parallel, which takes over 16 GiB
+    ("G/GCC/GCC@14", "riscv64-linux-gnu => riscv64-linux-gnu"),
+]
+
+is_large_memory(project::AbstractString) =
     any(p -> project == p || startswith(project, p * "/"), LARGE_MEMORY_PROJECTS)
 
 large_memory_agent() = merge(agent(), Dict(
@@ -179,7 +189,18 @@ struct BB2BuildStep <: AbstractBuildStep
     platform::String
     build_hash::String
     dependencies::Vector{String}
+    # The registry snapshots that `build_hash` was computed against (see `scheduler.jl`)
+    registry_hashes::String
 end
+
+# Pins the registries of a BinaryBuilder2 session to the snapshots that `scheduler.jl`
+# computed the build and package hashes against, so that it computes the same hashes.
+registry_hashes_flag(registry_hashes::AbstractString) =
+    isempty(registry_hashes) ? "" : "--registry-hashes=$(registry_hashes)"
+
+is_large_memory(bs::AbstractBuildStep) =
+    is_large_memory(bs.project) || (bs.project, bs.platform) in LARGE_MEMORY_BUILDS
+
 step_key(bs::BB2BuildStep) = "$(safe_name(bs.project))--$(bs.build_hash[5:13])"
 universe_name(bs::BB2BuildStep) = "$(safe_name(bs.project))-$(YGGDRASIL_COMMIT)"
 
@@ -198,7 +219,7 @@ function render(bs::AbstractBuildStep)
     if isa(bs, BB1BuildStep)
         build_sh_args = "$(bs.platform)"
     else
-        build_sh_args = "$(universe_flag(bs)) --build-hashes=$(bs.build_hash) --archive-dir=products"
+        build_sh_args = "$(universe_flag(bs)) --build-hashes=$(bs.build_hash) $(registry_hashes_flag(bs.registry_hashes)) --archive-dir=products"
     end
 
     build_env = merge(env(), Dict(
@@ -218,7 +239,7 @@ function render(bs::AbstractBuildStep)
     return Dict(
         :key => step_key(bs),
         :label => "build -- $(bs.name) -- $(bs.platform)",
-        :agents => is_large_memory(bs.project) ? large_memory_agent() : agent(),
+        :agents => is_large_memory(bs) ? large_memory_agent() : agent(),
         :plugins => build_plugins,
         :timeout_in_minutes => 300,
         :priority => IS_PR ? -2 : -1,
@@ -258,6 +279,9 @@ struct BB2RegisterStep <: AbstractRegisterStep
 
     # Build steps, and the step keys of other registrations
     dependencies::Vector{Union{AbstractStep,String}}
+
+    # The registry snapshots that the builds' hashes were computed against (see `scheduler.jl`)
+    registry_hashes::String
 end
 bb2_register_key(name::AbstractString) = limit_key_length("register-bb2-$(safe_name(name))")
 step_key(rs::BB2RegisterStep) = bb2_register_key(rs.name)
@@ -271,6 +295,9 @@ function render(rs::AbstractRegisterStep)
         register_env["PROJECT"] = rs.project
     else
         register_env["PROJECTS"] = join(rs.projects, " ")
+        # Without these, a registry update since the builds would change their hashes, and
+        # registration would rebuild them instead of using their artifacts
+        register_env["BB2_REGISTRY_HASHES"] = rs.registry_hashes
     end
     register_env["BUILD_ID"] = get(ENV, "BUILDKITE_BUILD_ID", "")
     register_env["JULIA_PROJECT_RELATIVE"] = julia_project_relative(rs)
@@ -324,6 +351,8 @@ struct BB2PackageStep <: AbstractStep
     dependencies::Vector{AbstractStep}
     build_hashes::Vector{String}
     package_hashes::Vector{String}
+    # The registry snapshots that these hashes were computed against (see `scheduler.jl`)
+    registry_hashes::String
 end
 step_key(::BB2PackageStep) = "package-bb2-jlls"
 
@@ -335,45 +364,147 @@ function render(ps::BB2PackageStep)
         :agents => agent(),
         :plugins => plugins(BB2_JULIA_VERSION),
         :timeout_in_minutes => 90,
-        :commands => [join([
+        :commands => [join(filter(!isempty, [
             ".ci/bb2_project/load_check/package_jlls.sh",
             "--build-hashes=$(join(ps.build_hashes, ","))",
             "--package-hashes=$(join(ps.package_hashes, ","))",
+            registry_hashes_flag(ps.registry_hashes),
             ps.projects...,
-        ], " ")],
+        ]), " ")],
         :env => env(),
         :artifacts => ["jll-depot.tar.gz", "jll-artifacts/*.tar.gz"],
     )
 end
 
-# Installs JLLs from the depot that `package_key` uploaded on Julia `julia_version`, with
-# those of its artifacts that this Julia selects, next to a fresh `General`, and loads them
-# and their products: those of `jlls`
-# (`<Name>_jll@<version>`) that, with `oldest_only`, have a `julia` compat that allows no
-# older Julia (see `oldest_julia()`), otherwise all of them.
-struct BB2LoadCheckStep <: AbstractStep
+# Installs JLLs from the depot `jll-depot.tar.gz` that the step `package_key` uploaded, on
+# Julia `julia_version` on `agents`, with those of their artifacts that this Julia selects,
+# next to a fresh `General`, and loads them and their products (see
+# `.ci/load_check/load_check.jl`, which gets `args` after the depot).
+struct LoadCheckStep <: AbstractStep
+    key::String
+    label::String
+    agents::Dict{Symbol,String}
     julia_version::String
-    oldest_only::Bool
-    jlls::Vector{String}
     package_key::String
+    args::Vector{String}
+    env::Dict{String,String}
 end
-step_key(ls::BB2LoadCheckStep) = "load-check-bb2-julia-$(safe_name(ls.julia_version))"
+step_key(ls::LoadCheckStep) = ls.key
 
-function render(ls::BB2LoadCheckStep)
+function render(ls::LoadCheckStep)
+    env_ = merge(env(), ls.env)
+    # Julia v1.9 bundles a libopenlibm that asks for an executable stack, which glibc 2.41
+    # and later refuse to load unless told otherwise; General's CI sets the same.
+    ls.julia_version == "1.9" && (env_["GLIBC_TUNABLES"] = "glibc.rtld.execstack=2")
     return Dict(
         :key => step_key(ls),
-        :label => ":julia: load JLLs -- Julia $(ls.julia_version)",
+        :label => ls.label,
         :depends_on => [ls.package_key],
-        :agents => agent(),
+        :agents => ls.agents,
         :plugins => [
-            "JuliaCI/julia#v1" => Dict("version" => ls.julia_version),
+            # The check uses its own depot, with its own copy of `General`
+            "JuliaCI/julia#v1" => Dict("version" => ls.julia_version, "update_registry" => false),
+            # The scripts of the merge commit, as the package step ran them
+            "JuliaCI/merge-commit" => nothing,
         ],
         :timeout_in_minutes => 60,
         :commands => [
             "buildkite-agent artifact download jll-depot.tar.gz . --step $(ls.package_key)",
-            ".ci/bb2_project/load_check/load_check.sh jll-depot.tar.gz$(ls.oldest_only ? " --oldest-julia-only" : "") $(join(ls.jlls, " "))",
+            join(["julia .ci/load_check/load_check.jl jll-depot.tar.gz"; ls.args], " "),
         ],
-        :env => merge(env(), Dict("BB2_PACKAGE_STEP" => ls.package_key)),
+        :env => env_,
+    )
+end
+
+# The BinaryBuilder2 JLLs `jlls` (`<Name>_jll@<version>`): those that, with `oldest_only`,
+# have a `julia` compat that allows no older Julia (see `oldest_julia()`), otherwise all of
+# them.  Their artifacts are those that the package step uploaded.
+function bb2_load_check_step(julia_version, oldest_only, jlls, package_key)
+    return LoadCheckStep(
+        "load-check-bb2-julia-$(safe_name(julia_version))",
+        ":julia: load JLLs -- Julia $(julia_version)",
+        agent(), julia_version, package_key,
+        [oldest_only ? ["--oldest-julia-only"] : String[]; jlls],
+        Dict("LOAD_CHECK_PACKAGE_STEP" => package_key),
+    )
+end
+
+# A platform that BinaryBuilder (v1) JLLs are load-checked on, on pull requests.
+struct LoadCheckPlatform
+    # The platform's triplet without the tags of its variants (C++ string ABI, libgfortran
+    # version, Julia version, ...): the agents can load the builds for all of them
+    triplet::String
+    # The agents that run Julia natively for this platform
+    agents::Dict{Symbol,String}
+    # The oldest Julia that was released for this platform
+    oldest_julia::VersionNumber
+end
+
+# The first platform also checks the platform-independent (`any`) JLLs.
+#
+# The agents of this pipeline's Buildkite cluster all run x86_64 Linux, and a step that asks
+# for a queue that the cluster does not have makes Buildkite reject the whole pipeline.  The
+# macOS, Windows and aarch64 Linux agents that test Julia itself are in another cluster; a
+# platform can be added here once this cluster has agents that run Julia natively for it.
+const BB1_LOAD_CHECK_PLATFORMS = [
+    LoadCheckPlatform("x86_64-linux-gnu", agent(), v"1.0"),
+]
+
+# Whether `triplet` names a build for the platform with the base triplet `base`: that one,
+# possibly with an OS version, or one of its variants
+is_build_for(base::AbstractString, triplet::AbstractString) =
+    startswith(triplet, base) && occursin(r"^[0-9.]*(-|$)", SubString(triplet, ncodeunits(base) + 1))
+
+# The Julia versions to load a JLL on: the oldest and the newest minor version (as a version
+# for the `JuliaCI/julia` Buildkite plugin) that its `julia` compat allows, from
+# `oldest_julia` up to the Julia that runs BinaryBuilder here.  General's AutoMerge
+# installs a registered JLL on the same two.  The oldest has no other floor: a JLL that does
+# not load on the oldest Julia it claims to support should raise its `julia_compat`.  There
+# are several compat specifiers if the recipe calls `build_tarballs()` with different ones,
+# and no versions if they only allow a Julia that is not released yet.
+function load_check_julia_versions(julia_compats::Vector{<:AbstractString}, oldest_julia::VersionNumber)
+    specs = Pkg.Types.semver_spec.(julia_compats)
+    minors = filter(oldest_julia.minor:VersionNumber(BB1_JULIA_VERSION).minor) do minor
+        any(spec -> VersionNumber(1, minor, 99) in spec, specs)
+    end
+    return isempty(minors) ? String[] : unique(["1.$(first(minors))", "1.$(last(minors))"])
+end
+
+# On pull requests, the JLL of a BinaryBuilder (v1) project is packaged from the builds that
+# the load-check agents of `platform` can load, `dependencies`, without deploying it
+# anywhere, and uploaded as the depot `jll-depot.tar.gz` (see
+# `.ci/bb1_project/load_check/package_jll.sh`).  Its artifacts are the tarballs that the
+# build steps uploaded.  This runs the pull request's code, but without any secrets.
+struct BB1PackageStep <: AbstractStep
+    project::String
+    platform::LoadCheckPlatform
+    dependencies::Vector{BB1BuildStep}
+end
+step_key(ps::BB1PackageStep) =
+    limit_key_length("package-$(safe_name(ps.project))--$(safe_name(ps.platform.triplet))")
+
+function render(ps::BB1PackageStep)
+    triplets = [bs.platform for bs in ps.dependencies]
+    return Dict(
+        :key => step_key(ps),
+        :label => ":package: package JLL locally -- $(ps.project) -- $(ps.platform.triplet)",
+        :depends_on => step_key.(ps.dependencies),
+        :agents => agent(),
+        :plugins => plugins(BB1_JULIA_VERSION),
+        :timeout_in_minutes => 90,
+        :commands => [".ci/bb1_project/load_check/package_jll.sh $(Base.shell_escape(ps.project, triplets...))"],
+        :env => env(),
+        :artifacts => ["jll-depot.tar.gz"],
+    )
+end
+
+# The JLL that `ps` packaged, on an agent of the platform it was packaged for
+function bb1_load_check_step(ps::BB1PackageStep, julia_version)
+    triplet = ps.platform.triplet
+    return LoadCheckStep(
+        limit_key_length("load-check-$(safe_name(ps.project))--$(safe_name(triplet))-julia-$(safe_name(julia_version))"),
+        ":julia: load JLL -- $(ps.project) -- $(triplet) -- Julia $(julia_version)",
+        ps.platform.agents, julia_version, step_key(ps), String[], Dict{String,String}(),
     )
 end
 

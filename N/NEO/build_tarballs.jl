@@ -7,12 +7,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "NEO"
-version = v"26.35.39758"#.10
+version = v"26.44.40734"#.8
 
 # Collection of sources required to build this package.
 sources = [
     GitSource("https://github.com/intel/compute-runtime.git",
-              "dfa6faf3d866ea6a22b70df5a7bd2a507aa457bd"), # tag 26.35.39758.10
+              "77d21ec752a6abd7f1b34c85decbff25766b64aa"), # tag 26.44.40734.8
     # patches
     DirectorySource("./bundled"),
 ]
@@ -24,8 +24,6 @@ function get_script(; debug::Bool)
         atomic_patch -p0 ./patches/install_to_prefix.patch
         # Make SIGSEGV handler chaining thread-safe (intel/compute-runtime#1009)
         atomic_patch -p0 ./patches/page_fault_handler_thread_local.patch
-        # Don't write the UC tag update into a full regular command list buffer
-        atomic_patch -p0 ./patches/uc_tag_update_epilogue_stream.patch
         # Forget freed shared USM that was made resident (intel/compute-runtime@1390935)
         atomic_patch -p0 ./patches/drop_freed_shared_make_resident.patch
         mkdir -p tmpdir
@@ -47,6 +45,9 @@ function get_script(; debug::Bool)
 
         # Need C++20
         CMAKE_FLAGS+=(-DCMAKE_CXX_STANDARD=20)
+
+        # glibc 2.17's headers predate MAP_FIXED_NOREPLACE (Linux 4.17)
+        CMAKE_FLAGS+=(-DCMAKE_CXX_FLAGS=-DMAP_FIXED_NOREPLACE=0x100000)
 
         # Release build for best performance
         CMAKE_FLAGS+=(-DCMAKE_BUILD_TYPE=""" * (debug ? "Debug" : "Release") * raw""")
@@ -76,7 +77,7 @@ function get_script(; debug::Bool)
         cmake -B build -S . -GNinja ${CMAKE_FLAGS[@]}
         ninja -C build -j ${nproc} install
         # Create unversioned symlinks
-        ln -s ocloc-26.35.1 ${bindir}/ocloc
+        ln -s ocloc-26.44.1 ${bindir}/ocloc
 
 """
 end
@@ -106,9 +107,9 @@ products = [
 #       when using a non-public release, refer to the compiled manifest
 #       https://github.com/intel/compute-runtime/blob/master/manifests/manifest.yml.
 dependencies = [
-    Dependency("gmmlib_jll"; compat="=22.10.0"),
-    Dependency("libigc_jll"; compat="=2.41.5"),
-    Dependency("oneAPI_Level_Zero_Headers_jll"; compat="=1.17"),
+    Dependency("gmmlib_jll"; compat="=22.10.2"),
+    Dependency("libigc_jll"; compat="=2.43.9"),
+    Dependency("oneAPI_Level_Zero_Headers_jll"; compat="=1.19"),
 ]
 
 augment_platform_block = raw"""

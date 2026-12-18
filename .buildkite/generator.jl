@@ -33,6 +33,7 @@ Pkg.instantiate()
 using YAML
 
 include("utils.jl")
+include(joinpath(dirname(@__DIR__), ".ci", "platform_diff.jl"))
 
 # Give a warning if the pkgserver is too far behind
 check_pkgserver_latency()
@@ -85,13 +86,16 @@ function bb1_build_steps!(group_steps, project)
 
         # Generate platforms
         platforms_path = "$(YGGDRASIL_BASE)/$(project_basename).platforms.list"
-        julia(`$(bb1_julia_project)/generate_platforms.jl "$(json_path)" $(platforms_path)`)
+        julia(`$(bb1_julia_project)/generate_platforms.jl "$(json_path)" $(platforms_path) $(bb1_julia_compat_path(project))`)
+
+        IS_PR && bb1_platform_diff(project, json_path)
 
         if project in REUSE_TARBALLS && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
             println("[$(project)] Determining which tarballs can be reused...")
             plan_path = "$(YGGDRASIL_BASE)/$(project_basename).reuse.json"
             julia(`$(bb1_julia_project)/plan_reuse.jl $(project) $(jll_name) $(json_path) $(platforms_path) $(plan_path)`)
         end
+
     end
 
     platforms = split(readchomp(joinpath(YGGDRASIL_BASE, "$(project_basename).platforms.list")))
@@ -103,6 +107,7 @@ function bb1_build_steps!(group_steps, project)
 
     should_skip_builds = contains(COMMIT_MSG, SKIP_BUILD_COOKIE)
     steps = []
+    builds = BB1BuildStep[]
     for platform in platforms
         if !should_skip_builds
             println("[$(project)] $(platform): building")
@@ -111,9 +116,11 @@ function bb1_build_steps!(group_steps, project)
                 project,
                 platform,
             )
+            push!(builds, bs)
             push!(steps, render(bs))
         end
     end
+    bb1_load_checked(project) && bb1_load_check_steps!(steps, project, builds)
 
     # If this is not a pull request, we're going to register this project
     if SHOULD_REGISTER
@@ -134,11 +141,79 @@ function bb1_build_steps!(group_steps, project)
     end
 end
 
+# On pull requests, compare the platforms that `project` provides with those of the previous release of its
+# JLL (see `.ci/platform_diff.jl`).  The comparison is logged in full, and a difference is
+# annotated on the build.  Platforms that a release which is not
+# breaking drops are an error: the builds are still launched, but this job fails in the
+# end, see `PLATFORM_ERRORS`.  A failure to compare is not an error.
+const PLATFORM_ERRORS = String[]
+function bb1_platform_diff(project, json_path)
+    try
+        io = IOBuffer()
+        julia(`$(bb1_julia_project)/platform_diff.jl $(project) $(json_path)`; stdout=io)
+        style, message = split(String(take!(io)) * "\n", "\n"; limit=2)
+        isempty(strip(message)) || annotate(message; style, context="platforms")
+        style == "error" && push!(PLATFORM_ERRORS, project)
+    catch err
+        @error("Could not compare the platforms with the previous release", project, err)
+    end
+end
+
+# The same for the packages of BinaryBuilder2 projects, from the platforms that
+# `scheduler.jl` reports for them
+function bb2_platform_diff(groups)
+    try
+        for project in sort!(collect(keys(groups))), p in groups[project]["packagings"]
+            diff = try_platform_diff(p["name"], p["version"], p["platforms"])
+            log_platform_diff(project, diff)
+            message = platform_diff_message(project, diff)
+            message === nothing || annotate(message; style=platform_diff_style(diff), context="platforms")
+            diff["error"] && push!(PLATFORM_ERRORS, project)
+        end
+    catch err
+        @error("Could not compare the platforms with the previous releases", err)
+    end
+end
+
+# On pull requests, the JLL of a BinaryBuilder (v1) project is load-checked on each of the
+# `BB1_LOAD_CHECK_PLATFORMS` that it has builds for: it is packaged, without deploying it,
+# from those builds alone, then installed and loaded on agents of that platform, on the
+# oldest and the newest Julia that its `julia` compat allows (see
+# `load_check_julia_versions()`).  The check of a platform waits only for its builds.
+# There is no check without builds, nor for the projects that reuse tarballs of their
+# previous release, whose builds may not include the ones to load.
+bb1_load_checked(project) =
+    IS_PR && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE) && project ∉ REUSE_TARBALLS
+bb1_julia_compat_path(project) = joinpath(YGGDRASIL_BASE, "$(basename(project)).julia_compat")
+
+function bb1_load_check_steps!(steps, project, build_steps)
+    julia_compats = readlines(bb1_julia_compat_path(project))
+    for (i, lp) in enumerate(BB1_LOAD_CHECK_PLATFORMS)
+        # The first platform also checks the platform-independent JLLs
+        loadable_builds = filter(build_steps) do bs
+            is_build_for(lp.triplet, bs.platform) || (i == 1 && bs.platform == "any")
+        end
+        julia_versions = load_check_julia_versions(julia_compats, lp.oldest_julia)
+        (isempty(loadable_builds) || isempty(julia_versions)) && continue
+        println("[$(project)] $(lp.triplet): load check on Julia $(join(julia_versions, ", "))")
+        ps = BB1PackageStep(project, lp, loadable_builds)
+        push!(steps, render(ps))
+        for julia_version in julia_versions
+            push!(steps, render(bb1_load_check_step(ps, julia_version)))
+        end
+    end
+end
+
 function bb2_build_steps!(group_steps, projects)
     # Invoke `scheduler.jl` to build up our list of jobs with their dependencies
     io = IOBuffer()
     julia(`$(bb2_julia_project)/scheduler.jl $(projects)`; julia_project=bb2_julia_project, stdout=io)
-    groups = YAML.load(String(take!(io)))
+    schedule = YAML.load(String(take!(io)))
+    groups = schedule["groups"]
+    # The registry snapshots that the build and package hashes were computed against; every
+    # step pins its registries to them, so that it computes the same hashes.
+    registry_hashes = something(schedule["registry_hashes"], "")
+    IS_PR && bb2_platform_diff(groups)
 
     # We will create one group per project, holding that project's builds
     build_steps = Dict{String,Vector{BB2BuildStep}}()
@@ -151,6 +226,7 @@ function bb2_build_steps!(group_steps, projects)
                 build["platform"],
                 build["build_hash"],
                 build["dependencies"],
+                registry_hashes,
             ))
         end
         build_steps[group_name] = builds
@@ -159,7 +235,7 @@ function bb2_build_steps!(group_steps, projects)
         end
     end
 
-    IS_PR && bb2_load_check_steps!(group_steps, groups, build_steps)
+    IS_PR && bb2_load_check_steps!(group_steps, groups, build_steps, registry_hashes)
     SHOULD_REGISTER || return
 
     # `register_package.jl` registers every package that a project's `build_tarballs.jl`
@@ -178,7 +254,7 @@ function bb2_build_steps!(group_steps, projects)
             # The builds of every project that this step registers
             [bs for project in projects for bs in build_steps[project]],
         )
-        push!(group_steps, render(BB2RegisterStep(name, projects, deps)))
+        push!(group_steps, render(BB2RegisterStep(name, projects, deps, registry_hashes)))
     end
 end
 
@@ -246,10 +322,10 @@ end
 # deploying them, into a local universe, whose JLLs, with their artifacts and its registry,
 # become a depot uploaded as an artifact.  Then the JLLs are installed from that depot and
 # loaded.  These steps form the group "Package Tests".  The JLLs are registered with the
-# artifacts of the builds that the agents can load alone, selected by their hashes, so the
-# load check waits only for those builds; if there are none, e.g. for a Windows-only build,
-# there are no such steps.
-function bb2_load_check_steps!(group_steps, groups, build_steps)
+# artifacts of the builds that the check needs alone (see `load_check_extractions()` in
+# `scheduler.jl`), selected by their hashes, so it waits only for those builds; if there
+# are none, e.g. for a Windows-only build, there are no such steps.
+function bb2_load_check_steps!(group_steps, groups, build_steps, registry_hashes)
     packagings = [(group_name, p) for (group_name, group) in groups for p in group["packagings"]]
     checked = filter(((_, p),) -> p["load_check"], packagings)
     isempty(checked) && return
@@ -262,6 +338,7 @@ function bb2_load_check_steps!(group_steps, groups, build_steps)
         loadable_builds,
         [bs.build_hash for bs in loadable_builds],
         [p["package_hash"] for (_, p) in checked],
+        registry_hashes,
     )
     steps = [render(ps)]
 
@@ -270,9 +347,9 @@ function bb2_load_check_steps!(group_steps, groups, build_steps)
     jlls = ["$(p["name"])_jll@$(p["version"])" for (_, p) in checked]
     oldest_julias = unique(oldest_julia(p["julia_compat"]) for (_, p) in checked)
     for julia_version in sort(oldest_julias; by=VersionNumber)
-        push!(steps, render(BB2LoadCheckStep(julia_version, true, jlls, step_key(ps))))
+        push!(steps, render(bb2_load_check_step(julia_version, true, jlls, step_key(ps))))
     end
-    push!(steps, render(BB2LoadCheckStep("1", false, jlls, step_key(ps))))
+    push!(steps, render(bb2_load_check_step("1", false, jlls, step_key(ps))))
     push!(group_steps, group_step("Package Tests", steps))
 end
 
@@ -305,4 +382,15 @@ build_steps!(group_steps, bb1_projects, bb2_projects)
 # Only upload the pipieline if we actually have something to upload
 if !isempty(group_steps)
     upload_pipeline(Dict(:steps => group_steps))
+end
+
+# Fail only now, so that the builds run and show whether the remaining platforms work.
+# The comparison only runs on pull requests, so this never happens on `master`.
+if !isempty(PLATFORM_ERRORS)
+    if contains(COMMIT_MSG, PLATFORM_DIFF_COOKIE)
+        @warn("Platforms were dropped without a breaking release, as the commit message allows", PLATFORM_ERRORS)
+    else
+        @error("Platforms were dropped without a breaking release", PLATFORM_ERRORS)
+        exit(1)
+    end
 end

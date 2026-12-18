@@ -42,10 +42,11 @@ VERBOSE=ON cmake --build build --config Release --target install -- -j${nproc}
     ]
 
     dependencies = [
-        BuildDependency("libjulia_jll"),
-        # 0.13 has no artifacts for Julia 1.14; 0.14 covers 1.10-1.14. Must match the
-        # CxxWrap version XRT.jl uses (0.17 <-> libcxxwrap_julia 0.14).
-        Dependency("libcxxwrap_julia_jll"; compat="0.14.8"),
+        BuildDependency(PackageSpec(; name="libjulia_jll", version="1.11.6")),
+        # Must match the CxxWrap version XRT.jl uses (0.17 <-> libcxxwrap_julia 0.14).
+        # 0.14.12 is the first release with artifacts for every Julia in `julia_versions`
+        # (1.10-1.15).
+        Dependency("libcxxwrap_julia_jll"; compat="0.14.12"),
         Dependency("xrt_jll"; compat="~$(version.major).$(version.minor)"),
         Dependency("Libuuid_jll"; platforms=filter(Sys.islinux, platforms)),
         BuildDependency(PackageSpec(name="boost_jll", version="1.79.0")),

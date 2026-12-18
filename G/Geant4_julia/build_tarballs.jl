@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "Geant4_julia"
-version = v"0.4.2"
+version = v"0.5.0"
 
 # Collection of sources required to build Geant4_julia
 sources = [
     GitSource("https://github.com/peremato/Geant4_cxxwrap.git",
-              "484583aa00e45443389a1366ebb12029eb44e164"),
+              "fe6e44f7fe3ad7dd276a6fff66f8ded7e6b58a96"),
 ]
 
 # Bash recipe for building across all platforms
@@ -58,7 +58,7 @@ dependencies = [
     BuildDependency("libjulia_jll"),
     BuildDependency("Xorg_xorgproto_jll"),
     Dependency("libcxxwrap_julia_jll"; compat="0.14.7"),
-    Dependency("Geant4_jll"; compat="~11.4.1")
+    Dependency("Geant4_jll"; compat="~11.5.0")
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.

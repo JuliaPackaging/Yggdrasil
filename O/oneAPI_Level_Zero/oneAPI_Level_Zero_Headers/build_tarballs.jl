@@ -28,3 +28,5 @@ dependencies = Dependency[]
 
 build_tarballs(ARGS, name, api_version, sources, script, platforms, products, dependencies;
                julia_compat="1.10")
+
+# Build trigger: 1

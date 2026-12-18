@@ -55,9 +55,15 @@ General = "${REGISTRY_GITHUB_TOKEN}"
 EOF
     )
 
+    # Compute the build hashes against the registry snapshots the builds used (see `scheduler.jl`)
+    REGISTER_FLAGS=()
+    if [[ -n "${BB2_REGISTRY_HASHES:-}" ]]; then
+        REGISTER_FLAGS+=("--registry-hashes=${BB2_REGISTRY_HASHES}")
+    fi
+
     echo "--- [BB2] Registering ${NAME} from ${PROJECTS}..."
     cd "${YGGDRASIL_BASE}"
-    env -u GITHUB_TOKEN -u REGISTRY_GITHUB_TOKEN julia "${JULIA_PROJECT}/register_package.jl" "${PROJECT_LIST[@]}"
+    env -u GITHUB_TOKEN -u REGISTRY_GITHUB_TOKEN julia "${JULIA_PROJECT}/register_package.jl" "${REGISTER_FLAGS[@]}" "${PROJECT_LIST[@]}"
     exit 0
 fi
 

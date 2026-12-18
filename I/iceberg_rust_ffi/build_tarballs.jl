@@ -1,10 +1,10 @@
 using BinaryBuilder
 
 name = "iceberg_rust_ffi"
-version = v"0.9.8"
+version = v"0.9.10"
 
 sources = [
-    GitSource("https://github.com/RelationalAI/RustyIceberg.jl.git", "6115d1f9d941e71fdfbd0f08a71406c8dadb3320"),
+    GitSource("https://github.com/RelationalAI/RustyIceberg.jl.git", "d2ecd8625810a8784a365d52dd1994a7801d5d4d"),
 ]
 
 # Bash recipe for building across all platforms
