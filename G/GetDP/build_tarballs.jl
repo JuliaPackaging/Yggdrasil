@@ -7,17 +7,23 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 name = "GetDP"
 # Upstream GetDP has no release after 3.5.0; the pinned commit below is the release
 # candidate getdp_4_0_0_rc2 (its CMakeLists.txt already reads the unreleased 4.0.0).
-# v3.5.1 marks "after 3.5.0, before upstream's next release" and cannot collide with it.
-version = v"3.5.1"
+# 3.5.x marks "after 3.5.0, before upstream's next release" and cannot collide with it.
+version = v"3.5.2"
 
 sources = [
     GitSource("https://gitlab.onelab.info/getdp/getdp.git",
               "c6c73876b2746c44176c875b4aca942d614dc8e6"; tag="getdp_4_0_0_rc2"),
+    # Upstream commit cba70083 is not on master yet: drop this source once the pinned commit contains it.
+    FileSource("https://gitlab.onelab.info/getdp/getdp/-/commit/cba70083dab48374de58e8324e10526da78265d5.diff",
+               "a42c8ccccd7ef04ad723fe451b5d13093822401157ae077bccbadf1451ce236c";
+               filename="mpi-finalize-single-rank.patch"),
     DirectorySource("./bundled"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/getdp
+# Without MPI_Finalize on a single rank, MPICH leaves its shared-memory segment in /dev/shm.
+atomic_patch -p1 ${WORKSPACE}/srcdir/mpi-finalize-single-rank.patch
 mpi_options=(-DMPI_HOME=${prefix})
 # GetDP's PETSc code calls MPI even when FindMPI cannot validate the cross-built libraries.
 mpi_lib=${libdir}/libmpi.${dlext}
@@ -84,7 +90,7 @@ platforms = supported_platforms()
 filter!(p -> nbits(p) == 64, platforms)
 platforms = expand_gfortran_versions(platforms)
 platforms = expand_cxxstring_abis(platforms)
-platforms, platform_dependencies = MPI.augment_platforms(platforms)
+platforms, dependencies = MPI.augment_platforms(platforms)
 
 augment_platform_block = """
     using Base.BinaryPlatforms
@@ -94,7 +100,7 @@ augment_platform_block = """
 
 products = [ExecutableProduct("getdp", :getdp)]
 
-dependencies = [
+append!(dependencies, [
     # PETSc_jll 3.25.6 has MUMPS in its complex variants from its build of #15594 on.
     Dependency("PETSc_jll"; compat="3.25.6"),
     # 4.15.4 is the first gmsh_jll with the private API that GetDP includes.
@@ -105,8 +111,7 @@ dependencies = [
     Dependency("libblastrampoline_jll"; compat="5.11.2"),
     # 1.3.0 provides riscv64 artifacts and is bundled with Julia 1.12.
     Dependency("CompilerSupportLibraries_jll"; compat="1.3.0"),
-]
-append!(dependencies, platform_dependencies)
+])
 
 ENV["MPITRAMPOLINE_DELAY_INIT"] = "1"
 
