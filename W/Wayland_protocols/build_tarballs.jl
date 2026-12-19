@@ -3,12 +3,12 @@
 using BinaryBuilder
 
 name = "Wayland_protocols"
-version = v"1.44"
+version = v"1.50"
 
 # Collection of sources required to build Wayland-protocols
 sources = [
     ArchiveSource("https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/$(version.major).$(version.minor)/downloads/wayland-protocols-$(version.major).$(version.minor).tar.xz",
-                  "3df1107ecf8bfd6ee878aeca5d3b7afd81248a48031e14caf6ae01f14eebb50e"),
+                  "4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5"),
 ]
 
 # Bash recipe for building across all platforms
