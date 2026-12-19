@@ -3,7 +3,7 @@
 using BinaryBuilder, Pkg
 
 name = "msolve"
-upstream_version = v"0.11.0"
+upstream_version = v"0.12.0"
 
 version_offset = v"0.0.0"
 version = VersionNumber(upstream_version.major*100+version_offset.major,
@@ -12,7 +12,7 @@ version = VersionNumber(upstream_version.major*100+version_offset.major,
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/algebraic-solving/msolve.git", "cc044551f8e202d00691990fd3fd0b1226a88ea2"; tag="v$(upstream_version)")
+    GitSource("https://github.com/algebraic-solving/msolve.git", "ee8e27aa2ce80b480860f7d1f416fc539603553d"; tag="v$(upstream_version)")
 ]
 
 # Bash recipe for building across all platforms
