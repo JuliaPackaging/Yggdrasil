@@ -20,6 +20,14 @@ script = raw"""
 cd $WORKSPACE/srcdir/msolve/
 ./autogen.sh
 
+# FreeBSD's compiler wrapper uses the `includedir` environment variable, which
+# configure overwrites, so pass the include directory explicitly.
+export CPPFLAGS="-I${includedir}"
+
+# msolve v0.12 uses pthreads but neither checks for nor links them.
+export CFLAGS="${CFLAGS:--g -O2} -pthread"
+export LDFLAGS="${LDFLAGS:+$LDFLAGS }-pthread"
+
 ac_cv_func_malloc_0_nonnull=yes \
 ac_cv_func_realloc_0_nonnull=yes \
 ./configure \
@@ -35,6 +43,8 @@ make install
 # platforms are passed in on the command line
 platforms = supported_platforms()
 filter!(!Sys.iswindows, platforms)   # not POSIX
+# msolve v0.12 uses `__int128` unconditionally, which 32-bit targets lack.
+filter!(p -> nbits(p) == 64, platforms)
 
 platforms = expand_microarchitectures(platforms)
 
