@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "Wayland"
-version = v"1.24.0"
+version = v"1.26.0"
 
 # Collection of sources required to build Wayland
 sources = [
     ArchiveSource("https://gitlab.freedesktop.org/wayland/wayland/-/releases/$(version)/downloads/wayland-$(version).tar.xz",
-                  "82892487a01ad67b334eca83b54317a7c86a03a89cfadacfef5211f11a5d0536"),
+                  "64176eaa46e4969903e286f8e5ef8331affc17fdf03ac9b58381d2b23162b7a3"),
 ]
 
 # Bash recipe for building across all platforms
@@ -65,8 +65,8 @@ dependencies = [
     Dependency("Expat_jll"; compat="2.6.5"),
     Dependency("Libffi_jll"; compat="~3.4.7"),
     Dependency("EpollShim_jll"; platforms=filter(Sys.isfreebsd, platforms)),
-    HostBuildDependency(PackageSpec("Expat_jll", v"2.6.5")),
-    HostBuildDependency(PackageSpec("Libffi_jll", v"3.4.7")),
+    HostBuildDependency("Expat_jll"),
+    HostBuildDependency("Libffi_jll"),
     HostBuildDependency("EpollShim_jll"; platforms=filter(Sys.isfreebsd, platforms)),
 ]
 
