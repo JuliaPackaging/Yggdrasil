@@ -3,11 +3,11 @@
 using BinaryBuilder
 
 name = "CMake"
-version = v"4.5.1"
+version = v"4.5.2"
 
 # Collection of sources required to build CMake
 sources = [
-    GitSource("https://github.com/Kitware/CMake", "2803b0fd98c2b0e000d36ef834cf5c2d4992e653"; tag="v$(version)"),
+    GitSource("https://github.com/Kitware/CMake", "0bca5ed0ddac81c0201c8ff9979e495cf16c7ca0"; tag="v$(version)"),
     DirectorySource("./bundled"),
 ]
 
