@@ -37,6 +37,11 @@ meson setup . .. \
     "${FLAGS[@]}"
 ninja -j${nproc}
 ninja install
+if [[ "${target}" == *freebsd* ]]; then
+    # On FreeBSD, meson installs pkg-config files to ${sysprefix}/libdata/pkgconfig, outside of ${prefix}
+    mkdir -p ${libdir}/pkgconfig
+    mv ${sysprefix}/libdata/pkgconfig/*.pc ${libdir}/pkgconfig/
+fi
 # The license is embedded in the README file
 install_license ../README.md
 """
