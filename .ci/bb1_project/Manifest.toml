@@ -46,7 +46,7 @@ version = "0.6.6"
 
 [[deps.BinaryBuilderBase]]
 deps = ["Bzip2_jll", "CodecZlib", "Downloads", "Gzip_jll", "HistoricalStdlibVersions", "InteractiveUtils", "JLLWrappers", "JSON", "LibGit2", "LibGit2_jll", "Libdl", "Logging", "OrderedCollections", "OutputCollectors", "Pkg", "Printf", "ProgressMeter", "REPL", "Random", "RegistryInstances", "SHA", "Scratch", "SimpleBufferStream", "TOML", "Tar", "Tar_jll", "UUIDs", "XZ_jll", "Zstd_jll", "p7zip_jll", "pigz_jll"]
-git-tree-sha1 = "281a3a2a4e52094dd3ac6e058e8fc652fbca51ef"
+git-tree-sha1 = "e00f214bbd22b078eab521ae0b56751666194d18"
 repo-rev = "master"
 repo-url = "https://github.com/JuliaPackaging/BinaryBuilderBase.jl.git"
 uuid = "7f725544-6523-48cd-82d1-3fa08ff4056e"
@@ -278,10 +278,10 @@ version = "1.0.0"
 
 [[deps.JLD2]]
 deps = ["ChunkCodecCore", "ChunkCodecLibZlib", "ChunkCodecLibZstd", "FileIO", "MacroTools", "Mmap", "OrderedCollections", "PrecompileTools", "ScopedValues"]
-git-tree-sha1 = "9ce2e7c49ae4a7035b7d60db3a553b1f6c16875d"
+git-tree-sha1 = "1f4b56dfc4b7f9cf4828bcc46ab58fdca4a1a0f6"
 registries = "General"
 uuid = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
-version = "0.6.7"
+version = "0.6.8"
 
     [deps.JLD2.extensions]
     UnPackExt = "UnPack"
