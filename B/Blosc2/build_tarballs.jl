@@ -4,7 +4,7 @@ using BinaryBuilder, Pkg
 
 name = "Blosc2"
 
-version = v"3.9.2"
+version = v"3.10.0"
 # We add a version offset because:
 # - Blosc2 2.15 is not ABI-compatible with Blosc2 2.14
 #   (see the release notes <https://github.com/Blosc/c-blosc2/releases/tag/v2.15.0>)
@@ -21,6 +21,7 @@ version = v"3.9.2"
 # - Blosc2 3.7 is ABI-compatible with Blosc2 3.5
 # - Blosc2 3.8 is ABI-compatible with Blosc2 3.5
 # - Blosc2 3.9 is ABI-compatible with Blosc2 3.5
+# - Blosc2 3.10 is ABI-compatible with Blosc2 3.5
 version_offset = v"2.0.0"
 ygg_version = VersionNumber(version.major * 100 + version_offset.major,
                             version.minor * 100 + version_offset.minor,
@@ -28,7 +29,7 @@ ygg_version = VersionNumber(version.major * 100 + version_offset.major,
 
 # Collection of sources required to build Blosc2
 sources = [
-    GitSource("https://github.com/Blosc/c-blosc2.git", "97e5d2cbbccc3988559254e78150c8521fca66c6"; tag="v$(version)"),
+    GitSource("https://github.com/Blosc/c-blosc2.git", "b04e42ed53e432a4cb0834dbb12cd939b030f3f2"; tag="v$(version)"),
     DirectorySource("bundled"),
 ]
 
@@ -47,9 +48,7 @@ atomic_patch -p1 ../patches/blosclz-label.patch
 
 # Clang on Apple does not (yet?) properly support `__builtin_cpu_supports`.
 # The symbol `__cpu_model` is not provided by any standard library.
-if [[ "${target}" == x86_64-apple-darwin* ]]; then
-    perl -pi -e 's/#define HAVE_CPU_FEAT_INTRIN/#undef HAVE_CPU_FEAT_INTRIN/' blosc/shuffle.c
-fi
+atomic_patch -p1 ../patches/macos-x86_64-cpu-model.patch
 
 # GCC only warns about a missing intrinsic and leaves an undefined symbol, and
 # BinaryBuilder doesn't dlopen the aarch64 libraries to catch it.
