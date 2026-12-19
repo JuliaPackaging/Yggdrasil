@@ -2,12 +2,12 @@ using BinaryBuilder
 
 name = "Glib"
 # Odd minor versions are development versions; skip them
-version = v"2.90.2"
+version = v"2.90.3"
 
 # Collection of sources required to build Glib
 sources = [
     ArchiveSource("https://ftp.gnome.org/pub/gnome/sources/glib/$(version.major).$(version.minor)/glib-$(version).tar.xz",
-                  "edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd"),
+                  "03210c169b2e5f122fd7e12070c7423f4fbf9139cecdeb9c6a11ef4d46773574"),
     DirectorySource("bundled"),
 ]
 
