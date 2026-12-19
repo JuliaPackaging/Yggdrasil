@@ -58,6 +58,15 @@ the default series; without it, the build script is the same as before.
 
 =#
 
+# Hwloc_jll depends on XML2_jll, whose 2.15.5 and later builds (BinaryBuilder2) reference musl
+# 1.2 time64 symbols (`__stat_time64` etc.) on 32-bit musl, which our musl sysroot lacks, so
+# linking PoCL's executables fails. Build against the previous XML2 there instead, as H/HDF5
+# does. This works at run time on musl >= 1.2, and fails with an error message otherwise.
+xml2_build_dependency(platforms) =
+    BuildDependency(PackageSpec(; name="XML2_jll", version=v"2.15.4+0");
+                    platforms=filter(p -> Sys.islinux(p) && libc(p) == "musl" && nbits(p) == 32,
+                                     platforms))
+
 # LLVM 19-22's AArch64 back-end rounds `<8 x bfloat>` arithmetic wrongly on CPUs without
 # FEAT_BF16 (e.g. Neoverse N1, Apple M1): the instruction patterns that promote it to two
 # `<4 x float>` halves take the round-to-nearest-even bit from an *input* instead of the
@@ -395,6 +404,13 @@ function build_script(standalone=false; spirv32=false)
     #   OpenCL C kernels the SPIR_KERNEL calling convention FixMinVecSize looked for; a kernel
     #   passing a 512-bit vector to a non-inlined builtin then disagreed with it on how the
     #   vector is passed (wrong pown(half16, int16) on AVX-512 Windows hosts)
+    # - 0054-0058: without a vector-math library (Windows, macOS, and the architectures
+    #   other than x86_64 and aarch64), take pow and pown from SLEEF instead of libclc, whose
+    #   versions aren't inlined and so never vectorize (17x slower; JuliaGPU/OpenCL.jl#638),
+    #   after fixing the bundled SLEEF's double exp and pow overflowing below DBL_MAX (exp
+    #   part upstream as cdf877307), its float pown rounding exponents beyond 2^24, its double2
+    #   pown using the wrong lanes of the exponent on x86, and pow's undefined conversions to
+    #   int (upstream PR #2472)
     #
     # The `pocl` series on v7.2 is this series without cl_pocl_host_kernel (0034, 0035, 0039
     # and 0040), plus those of release_next's backports that it needs (upstream PRs #2239,

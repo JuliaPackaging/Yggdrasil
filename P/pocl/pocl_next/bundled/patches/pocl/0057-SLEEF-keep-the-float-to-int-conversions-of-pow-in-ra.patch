@@ -1,0 +1,91 @@
+From 8200e2586e557377df43e2468d272c5631236d9d Mon Sep 17 00:00:00 2001
+From: Tim Besard <tim.besard@gmail.com>
+Date: Fri, 18 Dec 2026 12:53:46 +0100
+Subject: [PATCH 57/58] SLEEF: keep the float-to-int conversions of pow in
+ range
+
+pow and pown convert values to int that can be out of range or NaN:
+the scaled argument of expkf and expk, which is huge when the result
+overflows, and the exponent when checking it for integrality and
+parity. Those conversions are undefined, and once the functions are
+inlined LLVM can exploit that: at -O3 it folds pown(4.0f, INT_MAX) to
+poison instead of inf.
+
+Clamp the scaled argument to a range that still over- and underflows,
+and only convert the exponent when it fits.
+---
+ lib/kernel/sleef/libm/sleefdp.c | 14 +++++++++++---
+ lib/kernel/sleef/libm/sleefsp.c | 12 +++++++++---
+ 2 files changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/lib/kernel/sleef/libm/sleefdp.c b/lib/kernel/sleef/libm/sleefdp.c
+index 629cd499f..417e9745f 100644
+--- a/lib/kernel/sleef/libm/sleefdp.c
++++ b/lib/kernel/sleef/libm/sleefdp.c
+@@ -74,14 +74,17 @@ static INLINE CONST int xispinf(double x) { return x == SLEEF_INFINITY; }
+ static INLINE CONST int xisnegzero(double x) { return doubleToRawLongBits(x) == doubleToRawLongBits(-0.0); }
+ static INLINE CONST int xisnumber(double x) { return !xisinf(x) && !xisnan(x); }
+ 
++// only convert d to int where |d| < 2^53, so that the conversions are defined
+ static INLINE CONST int xisint(double d) {
++  if (!(fabsk(d) < (double)(1LL << 53))) return fabsk(d) >= (double)(1LL << 53);
+   double x = d - (double)(1LL << 31) * (int)(d * (1.0 / (1LL << 31)));
+-  return (x == (int)x) || (fabsk(d) >= (double)(1LL << 53));
++  return x == (int)x;
+ }
+ 
+ static INLINE CONST int xisodd(double d) {
++  if (!(fabsk(d) < (double)(1LL << 53))) return 0;
+   double x = d - (double)(1LL << 31) * (int)(d * (1.0 / (1LL << 31)));
+-  return (1 & (int)x) != 0 && fabsk(d) < (double)(1LL << 53);
++  return (1 & (int)x) != 0;
+ }
+ 
+ static INLINE CONST double pow2i(int q) {
+@@ -1417,7 +1420,12 @@ EXPORT CONST double xlog_u1(double d) {
+ }
+ 
+ static INLINE CONST double expk(Sleef_double2 d) {
+-  int q = (int)rintk((d.x + d.y) * R_LN2);
++  // keep the conversion to int defined for large and NaN arguments; the
++  // result over- or underflows anyway once |q| exceeds 3000
++  double qd = (d.x + d.y) * R_LN2;
++  qd = qd < 3000 ? qd : 3000;
++  qd = qd > -3000 ? qd : -3000;
++  int q = (int)rintk(qd);
+   Sleef_double2 s, t;
+   double u;
+ 
+diff --git a/lib/kernel/sleef/libm/sleefsp.c b/lib/kernel/sleef/libm/sleefsp.c
+index d7add6cdc..520117f0a 100644
+--- a/lib/kernel/sleef/libm/sleefsp.c
++++ b/lib/kernel/sleef/libm/sleefsp.c
+@@ -1086,7 +1086,12 @@ EXPORT CONST float xexpf(float d) {
+ }
+ 
+ static INLINE CONST float expkf(Sleef_float2 d) {
+-  int q = (int)rintfk((d.x + d.y) * R_LN2f);
++  // keep the conversion to int defined for large and NaN arguments; the
++  // result over- or underflows anyway once |q| exceeds 300
++  float qf = (d.x + d.y) * R_LN2f;
++  qf = qf < 300 ? qf : 300;
++  qf = qf > -300 ? qf : -300;
++  int q = (int)rintfk(qf);
+   Sleef_float2 s, t;
+   float u;
+ 
+@@ -1199,8 +1204,9 @@ static INLINE CONST Sleef_float2 expk2f(Sleef_float2 d) {
+ }
+ 
+ EXPORT CONST float xpowf(float x, float y) {
+-  int yisint = (y == (int)y) || (fabsfk(y) >= (float)(1LL << 24));
+-  int yisodd = (1 & (int)y) != 0 && yisint && fabsfk(y) < (float)(1LL << 24);
++  // only convert y to int where it fits
++  int yisint = fabsfk(y) >= (float)(1LL << 24) || (fabsfk(y) < (float)(1LL << 24) && y == (int)y);
++  int yisodd = fabsfk(y) < (float)(1LL << 24) && yisint && (1 & (int)y) != 0;
+ 
+   float result = expkf(dfmul_f2_f2_f(logkf(fabsfk(x)), y));
+ 
+-- 
+2.56.1
+
