@@ -23,13 +23,12 @@ cargo build --release --locked -j${nproc} --target=${rust_target}
 
 RELDIR="target/${rust_target}/release"
 
-# Shared library (cdylib): libframehopunwind.so, libframehopunwind.dylib or, on
-# Windows, framehopunwind.dll. The DLL keeps its name: it is the name the linker
-# recorded in it, and what links against the DLL asks for that name when it loads.
+# Shared library (cdylib): libframehopunwind.so, libframehopunwind.dylib or
+# framehopunwind.dll.
 install -Dvm 0755 "${RELDIR}"/*framehopunwind.${dlext} -t "${libdir}"
 
-# With the import library, -lframehopunwind links against the DLL on Windows.
-# Without it the linker picks the static library below.
+# -lframehopunwind needs the usual Windows layout: the import library
+# libframehopunwind.dll.a in lib/ and the DLL it names, framehopunwind.dll, in bin/.
 if [[ "${target}" == *-w64-mingw32* ]]; then
     install -Dvm 0644 "${RELDIR}/libframehopunwind.dll.a" -t "${prefix}/lib"
 fi
