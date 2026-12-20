@@ -18,8 +18,9 @@ sources = [
 script = raw"""
 cd $WORKSPACE/srcdir/verovio
 
-# MinGW's header is windows.h, and the build machine's file names are case-sensitive
-sed -i 's/#include <Windows.h>/#include <windows.h>/' include/win32/win_time.h
+# win_time.h gives Microsoft's compiler a timeval and gettimeofday; MinGW has both in
+# <sys/time.h>, and its timeval, which vrv.h declares, would clash with win_time.h's
+sed -i 's|#include "win_time.h"|#ifdef __MINGW32__\n#include <sys/time.h>\n#else\n#include "win_time.h"\n#endif|' src/vrv.cpp
 # InsertNoteInChordMode returns a bool: NULL, which is nullptr on aarch64 FreeBSD, does not convert to one
 sed -i 's/if (!note) return NULL;/if (!note) return false;/' src/editortoolkit_cmn.cpp
 
