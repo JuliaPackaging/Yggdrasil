@@ -8,13 +8,13 @@ include(joinpath(YGGDRASIL_DIR, "C/CUDA/common.jl"))
 
 
 name = "MPICH_CUDA"
-version = v"5.0.2"
-# Compat changed (the CUDA_Runtime_jll bound of `CUDA.augment`), so a new build number won't do.
-ygg_version = v"5.0.4"
+version = v"5.0.3"
+# JLL 5.0.3 and 5.0.4 were rebuilds of upstream 5.0.2.
+ygg_version = v"5.0.5"
 
 sources = [
     ArchiveSource("https://www.mpich.org/static/downloads/$(version)/mpich-$(version).tar.gz",
-                  "928c2f18d350a91443fe8024ad01ce2c6009e9c551e0a73e797fc567f119137d"),
+                  "918238f0f68360f4b101138fe83f458a2b10851403de45f330b384acdfc6630d"),
     DirectorySource("bundled"),
 ]
 
