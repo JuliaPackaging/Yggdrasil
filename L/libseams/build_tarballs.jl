@@ -19,6 +19,7 @@ script = raw"""
 cd ${WORKSPACE}/srcdir/seams-core-*
 cp -Rv subprojects/packagefiles/backward-cpp/. subprojects/backward-cpp-1.6/
 atomic_patch -p1 ${WORKSPACE}/srcdir/seams-overlays/patches/cargo-cross-artifacts.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/seams-overlays/patches/coverage-dispatch.patch
 export CARGO_NET_OFFLINE=true
 export CARGO_BUILD_TARGET="${rust_target}"
 # LinkCell uses this flag to leave ISA selection to the compiler wrapper.
