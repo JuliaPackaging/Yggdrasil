@@ -30,6 +30,8 @@ if [[ "${target}" == *-apple-darwin* ]] || [[ "${target}" == x86_64-w64-mingw32*
 
     # Tesseract's dot products without -ffast-math, as disable_fast_math.patch does for autotools
     sed -i 's/ -O3 -ffast-math"/ -O3"/' CMakeLists.txt
+    # MinGW's socket library is libws2_32.a, and the build machine's file names are case-sensitive
+    sed -i 's/set(LIB_Ws2_32 Ws2_32)/set(LIB_Ws2_32 ws2_32)/' CMakeLists.txt
 
     AVX512_OPTION=
     if [[ "${target}" == x86_64-w64-mingw32* ]]; then
@@ -53,6 +55,12 @@ if [[ "${target}" == *-apple-darwin* ]] || [[ "${target}" == x86_64-w64-mingw32*
     cmake --install build
 else
     atomic_patch -p1 "$WORKSPACE/srcdir/patches/disable_fast_math.patch"
+
+    if [[ "${target}" == aarch64-linux-* ]]; then
+        # GCC 11.1 cannot inline vdotq_s32 into a function with target("+dotprod"),
+        # so the optional SDOT dot product of ARMv8.2 is left out (NEON is still used)
+        sed -i 's/^#    if __GNUC__ >= 10$/#    if 0/' src/arch/intsimdmatrixneon.cpp
+    fi
 
     ./autogen.sh
     ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target}
