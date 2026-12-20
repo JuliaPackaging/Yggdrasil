@@ -4,12 +4,13 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "MPICH"
-version = v"5.0.2"
-ygg_version = v"5.0.3"
+version = v"5.0.3"
+# JLL 5.0.3 was a rebuild of upstream 5.0.2.
+ygg_version = v"5.0.4"
 
 sources = [
     ArchiveSource("https://www.mpich.org/static/downloads/$(version)/mpich-$(version).tar.gz",
-                  "928c2f18d350a91443fe8024ad01ce2c6009e9c551e0a73e797fc567f119137d"),
+                  "918238f0f68360f4b101138fe83f458a2b10851403de45f330b384acdfc6630d"),
     DirectorySource("bundled"),
 ]
 
