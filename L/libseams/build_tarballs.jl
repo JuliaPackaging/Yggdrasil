@@ -21,10 +21,17 @@ cp -Rv subprojects/packagefiles/backward-cpp/. subprojects/backward-cpp-1.6/
 atomic_patch -p1 ${WORKSPACE}/srcdir/seams-overlays/patches/cargo-cross-artifacts.patch
 export CARGO_NET_OFFLINE=true
 export CARGO_BUILD_TARGET="${rust_target}"
+# LinkCell uses this flag to leave ISA selection to the compiler wrapper.
+export BB_FULL_TARGET="${BB_FULL_TARGET:-${bb_full_target:-$target}}"
 # The C dependencies of Rust crates use the target compiler and archiver.
 cargo_target_env=${rust_target//-/_}
 export "CC_${cargo_target_env}=${target}-cc"
 export "AR_${cargo_target_env}=${target}-ar"
+if [[ "${rust_target}" == riscv64* ]]; then
+    # The cc crate adds -march=rv64gc to LMDB, conflicting with the wrapper.
+    export CRATE_CC_NO_DEFAULTS=1
+    export "CFLAGS_${cargo_target_env}=-O2 -fPIC"
+fi
 if [[ "${rust_target}" == x86_64-unknown-linux-gnu ]]; then
     # The cross sysroot uses zlib-compressed ELF sections.
     export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-Clinker-features=-lld"
@@ -75,7 +82,11 @@ meson setup build \
     -Dwith_chemfiles=enabled -Duse_vendored_chemfiles=enabled \
     -Dwith_readcon=enabled \
     -Dwith_minimage=enabled \
-    -Dwith_backward=auto
+    -Dwith_backward=auto || {
+    # Meson captures the nested Chemfiles configure output.
+    tail -n 120 build/meson-logs/meson-log.txt >&2
+    exit 1
+}
 meson compile -C build -j 2
 
 meson install -C build --no-rebuild
@@ -111,11 +122,14 @@ products = [
 ]
 
 dependencies = [
-    Dependency("SQLite_jll"; compat = "3.40.0"),
+    # The 3.47.2+2 artifact set lacks riscv64 Linux.
+    Dependency("SQLite_jll"; compat = "3.48.0"),
     HostBuildDependency(PackageSpec(name = "CMake_jll", version = "3.31.9")),
     BuildDependency(PackageSpec(name = "Eigen_jll", uuid = "bc6bbf8a-a594-5541-9c57-10b0d0312c70",
                                 version = "3.4")),
-    Dependency(PackageSpec(name = "CompilerSupportLibraries_jll", uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae");
+    # 1.1.2 supplies riscv64 build artifacts. Julia 1.10 ships the 1.0.5 runtime.
+    Dependency(PackageSpec(name = "CompilerSupportLibraries_jll", uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae",
+                           version = "1.1.2");
                platforms = filter(!Sys.isapple, platforms), compat = "1.0.5"),
     Dependency(PackageSpec(name = "LLVMOpenMP_jll", uuid = "1d63c593-3942-5779-bab2-d838dc0a180e");
                platforms = filter(Sys.isapple, platforms), compat = "17.0.6, 18, 19, 20, 21, 22, 23"),

@@ -112,3 +112,8 @@
      candidates = [profile_dir / "librgsafemath.a", profile_dir / "rgsafemath.lib"]
      built = next((path for path in candidates if path.is_file()), None)
      if built is None:
+--- a/subprojects/linkcell/src/pair_wide.rs
++++ b/subprojects/linkcell/src/pair_wide.rs
+@@ -12 +12,2 @@
++#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ use super::{Block, Scratch, TileCols, CULL_RUNS};
