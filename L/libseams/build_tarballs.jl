@@ -128,8 +128,8 @@ dependencies = [
     BuildDependency(PackageSpec(name = "Eigen_jll", uuid = "bc6bbf8a-a594-5541-9c57-10b0d0312c70",
                                 version = "3.4")),
     # 1.1.2 supplies riscv64 build artifacts. Julia 1.10 ships the 1.0.5 runtime.
-    Dependency(PackageSpec(name = "CompilerSupportLibraries_jll", uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae",
-                           version = "1.1.2");
+    Dependency(PackageSpec(name = "CompilerSupportLibraries_jll", uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae"),
+               v"1.1.2";
                platforms = filter(!Sys.isapple, platforms), compat = "1.0.5"),
     Dependency(PackageSpec(name = "LLVMOpenMP_jll", uuid = "1d63c593-3942-5779-bab2-d838dc0a180e");
                platforms = filter(Sys.isapple, platforms), compat = "17.0.6, 18, 19, 20, 21, 22, 23"),
