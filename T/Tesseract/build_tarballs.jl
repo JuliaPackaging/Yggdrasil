@@ -19,12 +19,43 @@ sources = [
 script = raw"""
 cd $WORKSPACE/srcdir/tesseract
 
-atomic_patch -p1 "$WORKSPACE/srcdir/patches/disable_fast_math.patch"
+if [[ "${target}" == *-apple-darwin* ]] || [[ "${target}" == x86_64-w64-mingw32* ]]; then
+    # CMake on macOS, where libtool links libtesseract with `-r`, which ld64.lld does not
+    # implement, and on 64-bit Windows, where GCC cannot write the unwind information of
+    # the AVX-512 dot product, which is therefore left out there (AVX2 is used instead).
+    # Tesseract asks for CMake 3.22; the image's is 3.21, so CMake_jll's is used.
+    apk del cmake
 
-./autogen.sh
-./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target}
-make -j${nproc}
-make install
+    # Tesseract's dot products without -ffast-math, as disable_fast_math.patch does for autotools
+    sed -i 's/ -O3 -ffast-math"/ -O3"/' CMakeLists.txt
+
+    AVX512_OPTION=
+    if [[ "${target}" == x86_64-w64-mingw32* ]]; then
+        AVX512_OPTION=-DHAVE_AVX512F=OFF
+    fi
+
+    cmake -S . -B build \
+        -DCMAKE_INSTALL_PREFIX=${prefix} \
+        -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=ON \
+        -DBUILD_TRAINING_TOOLS=OFF \
+        -DOPENMP_BUILD=OFF \
+        -DDISABLE_ARCHIVE=ON \
+        -DDISABLE_CURL=ON \
+        -DENABLE_CCACHE=OFF \
+        -DENABLE_PRECOMPILED_HEADERS=OFF \
+        ${AVX512_OPTION}
+    cmake --build build --parallel ${nproc}
+    cmake --install build
+else
+    atomic_patch -p1 "$WORKSPACE/srcdir/patches/disable_fast_math.patch"
+
+    ./autogen.sh
+    ./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target}
+    make -j${nproc}
+    make install
+fi
 
 install_license ./LICENSE
 """
@@ -38,12 +69,14 @@ platforms = expand_cxxstring_abis(supported_platforms())
 
 # The products that we will ensure are always built
 products = [
-    LibraryProduct("libtesseract", :libtesseract),
+    # CMake names the Windows library libtesseract55.dll
+    LibraryProduct(["libtesseract", "libtesseract55"], :libtesseract),
     ExecutableProduct("tesseract", :tesseract),
 ]
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
+    HostBuildDependency("CMake_jll"),
     Dependency("Giflib_jll"; compat="5.2.3"),
     Dependency("JpegTurbo_jll"),
     Dependency("libpng_jll"),
