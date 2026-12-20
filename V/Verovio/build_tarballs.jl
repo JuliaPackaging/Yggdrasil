@@ -18,6 +18,11 @@ sources = [
 script = raw"""
 cd $WORKSPACE/srcdir/verovio
 
+# MinGW's header is windows.h, and the build machine's file names are case-sensitive
+sed -i 's/#include <Windows.h>/#include <windows.h>/' include/win32/win_time.h
+# InsertNoteInChordMode returns a bool: NULL, which is nullptr on aarch64 FreeBSD, does not convert to one
+sed -i 's/if (!note) return NULL;/if (!note) return false;/' src/editortoolkit_cmn.cpp
+
 # Verovio's C interface (tools/c_wrapper.h) as a shared library, with every input format
 # it builds by default, Plaine & Easie included, and its fonts and data in share/verovio
 cmake -S cmake -B build \
