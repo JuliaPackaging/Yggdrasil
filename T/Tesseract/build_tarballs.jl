@@ -91,9 +91,9 @@ dependencies = [
     Dependency("Giflib_jll"; compat="5.2.3"),
     Dependency("JpegTurbo_jll"),
     Dependency("libpng_jll"),
-    Dependency("Libtiff_jll"; compat="4.7.2"),
+    Dependency("Libtiff_jll"; compat="~4.7.2"),
     Dependency("Zlib_jll"),
-    Dependency("Leptonica_jll"; compat="1.87.0"),
+    Dependency("Leptonica_jll"; compat="~1.87.0"),
     Dependency("CompilerSupportLibraries_jll"),
     # Optional dependencies
     # Dependency("ICU_jll"),
