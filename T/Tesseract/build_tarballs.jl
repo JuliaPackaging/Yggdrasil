@@ -24,6 +24,8 @@ if [[ "${target}" == *-apple-darwin* ]] || [[ "${target}" == x86_64-w64-mingw32*
     # implement, and on 64-bit Windows, where GCC cannot write the unwind information of
     # the AVX-512 dot product, which is therefore left out there (AVX2 is used instead).
     # Tesseract asks for CMake 3.22; the image's is 3.21, so CMake_jll's is used.
+    # LEPT_TIFF_RESULT=0 answers the test CMake cannot run when cross-compiling:
+    # Leptonica_jll is built with TIFF.
     apk del cmake
 
     # Tesseract's dot products without -ffast-math, as disable_fast_math.patch does for autotools
@@ -45,6 +47,7 @@ if [[ "${target}" == *-apple-darwin* ]] || [[ "${target}" == x86_64-w64-mingw32*
         -DDISABLE_CURL=ON \
         -DENABLE_CCACHE=OFF \
         -DENABLE_PRECOMPILED_HEADERS=OFF \
+        -DLEPT_TIFF_RESULT=0 \
         ${AVX512_OPTION}
     cmake --build build --parallel ${nproc}
     cmake --install build
@@ -93,7 +96,7 @@ dependencies = [
 # Build the tarballs, and possibly a `build.jl` as well.
 build_tarballs(
     ARGS, name, version, sources, script, platforms, products, dependencies;
-    # GCC 9 for std::filesystem without -lstdc++fs
-    preferred_gcc_version=v"9",
+    # GCC 11: libLerc, which Libtiff_jll links, needs GLIBCXX_3.4.29
+    preferred_gcc_version=v"11",
     julia_compat="1.6"
 )
