@@ -23,12 +23,15 @@ cargo build --release --locked -j${nproc} --target=${rust_target}
 
 RELDIR="target/${rust_target}/release"
 
-# Shared library (cdylib). On Windows the DLL has no "lib" prefix, so rename it
-# on install to keep a single library name across platforms.
+# Shared library (cdylib): libframehopunwind.so, libframehopunwind.dylib or, on
+# Windows, framehopunwind.dll. The DLL keeps its name: it is the name the linker
+# recorded in it, and what links against the DLL asks for that name when it loads.
+install -Dvm 0755 "${RELDIR}"/*framehopunwind.${dlext} -t "${libdir}"
+
+# With the import library, -lframehopunwind links against the DLL on Windows.
+# Without it the linker picks the static library below.
 if [[ "${target}" == *-w64-mingw32* ]]; then
-    install -Dvm 0755 "${RELDIR}/framehopunwind.${dlext}" "${libdir}/libframehopunwind.${dlext}"
-else
-    install -Dvm 0755 "${RELDIR}/libframehopunwind.${dlext}" "${libdir}/libframehopunwind.${dlext}"
+    install -Dvm 0644 "${RELDIR}/libframehopunwind.dll.a" -t "${prefix}/lib"
 fi
 
 # Static library (staticlib) — shipped so downstream can link either flavour.
@@ -58,7 +61,7 @@ filter!(p -> !(Sys.isfreebsd(p) && arch(p) == "aarch64"), platforms)
 
 # The products that we will ensure are always built
 products = [
-    LibraryProduct("libframehopunwind", :libframehopunwind),
+    LibraryProduct(["libframehopunwind", "framehopunwind"], :libframehopunwind),
     FileProduct("lib/libframehopunwind.a", :libframehopunwind_a),
     FileProduct("include/framehopunwind.h", :framehopunwind_h),
 ]
