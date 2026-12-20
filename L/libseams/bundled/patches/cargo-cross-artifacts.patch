@@ -95,33 +95,20 @@
      shutil.copy2(built / shared_name, out_shared)
      shutil.copy2(built / static_name, out_static)
      return 0
---- a/subprojects/linkcell/build.rs
-+++ b/subprojects/linkcell/build.rs
-@@ -85,7 +85,9 @@
-     build
-         .file("src/knn_region.c")
-         .flag("-pthread")
--        .opt_level(2)
-+        .no_default_flags(true)
-+        .flag("-O2")
-+        .flag("-fPIC")
-         .warnings(true)
-         .extra_warnings(true);
-     if let Some(prefix) = &macos_libomp {
-@@ -96,14 +98,9 @@
-     } else {
-         build.flag("-fopenmp");
-     }
--    // The region coordinates threads and does no arithmetic worth
--    // vectorising. Pin the x86_64 baseline so no host-specific ISA reaches
--    // a path that is not runtime-dispatched.
-+    // BinaryBuilder's compiler wrapper selects the portable target ISA.
-     if target_is("CARGO_CFG_TARGET_ARCH", "x86_64") {
--        build
--            .flag("-march=x86-64")
--            .flag("-mtune=generic")
--            .flag("-fno-tree-vectorize");
-+        build.flag("-fno-tree-vectorize");
-     }
-     if let Err(err) = build.try_compile("knnregion") {
-         if required {
+--- a/subprojects/rgsafemath/scripts/meson_cargo_build.py
++++ b/subprojects/rgsafemath/scripts/meson_cargo_build.py
+@@ -52,6 +52,7 @@
+         str(Path(args.target_dir).resolve()),
++        "--locked",
+     ]
+     if args.profile == "release":
+         cmd.append("--release")
+     if args.no_default_features:
+         cmd.append("--no-default-features")
+@@ -60,5 +61,5 @@
+     subprocess.run(cmd, cwd=manifest_dir, check=True)
+-    profile_dir = Path(args.target_dir) / args.profile
++    profile_dir = Path(args.target_dir) / os.environ.get("CARGO_BUILD_TARGET", "") / args.profile
+     candidates = [profile_dir / "librgsafemath.a", profile_dir / "rgsafemath.lib"]
+     built = next((path for path in candidates if path.is_file()), None)
+     if built is None:

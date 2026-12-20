@@ -7,18 +7,17 @@ const YGGDRASIL_DIR = joinpath(@__DIR__, "..", "..")
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libseams"
-version = v"2.16.3"
+version = v"2.19.0"
 
-# The source archive carries the patched dependencies and Cargo vendor trees.
 sources = [
     ArchiveSource("https://github.com/d-SEAMS/seams-core/releases/download/v$(version)/seams-core-$(version).tar.gz",
-                  "686cc8d42975a91ee986c06d20a05df5a798ec5dc505fe694e44f0bc4a1d1548"),
+                  "815a909d56103e6cdde7c2ee81e806eb577b072bcc54958ce0514000428cc913"),
     DirectorySource(joinpath(@__DIR__, "bundled"); target = "seams-overlays"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/seams-core-*
-cp -R subprojects/packagefiles/backward-cpp/. subprojects/backward-cpp-1.6/
+cp -Rv subprojects/packagefiles/backward-cpp/. subprojects/backward-cpp-1.6/
 atomic_patch -p1 ${WORKSPACE}/srcdir/seams-overlays/patches/cargo-cross-artifacts.patch
 export CARGO_NET_OFFLINE=true
 export CARGO_BUILD_TARGET="${rust_target}"
@@ -35,14 +34,18 @@ if [[ "${rust_target}" == *-linux-musl ]]; then
     export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-Ctarget-feature=-crt-static"
     atomic_patch -p1 ${WORKSPACE}/srcdir/seams-overlays/patches/musl-runtime.patch
 fi
-export CMAKE_BUILD_PARALLEL_LEVEL=2
+export CMAKE_BUILD_PARALLEL_LEVEL=2 CARGO_BUILD_JOBS=2
 if [[ "${target}" == *apple* ]]; then
     export LIBOMP_PREFIX="${prefix}"
 fi
 export PATH="${host_bindir}:${PATH}"
-cmake --version
 # The nested Chemfiles install uses the private prefix selected by Meson.
 sed '/^ *set(CMAKE_INSTALL_PREFIX /d' "${CMAKE_TARGET_TOOLCHAIN}" > seams-chemfiles-toolchain.cmake
+cat >> seams-chemfiles-toolchain.cmake <<'EOF'
+set(CMAKE_JOB_POOLS "build=2" CACHE STRING "")
+set(CMAKE_JOB_POOL_COMPILE build CACHE STRING "")
+set(CMAKE_JOB_POOL_LINK build CACHE STRING "")
+EOF
 cat > seams-chemfiles-cross.ini <<EOF
 [properties]
 cmake_toolchain_file = '${PWD}/seams-chemfiles-toolchain.cmake'
@@ -55,6 +58,7 @@ meson setup build \
     -Ddefault_library=shared \
     -Dwith_tests=false \
     -Dwith_cli=true \
+    -Dwith_rgsafemath=enabled \
     -Dwith_lammps=disabled \
     -Dwith_gromacs=disabled \
     -Dwith_openmm=disabled \
@@ -76,20 +80,23 @@ meson compile -C build -j 2
 
 meson install -C build --no-rebuild
 install_license LICENSE
-cp subprojects/linkcell/LICENSE "${WORKSPACE}/srcdir/LICENSE.linkcell"
-install_license "${WORKSPACE}/srcdir/LICENSE.linkcell"
-cp third_party/argum/LICENSE "${WORKSPACE}/srcdir/LICENSE.argum"
+install -Dvm 644 third_party/argum/LICENSE "${WORKSPACE}/srcdir/LICENSE.argum"
 install_license "${WORKSPACE}/srcdir/LICENSE.argum"
+for dep in subprojects/{linkcell,rgsafemath,minimage,readcon-core,readcon-db,vesin}; do
+    notice="${WORKSPACE}/srcdir/LICENSE.${dep##*/}"
+    install -Dvm 644 "$dep/LICENSE" "$notice"
+    install_license "$notice"
+done
 """
 
 # C++20 headers (<concepts>, <span>, <ranges>) are missing from the default
 # macOS SDK.
 sources, script = require_macos_sdk("14.5", sources, script; deployment_target = "11.0")
 
-# The CRT accumulator requires 128-bit arithmetic. The recipe uses the
-# compiler runtimes and OpenMP libraries available on the supported Unix targets.
-platforms = supported_platforms(; exclude = p -> nbits(p) == 32 || Sys.iswindows(p) ||
-                                                  Sys.isfreebsd(p) || arch(p) in ("powerpc64le", "riscv64"))
+platforms = supported_platforms()
+filter!(p -> nbits(p) == 64, platforms) # The CRT accumulator requires __int128.
+filter!(!Sys.iswindows, platforms) # The Rust overlays use POSIX library names and linker flags.
+filter!(!Sys.isfreebsd, platforms) # LinkCell's fused OpenMP kernels require Linux or macOS.
 platforms = expand_cxxstring_abis(platforms)
 
 products = [
@@ -98,23 +105,24 @@ products = [
     LibraryProduct("libseams", :libseams),
     LibraryProduct("libseams_lang", :libseams_lang),
     LibraryProduct("libreadcon_core", :libreadcon_core),
+    LibraryProduct("libreadcon_db", :libreadcon_db),
     LibraryProduct("libseams-chemfiles", :libseams_chemfiles),
     ExecutableProduct("seams", :seams),
 ]
 
 dependencies = [
-    Dependency("SQLite_jll"),
+    Dependency("SQLite_jll"; compat = "3.40.0"),
     HostBuildDependency(PackageSpec(name = "CMake_jll", version = "3.31.9")),
     BuildDependency(PackageSpec(name = "Eigen_jll", uuid = "bc6bbf8a-a594-5541-9c57-10b0d0312c70",
                                 version = "3.4")),
     Dependency(PackageSpec(name = "CompilerSupportLibraries_jll", uuid = "e66e0078-7015-5450-92f7-15fbd957f2ae");
-               platforms = filter(!Sys.isapple, platforms)),
+               platforms = filter(!Sys.isapple, platforms), compat = "1.0.5"),
     Dependency(PackageSpec(name = "LLVMOpenMP_jll", uuid = "1d63c593-3942-5779-bab2-d838dc0a180e");
-               platforms = filter(Sys.isapple, platforms)),
+               platforms = filter(Sys.isapple, platforms), compat = "17.0.6, 18, 19, 20, 21, 22, 23"),
 ]
 
 # C++20 (<numbers>, <span>, std::from_chars on integers) needs GCC 12 and,
 # on macOS, LLVM 17.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat = "1.6", compilers = [:c, :rust], preferred_gcc_version = v"12",
-               preferred_llvm_version = v"17", preferred_rust_version = v"1.91")
+               julia_compat = "1.10", compilers = [:c, :rust], preferred_gcc_version = v"12",
+               preferred_llvm_version = v"17")

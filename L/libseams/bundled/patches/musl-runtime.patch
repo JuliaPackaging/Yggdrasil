@@ -1,16 +1,16 @@
 diff -ruN a/src/meson.build b/src/meson.build
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -188,12 +188,14 @@
-   _yds_build_rpath = _yds_build_rpath + ':' + chemfiles_libdir
- endif
+@@ -207,12 +207,14 @@
+   cpp_args: _ring_fast_args,
+   include_directories: _incdirs)
 
 +_rust_local_map = files('yoda-rust.map')
  ydslib = library('yodaLib',
    ydslib_sources,
-   dependencies: _deps + [linkcell_dep],
+   dependencies: _deps + [linkcell_dep] + _rgsafemath_link_dep,
    cpp_args: _args + ['-DSEAMS_EH_EXPORT'],
-   link_with: _shell_link + _ylm_link,
+   link_with: _shell_link + _ylm_link + [ring_fast],
 -  link_args: _lib_link_args,
 +  link_args: _lib_link_args + ['-Wl,--gc-sections', '-Wl,--version-script,' + _rust_local_map[0].full_path()],
 +  link_depends: _rust_local_map,
@@ -31,7 +31,7 @@ diff -ruN a/src/yoda-rust.map b/src/yoda-rust.map
 diff -ruN a/subprojects/linkcell/src/knn_region.c b/subprojects/linkcell/src/knn_region.c
 --- a/subprojects/linkcell/src/knn_region.c
 +++ b/subprojects/linkcell/src/knn_region.c
-@@ -567,8 +567,8 @@
+@@ -583,8 +583,8 @@
  #endif
  }
 
@@ -42,7 +42,7 @@ diff -ruN a/subprojects/linkcell/src/knn_region.c b/subprojects/linkcell/src/knn
   * failure. A `pthread_create` failure is -2, including EAGAIN. */
  static int create_worker(pthread_t *th, void *arg, const void *place) {
      pthread_attr_t attr;
-@@ -583,13 +583,7 @@
+@@ -596,13 +596,7 @@
              return set == EINVAL ? -1 : -2;
          }
      }
@@ -57,7 +57,7 @@ diff -ruN a/subprojects/linkcell/src/knn_region.c b/subprojects/linkcell/src/knn
      (void)place;
      pthread_attr_getguardsize(&attr, &g_guard);
  #endif
-@@ -597,6 +591,12 @@
+@@ -610,6 +604,12 @@
          pthread_attr_destroy(&attr);
          return -2;
      }
