@@ -7,18 +7,18 @@ include(joinpath(@__DIR__, "..", "..", "platforms", "mpi.jl"))
 name = "LAL"
 version = v"8.0.1"
 
-# LALSuite tag: lal-v8.0.1
+# Upstream release tarball for tag lal-v8.0.1, with a generated configure script
+# and VCS header.  Yggdrasil CI's LibGit2 rejects git.ligo.org's certificate.
 sources = [
-    GitSource(
-        "https://git.ligo.org/lscsoft/lalsuite.git",
-        "e4e1f82ab04a22b69b5cfe87d72fb33963e63da9",
+    ArchiveSource(
+        "https://software.igwn.org/lscsoft/source/lalsuite/lal-$(version).tar.xz",
+        "3176b96d17fb1ddfabfe97f3ed56cbd2b65c538af42b679f0fb981667e11faee",
     ),
 ]
 
 script = raw"""
-cd ${WORKSPACE}/srcdir/lalsuite/lal
+cd ${WORKSPACE}/srcdir/lal-*
 
-./00boot
 update_configure_scripts
 
 mkdir build
@@ -62,8 +62,7 @@ sed -i \
     -e "s|-I${includedir} ||g" \
     ${libdir}/pkgconfig/lalsupport.pc
 
-rm -f ${prefix}/share/man/man7/LAL_DEBUG_LEVEL.7
-rmdir ${prefix}/share/man/man7 2>/dev/null || true
+rm -v ${prefix}/share/man/man7/LAL_DEBUG_LEVEL.7
 
 install_license ../COPYING
 
