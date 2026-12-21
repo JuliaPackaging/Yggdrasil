@@ -34,13 +34,17 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/llvm-aie
 
-# Fixes for wrong code and compile failures on AIE2P from open upstream PRs;
-# each patch links its PR. Drop them once the pinned commit has them.
+# Fixes for wrong code and compile failures on AIE2P from upstream PRs, open or
+# merged after the pinned commit; each patch links its PR. Drop them once the
+# pinned commit has them.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-legalize-narrow-and-64bit-binops.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-scalarize-vector-mul-shift.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-ieee-scalar-fadd-option.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie2p-vector-select-mask.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie2p-scalarize-vector-div-itofp.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-lower-scalar-three-way-compare.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie2p-vector-extend-i8-i16.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie2p-vector-fcmp-fminmax.patch
 
 # llvm-libc's header generator (libc/utils/hdrgen) runs under the build image's
 # Python and imports PyYAML, which the base image lacks.

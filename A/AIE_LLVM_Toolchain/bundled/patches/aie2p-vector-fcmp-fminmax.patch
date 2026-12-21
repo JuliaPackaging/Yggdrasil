@@ -1,0 +1,2930 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Tue, 22 Dec 2026 01:10:34 +0000
+Subject: [PATCH] [AIE2P] Legalize vector fcmp and float min and max
+
+`G_FCMP` on `<16 x s32>`, `<32 x s32>`, `<16 x s16>` and `<32 x s16>`,
+`G_FMINNUM`, `G_FMAXNUM`, `G_FMINIMUM` and `G_FMAXIMUM` on float and
+bfloat, scalar and vector, and their `G_VECREDUCE_*` forms had no rule,
+so llc stopped with "unable to legalize instruction".
+
+The scalar unit has no float compare, and the vector unit compares
+bfloat but orders -0.0 below +0.0, so compute float compares on the
+bit patterns: a lane maps to an integer that orders like the float,
+with -0.0 equal to +0.0, and a magnitude above that of infinity is a
+NaN. On a vector this takes the integer compares and selects of the
+vector unit, a 512-bit vector at a time, and the lane masks combine in
+scalar registers. A 256-bit vector is padded to 512 bits with undefined
+lanes, which only reach the dropped upper half of the result.
+
+Minimum and maximum order -0.0 below +0.0. On float lanes they take the
+same integer keys; on bfloat lanes `VMAX_LT.bf16` and `VMIN_GE.bf16`,
+which order the lanes that way and pass subnormals through. Then
+`minnum` and `maxnum` return the other operand for a quiet NaN and a
+quiet NaN for a signaling one, `minimum` and `maximum` a quiet NaN for
+any NaN; with `nnan` this step is left out.
+
+The reductions fold the vector with itself rotated by `VSHIFT` and keep
+the fast-math flags. AIE2P no longer has ExpandReductions rewrite `nnan`
+`vector.reduce.fmin` and `fmax` into compares and selects, which llc
+could not select.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/{{pr:aie2p-vector-fcmp-fminmax}}
+ llvm/lib/Target/AIE/AIELegalizerHelper.cpp    | 416 ++++++++
+ llvm/lib/Target/AIE/AIELegalizerHelper.h      |   4 +
+ .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |  34 +-
+ .../AIE/aie2p/AIE2PTargetTransformInfo.cpp    |  13 +
+ .../AIE/aie2p/AIE2PTargetTransformInfo.h      |   2 +
+ .../AIE/aie2p/GlobalIsel/legalize-fminmax.mir | 944 ++++++++++++++++++
+ .../aie2p/GlobalIsel/legalize-vector-fcmp.mir | 425 ++++++++
+ llvm/test/CodeGen/AIE/aie2p/fminmax.ll        | 121 +++
+ .../CodeGen/AIE/aie2p/vector-fcmp-fminmax.ll  | 818 +++++++++++++++
+ 9 files changed, 2776 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-fminmax.mir
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-fcmp.mir
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/fminmax.ll
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/vector-fcmp-fminmax.ll
+
+diff --git a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+index 5e2328ad9bc4..2fdd0096d82c 100644
+--- a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
++++ b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+@@ -1420,6 +1420,219 @@ bool AIELegalizerHelper::legalizeG_FCMP_FP32_Unordered_AIE4(
+   return true;
+ }
+ 
++namespace {
++/// Integer operations on the lanes of one 512-bit vector of floats (16 x s32
++/// or 32 x s16) that work on their bit patterns, for the float compares and
++/// minimum and maximum that the AIE2P vector unit has no instruction for. A
++/// lane mask is an s32 with one bit per lane, as VLT, VGE and VEQZ produce
++/// and VSEL takes.
++class FloatLanes {
++  MachineIRBuilder &B;
++  const AIEBaseInstrInfo &TII;
++  const LLT S32 = LLT::scalar(32);
++
++public:
++  const LLT VecTy;
++  const unsigned NumLanes;
++  // The magnitude bits, the bits of infinity and the quiet bit of a lane.
++  const uint32_t MagBits, InfBits, QuietBit;
++
++  FloatLanes(MachineIRBuilder &B, const AIEBaseInstrInfo &TII, LLT VecTy)
++      : B(B), TII(TII), VecTy(VecTy), NumLanes(VecTy.getNumElements()),
++        MagBits(VecTy.getScalarSizeInBits() == 32 ? 0x7fffffff : 0x7fff),
++        InfBits(VecTy.getScalarSizeInBits() == 32 ? 0x7f800000 : 0x7f80),
++        QuietBit(VecTy.getScalarSizeInBits() == 32 ? 0x400000 : 0x40) {
++    assert((VecTy == LLT::fixed_vector(16, 32) ||
++            VecTy == LLT::fixed_vector(32, 16)) &&
++           "Expected a 512-bit vector of float or bfloat lanes");
++  }
++
++  Register scalar(uint32_t V) { return B.buildConstant(S32, V).getReg(0); }
++  /// Every lane set to the low bits of V.
++  Register splat(uint32_t V) {
++    return B
++        .buildInstr(TII.getGenericBroadcastVectorOpcode(), {VecTy}, {scalar(V)})
++        .getReg(0);
++  }
++  Register allLanes() { return scalar(maskTrailingOnes<uint32_t>(NumLanes)); }
++  Register band(Register X, Register Y) {
++    return B.buildAnd(VecTy, X, Y).getReg(0);
++  }
++  Register bor(Register X, Register Y) {
++    return B.buildOr(VecTy, X, Y).getReg(0);
++  }
++  Register bxor(Register X, Register Y) {
++    return B.buildXor(VecTy, X, Y).getReg(0);
++  }
++  Register sub(Register X, Register Y) {
++    return B.buildSub(VecTy, X, Y).getReg(0);
++  }
++  /// The lanes where X < Y, or X >= Y, as signed integers.
++  Register lt(Register X, Register Y) { return compare(true, X, Y); }
++  Register ge(Register X, Register Y) { return compare(false, X, Y); }
++  /// The lanes where X == Y.
++  Register eq(Register X, Register Y) {
++    const Intrinsic::ID ID =
++        NumLanes == 16 ? Intrinsic::aie2p_veqz32 : Intrinsic::aie2p_veqz16;
++    // The operands are built first: an intrinsic's uses must follow their
++    // definitions.
++    const Register Diff = sub(X, Y);
++    return B.buildIntrinsic(ID, {S32}, false, false).addUse(Diff).getReg(0);
++  }
++  /// Lane I of Y where bit I of Mask is set, of X elsewhere.
++  Register select(Register Mask, Register Y, Register X) {
++    return B.buildInstr(TII.getGenericVSelOpcode(), {VecTy}, {X, Y, Mask})
++        .getReg(0);
++  }
++  Register maskAnd(Register X, Register Y) {
++    return B.buildAnd(S32, X, Y).getReg(0);
++  }
++  Register maskOr(Register X, Register Y) {
++    return B.buildOr(S32, X, Y).getReg(0);
++  }
++  Register maskNot(Register X) {
++    return B.buildXor(S32, X, allLanes()).getReg(0);
++  }
++
++  Register magnitude(Register X) { return band(X, splat(MagBits)); }
++  /// The NaN lanes: those whose magnitude is above that of infinity.
++  Register isNaN(Register X) { return lt(splat(InfBits), magnitude(X)); }
++  /// The signaling NaN lanes: NaNs with the quiet bit clear.
++  Register isSNaN(Register X) {
++    return maskAnd(isNaN(X), eq(band(X, splat(QuietBit)), splat(0)));
++  }
++  Register quiet(Register X) { return bor(X, splat(QuietBit)); }
++  /// VMAX_LT.bf16 or VMIN_GE.bf16 of bfloat lanes.
++  Register bfloatMinMax(bool IsMax, Register X, Register Y) {
++    assert(NumLanes == 32 && "Expected bfloat lanes");
++    const Intrinsic::ID ID =
++        IsMax ? Intrinsic::aie2p_vmax_ltbf16 : Intrinsic::aie2p_vmin_gebf16;
++    return B.buildIntrinsic(ID, {VecTy, S32}, false, false)
++        .addUse(X)
++        .addUse(Y)
++        .getReg(0);
++  }
++  /// The lanes where X is negative, its sign bit set.
++  Register isNegative(Register X) { return lt(X, splat(0)); }
++
++private:
++  Register compare(bool LessThan, Register X, Register Y) {
++    const bool Wide = NumLanes == 16;
++    const Intrinsic::ID ID =
++        LessThan ? (Wide ? Intrinsic::aie2p_vlt32 : Intrinsic::aie2p_vlt16)
++                 : (Wide ? Intrinsic::aie2p_vge32 : Intrinsic::aie2p_vge16);
++    const Register Signed = scalar(1);
++    return B.buildIntrinsic(ID, {S32}, false, false)
++        .addUse(X)
++        .addUse(Y)
++        .addUse(Signed)
++        .getReg(0);
++  }
++};
++} // namespace
++
++/// The 256-bit vector Src in the low half of a 512-bit one whose upper lanes
++/// are undefined. The lane operations below are integer and select operations,
++/// so those lanes cannot trap, and they only ever reach the upper lanes of the
++/// result, which the callers drop.
++static Register padTo512(MachineIRBuilder &B, Register Src) {
++  const LLT Ty = B.getMRI()->getType(Src);
++  const LLT WideTy = Ty.multiplyElements(2);
++  const Register Undef = B.buildUndef(Ty).getReg(0);
++  return B.buildConcatVectors(WideTy, {Src, Undef}).getReg(0);
++}
++
++/// The lane mask of G_FCMP Pred on one 512-bit vector of float or bfloat
++/// lanes. Each lane maps to an integer that orders like the float: a negative
++/// number to its negated magnitude, so -0.0 and +0.0 both map to 0 and
++/// subnormals keep their place. A NaN makes the lane unordered.
++static Register buildFCmpLaneMask(FloatLanes &L, CmpInst::Predicate Pred,
++                                  Register A, Register B) {
++  if (Pred == CmpInst::FCMP_TRUE)
++    return L.allLanes();
++  if (Pred == CmpInst::FCMP_FALSE)
++    return L.scalar(0);
++  const Register Unordered = L.maskOr(L.isNaN(A), L.isNaN(B));
++  if (Pred == CmpInst::FCMP_UNO)
++    return Unordered;
++  if (Pred == CmpInst::FCMP_ORD)
++    return L.maskNot(Unordered);
++
++  auto Key = [&](Register X) {
++    const Register Mag = L.magnitude(X);
++    return L.select(L.isNegative(X), L.sub(L.splat(0), Mag), X);
++  };
++  const Register KA = Key(A), KB = Key(B);
++  Register Rel;
++  switch (CmpInst::getOrderedPredicate(Pred)) {
++  case CmpInst::FCMP_OEQ:
++    Rel = L.eq(KA, KB);
++    break;
++  case CmpInst::FCMP_ONE:
++    Rel = L.maskNot(L.eq(KA, KB));
++    break;
++  case CmpInst::FCMP_OLT:
++    Rel = L.lt(KA, KB);
++    break;
++  case CmpInst::FCMP_OLE:
++    Rel = L.ge(KB, KA);
++    break;
++  case CmpInst::FCMP_OGT:
++    Rel = L.lt(KB, KA);
++    break;
++  case CmpInst::FCMP_OGE:
++    Rel = L.ge(KA, KB);
++    break;
++  default:
++    llvm_unreachable("Unexpected float predicate");
++  }
++  return CmpInst::isUnordered(Pred) ? L.maskOr(Rel, Unordered)
++                                    : L.maskAnd(Rel, L.maskNot(Unordered));
++}
++
++// A compare of float or bfloat vectors, computed on the lanes' bit patterns
++// with the integer compares of the vector unit, which has no float compare
++// that follows IEEE 754. A 1024-bit vector is compared in two halves; a 256-bit
++// one is padded to 512 bits with undefined lanes, whose mask bits are dropped.
++bool AIELegalizerHelper::legalizeG_FCMP_Vector(LegalizerHelper &Helper,
++                                               MachineInstr &MI) const {
++  MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
++  MachineRegisterInfo &MRI = *MIRBuilder.getMRI();
++  auto &CmpMI = cast<GFCmp>(MI);
++  const CmpInst::Predicate Pred = CmpMI.getCond();
++  const Register DstReg = CmpMI.getReg(0);
++  const LLT VecTy = MRI.getType(CmpMI.getLHSReg());
++  const unsigned EltBits = VecTy.getScalarSizeInBits();
++  const LLT PartTy = LLT::fixed_vector(512 / EltBits, EltBits);
++  const unsigned NumLanes = VecTy.getNumElements();
++  assert(NumLanes <= 32 &&
++         (VecTy.getSizeInBits() == 256 || VecTy.getSizeInBits() % 512 == 0) &&
++         "Expected at most 32 lanes in 256-bit or 512-bit parts");
++  FloatLanes L(MIRBuilder, *ST.getInstrInfo(), PartTy);
++
++  Register Mask;
++  if (VecTy == PartTy) {
++    Mask = buildFCmpLaneMask(L, Pred, CmpMI.getLHSReg(), CmpMI.getRHSReg());
++  } else if (VecTy.getSizeInBits() == 256) {
++    Mask = buildFCmpLaneMask(L, Pred, padTo512(MIRBuilder, CmpMI.getLHSReg()),
++                             padTo512(MIRBuilder, CmpMI.getRHSReg()));
++  } else {
++    auto LHS = MIRBuilder.buildUnmerge(PartTy, CmpMI.getLHSReg());
++    auto RHS = MIRBuilder.buildUnmerge(PartTy, CmpMI.getRHSReg());
++    const Register Low = L.maskAnd(
++        buildFCmpLaneMask(L, Pred, LHS.getReg(0), RHS.getReg(0)), L.allLanes());
++    const Register High =
++        buildFCmpLaneMask(L, Pred, LHS.getReg(1), RHS.getReg(1));
++    Mask = L.maskOr(
++        Low, MIRBuilder.buildShl(S32, High, L.scalar(L.NumLanes)).getReg(0));
++  }
++  if (NumLanes < 32)
++    Mask = MIRBuilder.buildTrunc(LLT::scalar(NumLanes), Mask).getReg(0);
++  MIRBuilder.buildBitcast(DstReg, Mask);
++  MI.eraseFromParent();
++  return true;
++}
++
+ /// Legalize FCMP operations.
+ /// For single precision floating pt., we use libcalls.
+ /// For bfloat16, we insert the bf16 elements into a 512bit vector (due to lack
+@@ -1445,6 +1658,9 @@ bool AIELegalizerHelper::legalizeG_FCMP(
+ 
+   assert(CmpInst::isFPPredicate(FPred) && "Unsupported FCmp predicate");
+ 
++  if (MRI.getType(LHS).isVector())
++    return legalizeG_FCMP_Vector(Helper, MI);
++
+   if (FPred == CmpInst::FCMP_TRUE || FPred == CmpInst::FCMP_FALSE) {
+     MIRBuilder.buildConstant(DstReg, FPred == CmpInst::FCMP_TRUE ? 1 : 0);
+     MI.eraseFromParent();
+@@ -1637,6 +1853,206 @@ bool AIELegalizerHelper::legalizeG_FPEXT(LegalizerHelper &Helper,
+   return true;
+ }
+ 
++// Scalar G_FMINNUM, G_FMAXNUM, G_FMINIMUM and G_FMAXIMUM on float or bfloat,
++// computed on the bit pattern with integer instructions, as the scalar unit
++// has no float compare. Flipping the magnitude bits of a negative number gives
++// an integer that orders like the float, with -0.0 below +0.0 and subnormals in
++// place; the larger or smaller key picks the result. NaNs are then handled as
++// the LangRef asks: minnum and maxnum return the other operand for a quiet NaN
++// and a quiet NaN for a signaling one, minimum and maximum return a quiet NaN
++// for any NaN. A bfloat is computed as the upper half of a float.
++static bool legalizeScalarFMinMax(LegalizerHelper &Helper, MachineInstr &MI) {
++  const LLT S16 = LLT::scalar(16), S32 = LLT::scalar(32);
++  MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
++  MachineRegisterInfo &MRI = *MIRBuilder.getMRI();
++  const auto [DstReg, LHSReg, RHSReg] = MI.getFirst3Regs();
++  const LLT Ty = MRI.getType(DstReg);
++  assert((Ty == S32 || Ty == S16) && "Expected a float or bfloat");
++  const unsigned Opc = MI.getOpcode();
++  const bool IsMax =
++      Opc == TargetOpcode::G_FMAXNUM || Opc == TargetOpcode::G_FMAXIMUM;
++  const bool PropagatesNaN =
++      Opc == TargetOpcode::G_FMINIMUM || Opc == TargetOpcode::G_FMAXIMUM;
++
++  auto C = [&](uint32_t V) { return MIRBuilder.buildConstant(S32, V); };
++  auto AsFloatBits = [&](Register R) -> Register {
++    if (Ty == S32)
++      return R;
++    return MIRBuilder.buildShl(S32, MIRBuilder.buildAnyExt(S32, R), C(16))
++        .getReg(0);
++  };
++  const Register A = AsFloatBits(LHSReg);
++  const Register B = AsFloatBits(RHSReg);
++
++  auto Key = [&](Register X) {
++    auto Sign = MIRBuilder.buildAShr(S32, X, C(31));
++    return MIRBuilder.buildXor(S32, X,
++                               MIRBuilder.buildAnd(S32, Sign, C(0x7fffffff)));
++  };
++  auto Pick = MIRBuilder.buildICmp(
++      IsMax ? CmpInst::ICMP_SGT : CmpInst::ICMP_SLT, S32, Key(A), Key(B));
++  Register Res = MIRBuilder.buildSelect(S32, Pick, A, B).getReg(0);
++
++  if (!MI.getFlag(MachineInstr::FmNoNans)) {
++    auto IsNaN = [&](Register X) {
++      return MIRBuilder.buildICmp(CmpInst::ICMP_UGT, S32,
++                                  MIRBuilder.buildAnd(S32, X, C(0x7fffffff)),
++                                  C(0x7f800000));
++    };
++    auto Quiet = [&](Register X) {
++      return MIRBuilder.buildOr(S32, X, C(0x400000));
++    };
++    auto Select = [&](auto Cond, auto T) {
++      Res = MIRBuilder.buildSelect(S32, Cond, T, Res).getReg(0);
++    };
++    if (PropagatesNaN) {
++      Select(IsNaN(B), Quiet(B));
++      Select(IsNaN(A), Quiet(A));
++    } else {
++      auto IsSNaN = [&](Register X) {
++        auto QuietBitClear = MIRBuilder.buildICmp(
++            CmpInst::ICMP_EQ, S32, MIRBuilder.buildAnd(S32, X, C(0x400000)),
++            C(0));
++        return MIRBuilder.buildAnd(S32, IsNaN(X), QuietBitClear);
++      };
++      Select(IsNaN(B), A);
++      Select(IsNaN(A), B);
++      Select(IsSNaN(B), Quiet(B));
++      Select(IsSNaN(A), Quiet(A));
++    }
++  }
++
++  if (Ty == S32) {
++    MIRBuilder.buildCopy(DstReg, Res);
++  } else {
++    MIRBuilder.buildTrunc(DstReg, MIRBuilder.buildLShr(S32, Res, C(16)));
++  }
++  MI.eraseFromParent();
++  return true;
++}
++
++/// G_FMINNUM, G_FMAXNUM, G_FMINIMUM or G_FMAXIMUM of the float or bfloat lanes
++/// of A and B, one 512-bit vector each. Flipping the magnitude bits of a
++/// negative float gives an integer that orders like the float, with -0.0
++/// below +0.0 and subnormals in place; the larger or smaller key picks the
++/// lane. VMAX_LT.bf16 and VMIN_GE.bf16 order bfloat lanes the same way, and
++/// return A when either lane is a NaN. NaNs are then handled as the LangRef
++/// asks: minnum and maxnum return the other operand for a quiet NaN and a
++/// quiet NaN for a signaling one, minimum and maximum return a quiet NaN for
++/// any NaN.
++static Register buildFMinMaxLanes(FloatLanes &L, unsigned Opc, bool NoNaNs,
++                                  Register A, Register B) {
++  const bool IsMax =
++      Opc == TargetOpcode::G_FMAXNUM || Opc == TargetOpcode::G_FMAXIMUM;
++  const bool PropagatesNaN =
++      Opc == TargetOpcode::G_FMINIMUM || Opc == TargetOpcode::G_FMAXIMUM;
++  Register Res;
++  if (L.NumLanes == 32) {
++    Res = L.bfloatMinMax(IsMax, A, B);
++  } else {
++    auto Key = [&](Register X) {
++      return L.select(L.isNegative(X), L.bxor(X, L.splat(L.MagBits)), X);
++    };
++    const Register ALess = L.lt(Key(A), Key(B));
++    Res = IsMax ? L.select(ALess, B, A) : L.select(ALess, A, B);
++  }
++  if (NoNaNs)
++    return Res;
++  const Register NaNA = L.isNaN(A), NaNB = L.isNaN(B);
++  if (PropagatesNaN) {
++    Res = L.select(NaNB, L.quiet(B), Res);
++    return L.select(NaNA, L.quiet(A), Res);
++  }
++  Res = L.select(NaNB, A, Res);
++  Res = L.select(NaNA, B, Res);
++  Res = L.select(L.isSNaN(B), L.quiet(B), Res);
++  return L.select(L.isSNaN(A), L.quiet(A), Res);
++}
++
++// G_FMINNUM, G_FMAXNUM, G_FMINIMUM and G_FMAXIMUM. A 512-bit vector of float
++// or bfloat lanes is computed with vector instructions on its bit patterns, a
++// 256-bit one padded to 512 bits, and a scalar with scalar instructions.
++bool AIELegalizerHelper::legalizeG_FMIN_G_FMAX(LegalizerHelper &Helper,
++                                               MachineInstr &MI) const {
++  MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
++  const auto [DstReg, DstTy, LHSReg, LHSTy, RHSReg, RHSTy] =
++      MI.getFirst3RegLLTs();
++  if (!DstTy.isVector())
++    return legalizeScalarFMinMax(Helper, MI);
++  const bool NoNaNs = MI.getFlag(MachineInstr::FmNoNans);
++  if (DstTy.getSizeInBits() == 256) {
++    // Padded to 512 bits; the result is the low half.
++    MachineRegisterInfo &MRI = *MIRBuilder.getMRI();
++    const LLT WideTy = DstTy.multiplyElements(2);
++    FloatLanes L(MIRBuilder, *ST.getInstrInfo(), WideTy);
++    const Register Wide = buildFMinMaxLanes(L, MI.getOpcode(), NoNaNs,
++                                            padTo512(MIRBuilder, LHSReg),
++                                            padTo512(MIRBuilder, RHSReg));
++    MIRBuilder.buildUnmerge({DstReg, MRI.createGenericVirtualRegister(DstTy)},
++                            Wide);
++    MI.eraseFromParent();
++    return true;
++  }
++  FloatLanes L(MIRBuilder, *ST.getInstrInfo(), DstTy);
++  MIRBuilder.buildCopy(
++      DstReg, buildFMinMaxLanes(L, MI.getOpcode(), NoNaNs, LHSReg, RHSReg));
++  MI.eraseFromParent();
++  return true;
++}
++
++// G_VECREDUCE_FMIN, G_VECREDUCE_FMAX, G_VECREDUCE_FMINIMUM and
++// G_VECREDUCE_FMAXIMUM of a 256-, 512- or 1024-bit vector of float or bfloat
++// lanes. A 1024-bit vector folds its two halves; a 256-bit one is put twice
++// into a 512-bit vector, which leaves the result unchanged. The 512-bit vector
++// then folds with itself rotated by VSHIFT, by half its width and less each
++// time, until lane 0 holds the result. The fast-math flags carry over to each
++// step.
++bool AIELegalizerHelper::legalizeG_VECREDUCE_FMIN_G_VECREDUCE_FMAX(
++    LegalizerHelper &Helper, MachineInstr &MI) const {
++  MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
++  const AIEBaseInstrInfo &TII = *ST.getInstrInfo();
++  const auto [DstReg, DstTy, SrcReg, SrcTy] = MI.getFirst2RegLLTs();
++  const unsigned EltBits = SrcTy.getScalarSizeInBits();
++  const LLT PartTy = LLT::fixed_vector(512 / EltBits, EltBits);
++  unsigned Opc;
++  switch (MI.getOpcode()) {
++  case TargetOpcode::G_VECREDUCE_FMIN:
++    Opc = TargetOpcode::G_FMINNUM;
++    break;
++  case TargetOpcode::G_VECREDUCE_FMAX:
++    Opc = TargetOpcode::G_FMAXNUM;
++    break;
++  case TargetOpcode::G_VECREDUCE_FMINIMUM:
++    Opc = TargetOpcode::G_FMINIMUM;
++    break;
++  case TargetOpcode::G_VECREDUCE_FMAXIMUM:
++    Opc = TargetOpcode::G_FMAXIMUM;
++    break;
++  default:
++    llvm_unreachable("Expected a float min or max reduction");
++  }
++  const bool NoNaNs = MI.getFlag(MachineInstr::FmNoNans);
++  FloatLanes L(MIRBuilder, TII, PartTy);
++  Register Acc = SrcReg;
++  if (SrcTy.getSizeInBits() == 1024) {
++    auto Parts = MIRBuilder.buildUnmerge(PartTy, SrcReg);
++    Acc = buildFMinMaxLanes(L, Opc, NoNaNs, Parts.getReg(0), Parts.getReg(1));
++  } else if (SrcTy.getSizeInBits() == 256) {
++    Acc = MIRBuilder.buildConcatVectors(PartTy, {SrcReg, SrcReg}).getReg(0);
++  }
++  for (unsigned Bytes = 32; Bytes >= EltBits / 8; Bytes /= 2) {
++    const Register Shifted =
++        MIRBuilder
++            .buildInstr(TII.getGenericVShiftOpcode(), {PartTy},
++                        {Acc, Acc, L.scalar(Bytes)})
++            .getReg(0);
++    Acc = buildFMinMaxLanes(L, Opc, NoNaNs, Acc, Shifted);
++  }
++  MIRBuilder.buildExtractVectorElementConstant(DstReg, Acc, 0);
++  MI.eraseFromParent();
++  return true;
++}
++
+ // Legalized by masking sign bit of both double and float
+ bool AIELegalizerHelper::legalizeG_FABS(LegalizerHelper &Helper,
+                                         MachineInstr &MI) const {
+diff --git a/llvm/lib/Target/AIE/AIELegalizerHelper.h b/llvm/lib/Target/AIE/AIELegalizerHelper.h
+index eed67feda96c..01db58f99341 100644
+--- a/llvm/lib/Target/AIE/AIELegalizerHelper.h
++++ b/llvm/lib/Target/AIE/AIELegalizerHelper.h
+@@ -80,6 +80,7 @@ public:
+                                     MachineInstr &MI) const;
+   bool legalizeG_INSERT_VECTOR_ELT(LegalizerHelper &Helper,
+                                    MachineInstr &MI) const;
++  bool legalizeG_FCMP_Vector(LegalizerHelper &Helper, MachineInstr &MI) const;
+   bool legalizeG_FCMP(LegalizerHelper &Helper, MachineInstr &MI,
+                       LostDebugLocObserver &LocObserver) const;
+   bool legalizeG_FCMP_FP32_FP64(LegalizerHelper &Helper, MachineInstr &MI,
+@@ -97,6 +98,9 @@ public:
+   bool legalizeG_FADD_G_FSUB(LegalizerHelper &Helper, MachineInstr &MI,
+                              LostDebugLocObserver &LocObserver) const;
+   bool legalizeG_FMUL(LegalizerHelper &Helper, MachineInstr &MI) const;
++  bool legalizeG_FMIN_G_FMAX(LegalizerHelper &Helper, MachineInstr &MI) const;
++  bool legalizeG_VECREDUCE_FMIN_G_VECREDUCE_FMAX(LegalizerHelper &Helper,
++                                                 MachineInstr &MI) const;
+   bool legalizeG_SELECT(LegalizerHelper &Helper, MachineInstr &MI,
+                         const unsigned MaxBitSize = 512) const;
+   bool legalizeG_ZEXT_G_ANYEXT(LegalizerHelper &Helper, MachineInstr &MI) const;
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+index 4cd6b700ecad..d79c9074b90f 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+@@ -215,7 +215,29 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+ 
+   getActionDefinitionsBuilder(G_FCMP)
+       .clampScalar(0, S32, S32)
+-      .customFor({{S32, S16}, {S32, S32}, {S32, S64}});
++      .customFor({{S32, S16}, {S32, S32}, {S32, S64}})
++      // The vector unit has no float compare that follows IEEE 754:
++      // legalizeG_FCMP_Vector compares the lanes' bit patterns.
++      .customFor(
++          {{V16S1, V16S16}, {V16S1, V16S32}, {V32S1, V32S32}, {V32S1, V32S16}});
++
++  // Neither unit has a float minimum or maximum that follows IEEE 754:
++  // legalizeG_FMIN_G_FMAX computes them on the bit patterns, on a 512-bit
++  // vector at a time.
++  getActionDefinitionsBuilder({G_FMINNUM, G_FMAXNUM, G_FMINIMUM, G_FMAXIMUM})
++      .customFor({S16, S32, V8S32, V16S16, V16S32, V32S16})
++      .clampMaxNumElements(0, S32, 16)
++      .clampMaxNumElements(0, S16, 32)
++      .scalarize(0);
++  getActionDefinitionsBuilder({G_VECREDUCE_FMIN, G_VECREDUCE_FMAX,
++                               G_VECREDUCE_FMINIMUM, G_VECREDUCE_FMAXIMUM})
++      .customFor({{S32, V8S32},
++                  {S32, V16S32},
++                  {S32, V32S32},
++                  {S16, V16S16},
++                  {S16, V32S16},
++                  {S16, V64S16}})
++      .scalarize(1);
+ 
+   getActionDefinitionsBuilder(G_FPTRUNC)
+       .libcallFor({{S32, S64}})
+@@ -937,6 +959,16 @@ bool AIE2PLegalizerInfo::legalizeCustom(
+     return AIEHelper.legalizeG_FADD_G_FSUB(Helper, MI, LocObserver);
+   case TargetOpcode::G_FMUL:
+     return AIEHelper.legalizeG_FMUL(Helper, MI);
++  case TargetOpcode::G_FMINNUM:
++  case TargetOpcode::G_FMAXNUM:
++  case TargetOpcode::G_FMINIMUM:
++  case TargetOpcode::G_FMAXIMUM:
++    return AIEHelper.legalizeG_FMIN_G_FMAX(Helper, MI);
++  case TargetOpcode::G_VECREDUCE_FMIN:
++  case TargetOpcode::G_VECREDUCE_FMAX:
++  case TargetOpcode::G_VECREDUCE_FMINIMUM:
++  case TargetOpcode::G_VECREDUCE_FMAXIMUM:
++    return AIEHelper.legalizeG_VECREDUCE_FMIN_G_VECREDUCE_FMAX(Helper, MI);
+   case TargetOpcode::G_BUILD_VECTOR:
+     return AIEHelper.legalizeG_BUILD_VECTOR(Helper, MI);
+   case TargetOpcode::G_MERGE_VALUES:
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PTargetTransformInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PTargetTransformInfo.cpp
+index 32e8f6311edd..0af4154ba4dd 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PTargetTransformInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PTargetTransformInfo.cpp
+@@ -78,3 +78,16 @@ AIE2PTTIImpl::instCombineIntrinsic(InstCombiner &IC, IntrinsicInst &II) const {
+   }
+   return std::nullopt;
+ }
++
++// The legalizer computes float minimum and maximum reductions with vector
++// instructions and keeps their fast-math flags. Expanded here, an `nnan`
++// reduction would become vector compares and selects instead.
++bool AIE2PTTIImpl::shouldExpandReduction(const IntrinsicInst *II) const {
++  switch (II->getIntrinsicID()) {
++  case Intrinsic::vector_reduce_fmin:
++  case Intrinsic::vector_reduce_fmax:
++    return false;
++  default:
++    return BaseT::shouldExpandReduction(II);
++  }
++}
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PTargetTransformInfo.h b/llvm/lib/Target/AIE/aie2p/AIE2PTargetTransformInfo.h
+index 4208a6e3bb12..ff7297f50e24 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PTargetTransformInfo.h
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PTargetTransformInfo.h
+@@ -57,6 +57,8 @@ public:
+ 
+   std::optional<Instruction *> instCombineIntrinsic(InstCombiner &IC,
+                                                     IntrinsicInst &II) const override;
++
++  bool shouldExpandReduction(const IntrinsicInst *II) const override;
+ };
+ 
+ } // end namespace llvm
+diff --git a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-fminmax.mir b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-fminmax.mir
+new file mode 100644
+index 000000000000..0619b4973b93
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-fminmax.mir
+@@ -0,0 +1,944 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 5
++#
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++# RUN: llc -mtriple aie2p -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++
++# Float minimum and maximum are computed on the bit pattern: the larger or
++# smaller of two keys that order like the floats, then the NaN cases.
++# Vectors and reductions go lane by lane.
++
++---
++name:            fmaxnum_s32
++body:             |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: fmaxnum_s32
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[COPY1]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C1]]
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[COPY1]], [[AND]]
++    ; CHECK-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[COPY]], [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ASHR1]], [[C1]]
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(s32) = G_XOR [[COPY]], [[AND1]]
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(sgt), [[XOR1]](s32), [[XOR]]
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[COPY]], [[COPY1]]
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[COPY1]], [[C1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND2]](s32), [[C2]]
++    ; CHECK-NEXT: [[SELECT1:%[0-9]+]]:_(s32) = G_SELECT [[ICMP1]](s32), [[COPY]], [[SELECT]]
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[COPY]], [[C1]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND3]](s32), [[C2]]
++    ; CHECK-NEXT: [[SELECT2:%[0-9]+]]:_(s32) = G_SELECT [[ICMP2]](s32), [[COPY1]], [[SELECT1]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 4194304
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[COPY1]], [[C3]]
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[COPY1]], [[C3]]
++    ; CHECK-NEXT: [[ICMP3:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[AND4]](s32), [[C4]]
++    ; CHECK-NEXT: [[ICMP4:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND2]](s32), [[C2]]
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(s32) = G_AND [[ICMP4]], [[ICMP3]]
++    ; CHECK-NEXT: [[SELECT3:%[0-9]+]]:_(s32) = G_SELECT [[AND5]](s32), [[OR]], [[SELECT2]]
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[COPY]], [[C3]]
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(s32) = G_AND [[COPY]], [[C3]]
++    ; CHECK-NEXT: [[ICMP5:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[AND6]](s32), [[C4]]
++    ; CHECK-NEXT: [[ICMP6:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND3]](s32), [[C2]]
++    ; CHECK-NEXT: [[AND7:%[0-9]+]]:_(s32) = G_AND [[ICMP6]], [[ICMP5]]
++    ; CHECK-NEXT: [[SELECT4:%[0-9]+]]:_(s32) = G_SELECT [[AND7]](s32), [[OR1]], [[SELECT3]]
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(s32) = COPY [[SELECT4]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[COPY2]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s32) = G_FMAXNUM %0, %1
++    $r0 = COPY %2
++...
++---
++name:            fminnum_s32_nnan
++body:             |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: fminnum_s32_nnan
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[COPY1]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C1]]
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[COPY1]], [[AND]]
++    ; CHECK-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[COPY]], [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ASHR1]], [[C1]]
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(s32) = G_XOR [[COPY]], [[AND1]]
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(slt), [[XOR1]](s32), [[XOR]]
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[COPY]], [[COPY1]]
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(s32) = COPY [[SELECT]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[COPY2]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s32) = nnan G_FMINNUM %0, %1
++    $r0 = COPY %2
++...
++---
++name:            fmaximum_s32
++body:             |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: fmaximum_s32
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[COPY1]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C1]]
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[COPY1]], [[AND]]
++    ; CHECK-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[COPY]], [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ASHR1]], [[C1]]
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(s32) = G_XOR [[COPY]], [[AND1]]
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(sgt), [[XOR1]](s32), [[XOR]]
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[COPY]], [[COPY1]]
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 4194304
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[COPY1]], [[C2]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[COPY1]], [[C1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND2]](s32), [[C3]]
++    ; CHECK-NEXT: [[SELECT1:%[0-9]+]]:_(s32) = G_SELECT [[ICMP1]](s32), [[OR]], [[SELECT]]
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[COPY]], [[C2]]
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[COPY]], [[C1]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND3]](s32), [[C3]]
++    ; CHECK-NEXT: [[SELECT2:%[0-9]+]]:_(s32) = G_SELECT [[ICMP2]](s32), [[OR1]], [[SELECT1]]
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(s32) = COPY [[SELECT2]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[COPY2]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s32) = G_FMAXIMUM %0, %1
++    $r0 = COPY %2
++...
++---
++name:            fminimum_s16
++body:             |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: fminimum_s16
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C]](s32)
++    ; CHECK-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[COPY1]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[SHL1]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C2]]
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[SHL1]], [[AND]]
++    ; CHECK-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[SHL]], [[C1]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ASHR1]], [[C2]]
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(s32) = G_XOR [[SHL]], [[AND1]]
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(slt), [[XOR1]](s32), [[XOR]]
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[SHL]], [[SHL1]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 4194304
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[SHL1]], [[C3]]
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[SHL1]], [[C2]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND2]](s32), [[C4]]
++    ; CHECK-NEXT: [[SELECT1:%[0-9]+]]:_(s32) = G_SELECT [[ICMP1]](s32), [[OR]], [[SELECT]]
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[SHL]], [[C3]]
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[SHL]], [[C2]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND3]](s32), [[C4]]
++    ; CHECK-NEXT: [[SELECT2:%[0-9]+]]:_(s32) = G_SELECT [[ICMP2]](s32), [[OR1]], [[SELECT1]]
++    ; CHECK-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[SELECT2]], [[C]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[LSHR]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s16) = G_TRUNC %0
++    %3:_(s16) = G_TRUNC %1
++    %4:_(s16) = G_FMINIMUM %2, %3
++    %5:_(s32) = G_ANYEXT %4
++    $r0 = COPY %5
++...
++---
++name:            vecreduce_fmax_v8s32_nnan
++body:             |
++  bb.0:
++    liveins: $wl0
++    ; CHECK-LABEL: name: vecreduce_fmax_v8s32_nnan
++    ; CHECK: liveins: $wl0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl0
++    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[COPY]](<8 x s32>), [[COPY]](<8 x s32>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 32
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[CONCAT_VECTORS]], [[CONCAT_VECTORS]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT]](<16 x s32>), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT]], [[XOR]], [[INT]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(<16 x s32>) = G_XOR [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[CONCAT_VECTORS]](<16 x s32>), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[CONCAT_VECTORS]], [[XOR1]], [[INT1]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL1]](<16 x s32>), [[AIE_VSEL]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[CONCAT_VECTORS]], [[AIE_VSHIFT_RIGHT]], [[INT2]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL2]], [[AIE_VSEL2]], [[C4]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR2:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT1]](<16 x s32>), [[AIE_BROADCAST_VECTOR5]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT1]], [[XOR2]], [[INT3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR3:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL2]], [[AIE_BROADCAST_VECTOR6]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL2]](<16 x s32>), [[AIE_BROADCAST_VECTOR7]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL4:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL2]], [[XOR3]], [[INT4]](s32)
++    ; CHECK-NEXT: [[INT5:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL4]](<16 x s32>), [[AIE_VSEL3]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL5:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL2]], [[AIE_VSHIFT_RIGHT1]], [[INT5]](s32)
++    ; CHECK-NEXT: [[C5:%[0-9]+]]:_(s32) = G_CONSTANT i32 8
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL5]], [[AIE_VSEL5]], [[C5]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR4:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR8]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT6:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT2]](<16 x s32>), [[AIE_BROADCAST_VECTOR9]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL6:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT2]], [[XOR4]], [[INT6]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR10:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR5:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL5]], [[AIE_BROADCAST_VECTOR10]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR11:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT7:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL5]](<16 x s32>), [[AIE_BROADCAST_VECTOR11]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL7:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL5]], [[XOR5]], [[INT7]](s32)
++    ; CHECK-NEXT: [[INT8:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL7]](<16 x s32>), [[AIE_VSEL6]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL8:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL5]], [[AIE_VSHIFT_RIGHT2]], [[INT8]](s32)
++    ; CHECK-NEXT: [[C6:%[0-9]+]]:_(s32) = G_CONSTANT i32 4
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL8]], [[AIE_VSEL8]], [[C6]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR12:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR6:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR12]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR13:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT9:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT3]](<16 x s32>), [[AIE_BROADCAST_VECTOR13]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL9:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT3]], [[XOR6]], [[INT9]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR14:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR7:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL8]], [[AIE_BROADCAST_VECTOR14]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR15:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT10:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL8]](<16 x s32>), [[AIE_BROADCAST_VECTOR15]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL10:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL8]], [[XOR7]], [[INT10]](s32)
++    ; CHECK-NEXT: [[INT11:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL10]](<16 x s32>), [[AIE_VSEL9]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL11:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL8]], [[AIE_VSHIFT_RIGHT3]], [[INT11]](s32)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[AIE_VSEL11]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[AIE_SEXT_EXTRACT_VECTOR_ELT]](s32)
++    %0:_(<8 x s32>) = COPY $wl0
++    %1:_(s32) = nnan G_VECREDUCE_FMAX %0
++    $r0 = COPY %1
++...
++---
++name:            vecreduce_fmin_v8s32
++body:             |
++  bb.0:
++    liveins: $wl0
++    ; CHECK-LABEL: name: vecreduce_fmin_v8s32
++    ; CHECK: liveins: $wl0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl0
++    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[COPY]](<8 x s32>), [[COPY]](<8 x s32>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 32
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[CONCAT_VECTORS]], [[CONCAT_VECTORS]], [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT]](<16 x s32>), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT]], [[XOR]], [[INT]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(<16 x s32>) = G_XOR [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[CONCAT_VECTORS]](<16 x s32>), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[CONCAT_VECTORS]], [[XOR1]], [[INT1]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL1]](<16 x s32>), [[AIE_VSEL]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT]], [[CONCAT_VECTORS]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR5]](<16 x s32>), [[AND]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR6]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR7]](<16 x s32>), [[AND1]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL2]], [[CONCAT_VECTORS]], [[INT4]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL4:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL3]], [[AIE_VSHIFT_RIGHT]], [[INT3]](s32)
++    ; CHECK-NEXT: [[C5:%[0-9]+]]:_(s32) = G_CONSTANT i32 4194304
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR8]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR10:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR10]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND2]], [[AIE_BROADCAST_VECTOR9]]
++    ; CHECK-NEXT: [[INT5:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR11:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR11]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR12:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT6:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR12]](<16 x s32>), [[AND3]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[INT6]], [[INT5]]
++    ; CHECK-NEXT: [[AIE_VSEL5:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL4]], [[OR]], [[AND4]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR13:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(<16 x s32>) = G_OR [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR13]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR14:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR15:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR15]]
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND5]], [[AIE_BROADCAST_VECTOR14]]
++    ; CHECK-NEXT: [[INT7:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB1]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR16:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR16]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR17:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT8:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR17]](<16 x s32>), [[AND6]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AND7:%[0-9]+]]:_(s32) = G_AND [[INT8]], [[INT7]]
++    ; CHECK-NEXT: [[AIE_VSEL6:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL5]], [[OR1]], [[AND7]](s32)
++    ; CHECK-NEXT: [[C6:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL6]], [[AIE_VSEL6]], [[C6]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR18:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR2:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR18]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR19:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT9:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT1]](<16 x s32>), [[AIE_BROADCAST_VECTOR19]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL7:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT1]], [[XOR2]], [[INT9]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR20:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR3:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL6]], [[AIE_BROADCAST_VECTOR20]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR21:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT10:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL6]](<16 x s32>), [[AIE_BROADCAST_VECTOR21]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL8:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL6]], [[XOR3]], [[INT10]](s32)
++    ; CHECK-NEXT: [[INT11:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL8]](<16 x s32>), [[AIE_VSEL7]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL9:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT1]], [[AIE_VSEL6]], [[INT11]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR22:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND8:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL6]], [[AIE_BROADCAST_VECTOR22]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR23:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT12:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR23]](<16 x s32>), [[AND8]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR24:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND9:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR24]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR25:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT13:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR25]](<16 x s32>), [[AND9]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL10:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL9]], [[AIE_VSEL6]], [[INT13]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL11:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL10]], [[AIE_VSHIFT_RIGHT1]], [[INT12]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR26:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[OR2:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR26]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR27:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR28:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[AND10:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR28]]
++    ; CHECK-NEXT: [[SUB2:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND10]], [[AIE_BROADCAST_VECTOR27]]
++    ; CHECK-NEXT: [[INT14:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB2]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR29:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND11:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR29]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR30:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT15:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR30]](<16 x s32>), [[AND11]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AND12:%[0-9]+]]:_(s32) = G_AND [[INT15]], [[INT14]]
++    ; CHECK-NEXT: [[AIE_VSEL12:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL11]], [[OR2]], [[AND12]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR31:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[OR3:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSEL6]], [[AIE_BROADCAST_VECTOR31]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR32:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR33:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[AND13:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL6]], [[AIE_BROADCAST_VECTOR33]]
++    ; CHECK-NEXT: [[SUB3:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND13]], [[AIE_BROADCAST_VECTOR32]]
++    ; CHECK-NEXT: [[INT16:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB3]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR34:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND14:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL6]], [[AIE_BROADCAST_VECTOR34]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR35:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT17:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR35]](<16 x s32>), [[AND14]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AND15:%[0-9]+]]:_(s32) = G_AND [[INT17]], [[INT16]]
++    ; CHECK-NEXT: [[AIE_VSEL13:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL12]], [[OR3]], [[AND15]](s32)
++    ; CHECK-NEXT: [[C7:%[0-9]+]]:_(s32) = G_CONSTANT i32 8
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL13]], [[AIE_VSEL13]], [[C7]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR36:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR4:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR36]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR37:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT18:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT2]](<16 x s32>), [[AIE_BROADCAST_VECTOR37]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL14:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT2]], [[XOR4]], [[INT18]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR38:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR5:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL13]], [[AIE_BROADCAST_VECTOR38]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR39:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT19:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL13]](<16 x s32>), [[AIE_BROADCAST_VECTOR39]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL15:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL13]], [[XOR5]], [[INT19]](s32)
++    ; CHECK-NEXT: [[INT20:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL15]](<16 x s32>), [[AIE_VSEL14]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL16:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT2]], [[AIE_VSEL13]], [[INT20]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR40:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND16:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL13]], [[AIE_BROADCAST_VECTOR40]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR41:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT21:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR41]](<16 x s32>), [[AND16]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR42:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND17:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR42]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR43:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT22:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR43]](<16 x s32>), [[AND17]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL17:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL16]], [[AIE_VSEL13]], [[INT22]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL18:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL17]], [[AIE_VSHIFT_RIGHT2]], [[INT21]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR44:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[OR4:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR44]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR45:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR46:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[AND18:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR46]]
++    ; CHECK-NEXT: [[SUB4:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND18]], [[AIE_BROADCAST_VECTOR45]]
++    ; CHECK-NEXT: [[INT23:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB4]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR47:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND19:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR47]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR48:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT24:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR48]](<16 x s32>), [[AND19]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AND20:%[0-9]+]]:_(s32) = G_AND [[INT24]], [[INT23]]
++    ; CHECK-NEXT: [[AIE_VSEL19:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL18]], [[OR4]], [[AND20]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR49:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[OR5:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSEL13]], [[AIE_BROADCAST_VECTOR49]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR50:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR51:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[AND21:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL13]], [[AIE_BROADCAST_VECTOR51]]
++    ; CHECK-NEXT: [[SUB5:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND21]], [[AIE_BROADCAST_VECTOR50]]
++    ; CHECK-NEXT: [[INT25:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB5]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR52:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND22:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL13]], [[AIE_BROADCAST_VECTOR52]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR53:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT26:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR53]](<16 x s32>), [[AND22]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AND23:%[0-9]+]]:_(s32) = G_AND [[INT26]], [[INT25]]
++    ; CHECK-NEXT: [[AIE_VSEL20:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL19]], [[OR5]], [[AND23]](s32)
++    ; CHECK-NEXT: [[C8:%[0-9]+]]:_(s32) = G_CONSTANT i32 4
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL20]], [[AIE_VSEL20]], [[C8]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR54:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR6:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR54]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR55:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT27:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT3]](<16 x s32>), [[AIE_BROADCAST_VECTOR55]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL21:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT3]], [[XOR6]], [[INT27]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR56:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[XOR7:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL20]], [[AIE_BROADCAST_VECTOR56]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR57:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT28:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL20]](<16 x s32>), [[AIE_BROADCAST_VECTOR57]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL22:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL20]], [[XOR7]], [[INT28]](s32)
++    ; CHECK-NEXT: [[INT29:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL22]](<16 x s32>), [[AIE_VSEL21]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL23:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT3]], [[AIE_VSEL20]], [[INT29]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR58:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND24:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL20]], [[AIE_BROADCAST_VECTOR58]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR59:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT30:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR59]](<16 x s32>), [[AND24]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR60:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND25:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR60]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR61:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT31:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR61]](<16 x s32>), [[AND25]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL24:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL23]], [[AIE_VSEL20]], [[INT31]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL25:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL24]], [[AIE_VSHIFT_RIGHT3]], [[INT30]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR62:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[OR6:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR62]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR63:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR64:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[AND26:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR64]]
++    ; CHECK-NEXT: [[SUB6:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND26]], [[AIE_BROADCAST_VECTOR63]]
++    ; CHECK-NEXT: [[INT32:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB6]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR65:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND27:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR65]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR66:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT33:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR66]](<16 x s32>), [[AND27]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AND28:%[0-9]+]]:_(s32) = G_AND [[INT33]], [[INT32]]
++    ; CHECK-NEXT: [[AIE_VSEL26:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL25]], [[OR6]], [[AND28]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR67:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[OR7:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSEL20]], [[AIE_BROADCAST_VECTOR67]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR68:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR69:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C5]](s32)
++    ; CHECK-NEXT: [[AND29:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL20]], [[AIE_BROADCAST_VECTOR69]]
++    ; CHECK-NEXT: [[SUB7:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND29]], [[AIE_BROADCAST_VECTOR68]]
++    ; CHECK-NEXT: [[INT34:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB7]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR70:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND30:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL20]], [[AIE_BROADCAST_VECTOR70]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR71:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT35:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR71]](<16 x s32>), [[AND30]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AND31:%[0-9]+]]:_(s32) = G_AND [[INT35]], [[INT34]]
++    ; CHECK-NEXT: [[AIE_VSEL27:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL26]], [[OR7]], [[AND31]](s32)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[AIE_VSEL27]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[AIE_SEXT_EXTRACT_VECTOR_ELT]](s32)
++    %0:_(<8 x s32>) = COPY $wl0
++    %1:_(s32) = G_VECREDUCE_FMIN %0
++    $r0 = COPY %1
++...
++---
++name:            vecreduce_fminimum_v32s32
++body:             |
++  bb.0:
++    liveins: $y2
++    ; CHECK-LABEL: name: vecreduce_fminimum_v32s32
++    ; CHECK: liveins: $y2
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<32 x s32>) = COPY $y2
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(<16 x s32>), [[UV1:%[0-9]+]]:_(<16 x s32>) = G_UNMERGE_VALUES [[COPY]](<32 x s32>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(<16 x s32>) = G_XOR [[UV1]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[UV1]](<16 x s32>), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[UV1]], [[XOR]], [[INT]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(<16 x s32>) = G_XOR [[UV]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[UV]](<16 x s32>), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[UV]], [[XOR1]], [[INT1]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL1]](<16 x s32>), [[AIE_VSEL]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[UV1]], [[UV]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR5]](<16 x s32>), [[AND]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV1]], [[AIE_BROADCAST_VECTOR6]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR7]](<16 x s32>), [[AND1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 4194304
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(<16 x s32>) = G_OR [[UV1]], [[AIE_BROADCAST_VECTOR8]]
++    ; CHECK-NEXT: [[AIE_VSEL3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL2]], [[OR]], [[INT4]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(<16 x s32>) = G_OR [[UV]], [[AIE_BROADCAST_VECTOR9]]
++    ; CHECK-NEXT: [[AIE_VSEL4:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL3]], [[OR1]], [[INT3]](s32)
++    ; CHECK-NEXT: [[C5:%[0-9]+]]:_(s32) = G_CONSTANT i32 32
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL4]], [[AIE_VSEL4]], [[C5]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR10:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR2:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR10]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR11:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT5:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT]](<16 x s32>), [[AIE_BROADCAST_VECTOR11]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL5:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT]], [[XOR2]], [[INT5]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR12:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR3:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL4]], [[AIE_BROADCAST_VECTOR12]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR13:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT6:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL4]](<16 x s32>), [[AIE_BROADCAST_VECTOR13]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL6:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL4]], [[XOR3]], [[INT6]](s32)
++    ; CHECK-NEXT: [[INT7:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL6]](<16 x s32>), [[AIE_VSEL5]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL7:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT]], [[AIE_VSEL4]], [[INT7]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR14:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL4]], [[AIE_BROADCAST_VECTOR14]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR15:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT8:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR15]](<16 x s32>), [[AND2]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR16:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR16]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR17:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT9:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR17]](<16 x s32>), [[AND3]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR18:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR2:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR18]]
++    ; CHECK-NEXT: [[AIE_VSEL8:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL7]], [[OR2]], [[INT9]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR19:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR3:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSEL4]], [[AIE_BROADCAST_VECTOR19]]
++    ; CHECK-NEXT: [[AIE_VSEL9:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL8]], [[OR3]], [[INT8]](s32)
++    ; CHECK-NEXT: [[C6:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL9]], [[AIE_VSEL9]], [[C6]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR20:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR4:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR20]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR21:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT10:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT1]](<16 x s32>), [[AIE_BROADCAST_VECTOR21]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL10:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT1]], [[XOR4]], [[INT10]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR22:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR5:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL9]], [[AIE_BROADCAST_VECTOR22]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR23:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT11:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL9]](<16 x s32>), [[AIE_BROADCAST_VECTOR23]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL11:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL9]], [[XOR5]], [[INT11]](s32)
++    ; CHECK-NEXT: [[INT12:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL11]](<16 x s32>), [[AIE_VSEL10]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL12:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT1]], [[AIE_VSEL9]], [[INT12]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR24:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL9]], [[AIE_BROADCAST_VECTOR24]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR25:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT13:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR25]](<16 x s32>), [[AND4]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR26:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR26]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR27:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT14:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR27]](<16 x s32>), [[AND5]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR28:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR4:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR28]]
++    ; CHECK-NEXT: [[AIE_VSEL13:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL12]], [[OR4]], [[INT14]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR29:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR5:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSEL9]], [[AIE_BROADCAST_VECTOR29]]
++    ; CHECK-NEXT: [[AIE_VSEL14:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL13]], [[OR5]], [[INT13]](s32)
++    ; CHECK-NEXT: [[C7:%[0-9]+]]:_(s32) = G_CONSTANT i32 8
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL14]], [[AIE_VSEL14]], [[C7]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR30:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR6:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR30]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR31:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT15:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT2]](<16 x s32>), [[AIE_BROADCAST_VECTOR31]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL15:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT2]], [[XOR6]], [[INT15]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR32:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR7:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL14]], [[AIE_BROADCAST_VECTOR32]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR33:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT16:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL14]](<16 x s32>), [[AIE_BROADCAST_VECTOR33]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL16:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL14]], [[XOR7]], [[INT16]](s32)
++    ; CHECK-NEXT: [[INT17:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL16]](<16 x s32>), [[AIE_VSEL15]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL17:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT2]], [[AIE_VSEL14]], [[INT17]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR34:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL14]], [[AIE_BROADCAST_VECTOR34]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR35:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT18:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR35]](<16 x s32>), [[AND6]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR36:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND7:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR36]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR37:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT19:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR37]](<16 x s32>), [[AND7]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR38:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR6:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR38]]
++    ; CHECK-NEXT: [[AIE_VSEL18:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL17]], [[OR6]], [[INT19]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR39:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR7:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSEL14]], [[AIE_BROADCAST_VECTOR39]]
++    ; CHECK-NEXT: [[AIE_VSEL19:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL18]], [[OR7]], [[INT18]](s32)
++    ; CHECK-NEXT: [[C8:%[0-9]+]]:_(s32) = G_CONSTANT i32 4
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL19]], [[AIE_VSEL19]], [[C8]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR40:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR8:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR40]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR41:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT20:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSHIFT_RIGHT3]](<16 x s32>), [[AIE_BROADCAST_VECTOR41]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL20:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT3]], [[XOR8]], [[INT20]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR42:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR9:%[0-9]+]]:_(<16 x s32>) = G_XOR [[AIE_VSEL19]], [[AIE_BROADCAST_VECTOR42]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR43:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT21:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL19]](<16 x s32>), [[AIE_BROADCAST_VECTOR43]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL21:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL19]], [[XOR9]], [[INT21]](s32)
++    ; CHECK-NEXT: [[INT22:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL21]](<16 x s32>), [[AIE_VSEL20]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL22:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSHIFT_RIGHT3]], [[AIE_VSEL19]], [[INT22]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR44:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND8:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSEL19]], [[AIE_BROADCAST_VECTOR44]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR45:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT23:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR45]](<16 x s32>), [[AND8]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR46:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND9:%[0-9]+]]:_(<16 x s32>) = G_AND [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR46]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR47:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT24:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR47]](<16 x s32>), [[AND9]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR48:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR8:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR48]]
++    ; CHECK-NEXT: [[AIE_VSEL23:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL22]], [[OR8]], [[INT24]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR49:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR9:%[0-9]+]]:_(<16 x s32>) = G_OR [[AIE_VSEL19]], [[AIE_BROADCAST_VECTOR49]]
++    ; CHECK-NEXT: [[AIE_VSEL24:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL23]], [[OR9]], [[INT23]](s32)
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[AIE_VSEL24]](<16 x s32>), [[C1]](s32)
++    ; CHECK-NEXT: $r0 = COPY [[AIE_SEXT_EXTRACT_VECTOR_ELT]](s32)
++    %0:_(<32 x s32>) = COPY $y2
++    %1:_(s32) = G_VECREDUCE_FMINIMUM %0
++    $r0 = COPY %1
++...
++---
++name:            vecreduce_fmaximum_v32s16
++body:             |
++  bb.0:
++    liveins: $x0
++    ; CHECK-LABEL: name: vecreduce_fmaximum_v32s16
++    ; CHECK: liveins: $x0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<32 x s16>) = COPY $x0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 32
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSHIFT_RIGHT [[COPY]], [[COPY]], [[C]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>), [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vmax.ltbf16), [[COPY]](<32 x s16>), [[AIE_VSHIFT_RIGHT]](<32 x s16>)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 32767
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<32 x s16>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 32640
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR1]](<32 x s16>), [[AND]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR3]](<32 x s16>), [[AND1]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 64
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSHIFT_RIGHT]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[INT]], [[OR]], [[INT3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(<32 x s16>) = G_OR [[COPY]], [[AIE_BROADCAST_VECTOR5]]
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[AIE_VSEL]], [[OR1]], [[INT2]](s32)
++    ; CHECK-NEXT: [[C5:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL1]], [[AIE_VSEL1]], [[C5]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(<32 x s16>), [[INT5:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vmax.ltbf16), [[AIE_VSEL1]](<32 x s16>), [[AIE_VSHIFT_RIGHT1]](<32 x s16>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSEL1]], [[AIE_BROADCAST_VECTOR6]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT6:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR7]](<32 x s16>), [[AND2]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR8]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT7:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR9]](<32 x s16>), [[AND3]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR10:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR2:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSHIFT_RIGHT1]], [[AIE_BROADCAST_VECTOR10]]
++    ; CHECK-NEXT: [[AIE_VSEL2:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[INT4]], [[OR2]], [[INT7]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR11:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR3:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSEL1]], [[AIE_BROADCAST_VECTOR11]]
++    ; CHECK-NEXT: [[AIE_VSEL3:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[AIE_VSEL2]], [[OR3]], [[INT6]](s32)
++    ; CHECK-NEXT: [[C6:%[0-9]+]]:_(s32) = G_CONSTANT i32 8
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT2:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL3]], [[AIE_VSEL3]], [[C6]](s32)
++    ; CHECK-NEXT: [[INT8:%[0-9]+]]:_(<32 x s16>), [[INT9:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vmax.ltbf16), [[AIE_VSEL3]](<32 x s16>), [[AIE_VSHIFT_RIGHT2]](<32 x s16>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR12:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSEL3]], [[AIE_BROADCAST_VECTOR12]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR13:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT10:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR13]](<32 x s16>), [[AND4]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR14:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR14]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR15:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT11:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR15]](<32 x s16>), [[AND5]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR16:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR4:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSHIFT_RIGHT2]], [[AIE_BROADCAST_VECTOR16]]
++    ; CHECK-NEXT: [[AIE_VSEL4:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[INT8]], [[OR4]], [[INT11]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR17:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR5:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSEL3]], [[AIE_BROADCAST_VECTOR17]]
++    ; CHECK-NEXT: [[AIE_VSEL5:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[AIE_VSEL4]], [[OR5]], [[INT10]](s32)
++    ; CHECK-NEXT: [[C7:%[0-9]+]]:_(s32) = G_CONSTANT i32 4
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT3:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL5]], [[AIE_VSEL5]], [[C7]](s32)
++    ; CHECK-NEXT: [[INT12:%[0-9]+]]:_(<32 x s16>), [[INT13:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vmax.ltbf16), [[AIE_VSEL5]](<32 x s16>), [[AIE_VSHIFT_RIGHT3]](<32 x s16>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR18:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSEL5]], [[AIE_BROADCAST_VECTOR18]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR19:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT14:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR19]](<32 x s16>), [[AND6]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR20:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND7:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR20]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR21:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT15:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR21]](<32 x s16>), [[AND7]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR22:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR6:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSHIFT_RIGHT3]], [[AIE_BROADCAST_VECTOR22]]
++    ; CHECK-NEXT: [[AIE_VSEL6:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[INT12]], [[OR6]], [[INT15]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR23:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR7:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSEL5]], [[AIE_BROADCAST_VECTOR23]]
++    ; CHECK-NEXT: [[AIE_VSEL7:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[AIE_VSEL6]], [[OR7]], [[INT14]](s32)
++    ; CHECK-NEXT: [[C8:%[0-9]+]]:_(s32) = G_CONSTANT i32 2
++    ; CHECK-NEXT: [[AIE_VSHIFT_RIGHT4:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSHIFT_RIGHT [[AIE_VSEL7]], [[AIE_VSEL7]], [[C8]](s32)
++    ; CHECK-NEXT: [[INT16:%[0-9]+]]:_(<32 x s16>), [[INT17:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vmax.ltbf16), [[AIE_VSEL7]](<32 x s16>), [[AIE_VSHIFT_RIGHT4]](<32 x s16>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR24:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND8:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSEL7]], [[AIE_BROADCAST_VECTOR24]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR25:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT18:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR25]](<32 x s16>), [[AND8]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR26:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND9:%[0-9]+]]:_(<32 x s16>) = G_AND [[AIE_VSHIFT_RIGHT4]], [[AIE_BROADCAST_VECTOR26]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR27:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT19:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR27]](<32 x s16>), [[AND9]](<32 x s16>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR28:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR8:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSHIFT_RIGHT4]], [[AIE_BROADCAST_VECTOR28]]
++    ; CHECK-NEXT: [[AIE_VSEL8:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[INT16]], [[OR8]], [[INT19]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR29:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR9:%[0-9]+]]:_(<32 x s16>) = G_OR [[AIE_VSEL7]], [[AIE_BROADCAST_VECTOR29]]
++    ; CHECK-NEXT: [[AIE_VSEL9:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[AIE_VSEL8]], [[OR9]], [[INT18]](s32)
++    ; CHECK-NEXT: [[C9:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_SEXT_EXTRACT_VECTOR_ELT:%[0-9]+]]:_(s32) = G_AIE_SEXT_EXTRACT_VECTOR_ELT [[AIE_VSEL9]](<32 x s16>), [[C9]](s32)
++    ; CHECK-NEXT: [[ASSERT_SEXT:%[0-9]+]]:_(s32) = G_ASSERT_SEXT [[AIE_SEXT_EXTRACT_VECTOR_ELT]], 16
++    ; CHECK-NEXT: $r0 = COPY [[ASSERT_SEXT]](s32)
++    %0:_(<32 x s16>) = COPY $x0
++    %1:_(s16) = G_VECREDUCE_FMAXIMUM %0
++    %2:_(s32) = G_ANYEXT %1
++    $r0 = COPY %2
++...
++---
++name:            fminnum_v16s32
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fminnum_v16s32
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s32>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s32>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(<16 x s32>) = G_XOR [[COPY1]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[COPY1]](<16 x s32>), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY1]], [[XOR]], [[INT]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(<16 x s32>) = G_XOR [[COPY]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[COPY]](<16 x s32>), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY]], [[XOR1]], [[INT1]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL1]](<16 x s32>), [[AIE_VSEL]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY1]], [[COPY]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR5]](<16 x s32>), [[AND]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR6]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR7]](<16 x s32>), [[AND1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL2]], [[COPY]], [[INT4]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL4:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL3]], [[COPY1]], [[INT3]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 4194304
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(<16 x s32>) = G_OR [[COPY1]], [[AIE_BROADCAST_VECTOR8]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR10:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR10]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND2]], [[AIE_BROADCAST_VECTOR9]]
++    ; CHECK-NEXT: [[INT5:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR11:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR11]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR12:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT6:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR12]](<16 x s32>), [[AND3]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[INT6]], [[INT5]]
++    ; CHECK-NEXT: [[AIE_VSEL5:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL4]], [[OR]], [[AND4]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR13:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(<16 x s32>) = G_OR [[COPY]], [[AIE_BROADCAST_VECTOR13]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR14:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR15:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR15]]
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND5]], [[AIE_BROADCAST_VECTOR14]]
++    ; CHECK-NEXT: [[INT7:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB1]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR16:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR16]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR17:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT8:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR17]](<16 x s32>), [[AND6]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AND7:%[0-9]+]]:_(s32) = G_AND [[INT8]], [[INT7]]
++    ; CHECK-NEXT: [[AIE_VSEL6:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL5]], [[OR1]], [[AND7]](s32)
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(<16 x s32>) = COPY [[AIE_VSEL6]](<16 x s32>)
++    ; CHECK-NEXT: $x0 = COPY [[COPY2]](<16 x s32>)
++    %0:_(<16 x s32>) = COPY $x0
++    %1:_(<16 x s32>) = COPY $x1
++    %2:_(<16 x s32>) = G_FMINNUM %0, %1
++    $x0 = COPY %2
++...
++---
++name:            fmaxnum_v16s32_nnan
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fmaxnum_v16s32_nnan
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s32>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s32>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(<16 x s32>) = G_XOR [[COPY1]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[COPY1]](<16 x s32>), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY1]], [[XOR]], [[INT]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(<16 x s32>) = G_XOR [[COPY]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[COPY]](<16 x s32>), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY]], [[XOR1]], [[INT1]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL1]](<16 x s32>), [[AIE_VSEL]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY]], [[COPY1]], [[INT2]](s32)
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(<16 x s32>) = COPY [[AIE_VSEL2]](<16 x s32>)
++    ; CHECK-NEXT: $x0 = COPY [[COPY2]](<16 x s32>)
++    %0:_(<16 x s32>) = COPY $x0
++    %1:_(<16 x s32>) = COPY $x1
++    %2:_(<16 x s32>) = nnan G_FMAXNUM %0, %1
++    $x0 = COPY %2
++...
++---
++name:            fmaxnum_v32s16_nnan
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fmaxnum_v32s16_nnan
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<32 x s16>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<32 x s16>) = COPY $x1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>), [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vmax.ltbf16), [[COPY]](<32 x s16>), [[COPY1]](<32 x s16>)
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(<32 x s16>) = COPY [[INT]](<32 x s16>)
++    ; CHECK-NEXT: $x0 = COPY [[COPY2]](<32 x s16>)
++    %0:_(<32 x s16>) = COPY $x0
++    %1:_(<32 x s16>) = COPY $x1
++    %2:_(<32 x s16>) = nnan G_FMAXNUM %0, %1
++    $x0 = COPY %2
++...
++---
++name:            fmaxnum_v8s32
++body:             |
++  bb.0:
++    liveins: $wl0, $wl1
++    ; CHECK-LABEL: name: fmaxnum_v8s32
++    ; CHECK: liveins: $wl0, $wl1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<8 x s32>) = COPY $wl0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<8 x s32>) = COPY $wl1
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<8 x s32>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[COPY1]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<16 x s32>) = G_CONCAT_VECTORS [[COPY]](<8 x s32>), [[DEF]](<8 x s32>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(<16 x s32>) = G_XOR [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[CONCAT_VECTORS]](<16 x s32>), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[CONCAT_VECTORS]], [[XOR]], [[INT]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(<16 x s32>) = G_XOR [[CONCAT_VECTORS1]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[CONCAT_VECTORS1]](<16 x s32>), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[CONCAT_VECTORS1]], [[XOR1]], [[INT1]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL1]](<16 x s32>), [[AIE_VSEL]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[CONCAT_VECTORS1]], [[CONCAT_VECTORS]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS1]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR5]](<16 x s32>), [[AND]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR6]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR7]](<16 x s32>), [[AND1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL2]], [[CONCAT_VECTORS1]], [[INT4]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL4:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL3]], [[CONCAT_VECTORS]], [[INT3]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 4194304
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(<16 x s32>) = G_OR [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR8]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR10:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR10]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND2]], [[AIE_BROADCAST_VECTOR9]]
++    ; CHECK-NEXT: [[INT5:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR11:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR11]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR12:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT6:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR12]](<16 x s32>), [[AND3]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[INT6]], [[INT5]]
++    ; CHECK-NEXT: [[AIE_VSEL5:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL4]], [[OR]], [[AND4]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR13:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(<16 x s32>) = G_OR [[CONCAT_VECTORS1]], [[AIE_BROADCAST_VECTOR13]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR14:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR15:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS1]], [[AIE_BROADCAST_VECTOR15]]
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AND5]], [[AIE_BROADCAST_VECTOR14]]
++    ; CHECK-NEXT: [[INT7:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB1]](<16 x s32>)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR16:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(<16 x s32>) = G_AND [[CONCAT_VECTORS1]], [[AIE_BROADCAST_VECTOR16]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR17:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT8:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR17]](<16 x s32>), [[AND6]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AND7:%[0-9]+]]:_(s32) = G_AND [[INT8]], [[INT7]]
++    ; CHECK-NEXT: [[AIE_VSEL6:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[AIE_VSEL5]], [[OR1]], [[AND7]](s32)
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(<8 x s32>), [[UV1:%[0-9]+]]:_(<8 x s32>) = G_UNMERGE_VALUES [[AIE_VSEL6]](<16 x s32>)
++    ; CHECK-NEXT: $wl0 = COPY [[UV]](<8 x s32>)
++    %0:_(<8 x s32>) = COPY $wl0
++    %1:_(<8 x s32>) = COPY $wl1
++    %2:_(<8 x s32>) = G_FMAXNUM %0, %1
++    $wl0 = COPY %2
++...
++---
++name:            fminimum_v16s16_nnan
++body:             |
++  bb.0:
++    liveins: $wl0, $wl1
++    ; CHECK-LABEL: name: fminimum_v16s16_nnan
++    ; CHECK: liveins: $wl0, $wl1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s16>) = COPY $wl0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s16>) = COPY $wl1
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<16 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<32 x s16>) = G_CONCAT_VECTORS [[COPY1]](<16 x s16>), [[DEF]](<16 x s16>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<32 x s16>) = G_CONCAT_VECTORS [[COPY]](<16 x s16>), [[DEF]](<16 x s16>)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>), [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vmin.gebf16), [[CONCAT_VECTORS1]](<32 x s16>), [[CONCAT_VECTORS]](<32 x s16>)
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(<16 x s16>), [[UV1:%[0-9]+]]:_(<16 x s16>) = G_UNMERGE_VALUES [[INT]](<32 x s16>)
++    ; CHECK-NEXT: $wl0 = COPY [[UV]](<16 x s16>)
++    %0:_(<16 x s16>) = COPY $wl0
++    %1:_(<16 x s16>) = COPY $wl1
++    %2:_(<16 x s16>) = nnan G_FMINIMUM %0, %1
++    $wl0 = COPY %2
++...
+diff --git a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-fcmp.mir b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-fcmp.mir
+new file mode 100644
+index 000000000000..5157491ab5b3
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/legalize-vector-fcmp.mir
+@@ -0,0 +1,425 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 5
++#
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++# RUN: llc -mtriple aie2p -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++
++# A vector G_FCMP is computed on the lanes' bit patterns with the integer
++# compares of the vector unit: the magnitude above that of infinity marks the
++# NaN lanes, and a key that is the negated magnitude for negative lanes orders
++# like the float, with -0.0 equal to +0.0.
++
++---
++name:            fcmp_olt_v16s32
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fcmp_olt_v16s32
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s32>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s32>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[AND]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[AND1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT1]], [[INT]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_BROADCAST_VECTOR5]], [[AND2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[COPY]](<16 x s32>), [[AIE_BROADCAST_VECTOR6]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY]], [[SUB]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR7]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_BROADCAST_VECTOR8]], [[AND3]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[COPY1]](<16 x s32>), [[AIE_BROADCAST_VECTOR9]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY1]], [[SUB1]], [[INT3]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_VSEL]](<16 x s32>), [[AIE_VSEL1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 65535
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[OR]], [[C4]]
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[INT4]], [[XOR]]
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s16) = G_TRUNC [[AND4]](s32)
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<16 x s1>) = G_BITCAST [[TRUNC]](s16)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s16) = G_BITCAST [[BITCAST]](<16 x s1>)
++    ; CHECK-NEXT: [[ANYEXT:%[0-9]+]]:_(s32) = G_ANYEXT [[BITCAST1]](s16)
++    ; CHECK-NEXT: $r0 = COPY [[ANYEXT]](s32)
++    %0:_(<16 x s32>) = COPY $x0
++    %1:_(<16 x s32>) = COPY $x1
++    %2:_(<16 x s1>) = G_FCMP floatpred(olt), %0, %1
++    %3:_(s16) = G_BITCAST %2
++    %4:_(s32) = G_ANYEXT %3
++    $r0 = COPY %4
++...
++---
++name:            fcmp_ueq_v16s32
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fcmp_ueq_v16s32
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s32>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s32>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[AND]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[AND1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT1]], [[INT]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_BROADCAST_VECTOR5]], [[AND2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[COPY]](<16 x s32>), [[AIE_BROADCAST_VECTOR6]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY]], [[SUB]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR7]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_BROADCAST_VECTOR8]], [[AND3]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[COPY1]](<16 x s32>), [[AIE_BROADCAST_VECTOR9]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[COPY1]], [[SUB1]], [[INT3]](s32)
++    ; CHECK-NEXT: [[SUB2:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_VSEL]], [[AIE_VSEL1]]
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB2]](<16 x s32>)
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[INT4]], [[OR]]
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s16) = G_TRUNC [[OR1]](s32)
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<16 x s1>) = G_BITCAST [[TRUNC]](s16)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s16) = G_BITCAST [[BITCAST]](<16 x s1>)
++    ; CHECK-NEXT: [[ANYEXT:%[0-9]+]]:_(s32) = G_ANYEXT [[BITCAST1]](s16)
++    ; CHECK-NEXT: $r0 = COPY [[ANYEXT]](s32)
++    %0:_(<16 x s32>) = COPY $x0
++    %1:_(<16 x s32>) = COPY $x1
++    %2:_(<16 x s1>) = G_FCMP floatpred(ueq), %0, %1
++    %3:_(s16) = G_BITCAST %2
++    %4:_(s32) = G_ANYEXT %3
++    $r0 = COPY %4
++...
++---
++name:            fcmp_ord_v16s32
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fcmp_ord_v16s32
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s32>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s32>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[AND]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[AND1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT1]], [[INT]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 65535
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[OR]], [[C3]]
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s16) = G_TRUNC [[XOR]](s32)
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<16 x s1>) = G_BITCAST [[TRUNC]](s16)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s16) = G_BITCAST [[BITCAST]](<16 x s1>)
++    ; CHECK-NEXT: [[ANYEXT:%[0-9]+]]:_(s32) = G_ANYEXT [[BITCAST1]](s16)
++    ; CHECK-NEXT: $r0 = COPY [[ANYEXT]](s32)
++    %0:_(<16 x s32>) = COPY $x0
++    %1:_(<16 x s32>) = COPY $x1
++    %2:_(<16 x s1>) = G_FCMP floatpred(ord), %0, %1
++    %3:_(s16) = G_BITCAST %2
++    %4:_(s32) = G_ANYEXT %3
++    $r0 = COPY %4
++...
++---
++name:            fcmp_uno_v16s32
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fcmp_uno_v16s32
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s32>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s32>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[AND]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[AND1]](<16 x s32>), [[C2]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT1]], [[INT]]
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s16) = G_TRUNC [[OR]](s32)
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<16 x s1>) = G_BITCAST [[TRUNC]](s16)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s16) = G_BITCAST [[BITCAST]](<16 x s1>)
++    ; CHECK-NEXT: [[ANYEXT:%[0-9]+]]:_(s32) = G_ANYEXT [[BITCAST1]](s16)
++    ; CHECK-NEXT: $r0 = COPY [[ANYEXT]](s32)
++    %0:_(<16 x s32>) = COPY $x0
++    %1:_(<16 x s32>) = COPY $x1
++    %2:_(<16 x s1>) = G_FCMP floatpred(uno), %0, %1
++    %3:_(s16) = G_BITCAST %2
++    %4:_(s32) = G_ANYEXT %3
++    $r0 = COPY %4
++...
++---
++name:            fcmp_true_v16s32
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fcmp_true_v16s32
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s32>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s32>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 65535
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s16) = G_TRUNC [[C]](s32)
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<16 x s1>) = G_BITCAST [[TRUNC]](s16)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s16) = G_BITCAST [[BITCAST]](<16 x s1>)
++    ; CHECK-NEXT: [[ANYEXT:%[0-9]+]]:_(s32) = G_ANYEXT [[BITCAST1]](s16)
++    ; CHECK-NEXT: $r0 = COPY [[ANYEXT]](s32)
++    %0:_(<16 x s32>) = COPY $x0
++    %1:_(<16 x s32>) = COPY $x1
++    %2:_(<16 x s1>) = G_FCMP floatpred(true), %0, %1
++    %3:_(s16) = G_BITCAST %2
++    %4:_(s32) = G_ANYEXT %3
++    $r0 = COPY %4
++...
++---
++name:            fcmp_false_v16s32
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fcmp_false_v16s32
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s32>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s32>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s16) = G_TRUNC [[C]](s32)
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<16 x s1>) = G_BITCAST [[TRUNC]](s16)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s16) = G_BITCAST [[BITCAST]](<16 x s1>)
++    ; CHECK-NEXT: [[ANYEXT:%[0-9]+]]:_(s32) = G_ANYEXT [[BITCAST1]](s16)
++    ; CHECK-NEXT: $r0 = COPY [[ANYEXT]](s32)
++    %0:_(<16 x s32>) = COPY $x0
++    %1:_(<16 x s32>) = COPY $x1
++    %2:_(<16 x s1>) = G_FCMP floatpred(false), %0, %1
++    %3:_(s16) = G_BITCAST %2
++    %4:_(s32) = G_ANYEXT %3
++    $r0 = COPY %4
++...
++---
++name:            fcmp_oge_v32s16
++body:             |
++  bb.0:
++    liveins: $x0, $x1
++    ; CHECK-LABEL: name: fcmp_oge_v32s16
++    ; CHECK: liveins: $x0, $x1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<32 x s16>) = COPY $x0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<32 x s16>) = COPY $x1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 32767
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<32 x s16>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 32640
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR1]](<32 x s16>), [[AND]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<32 x s16>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR3]](<32 x s16>), [[AND1]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT1]], [[INT]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<32 x s16>) = G_AND [[COPY]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(<32 x s16>) = G_SUB [[AIE_BROADCAST_VECTOR5]], [[AND2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[COPY]](<32 x s16>), [[AIE_BROADCAST_VECTOR6]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[COPY]], [[SUB]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<32 x s16>) = G_AND [[COPY1]], [[AIE_BROADCAST_VECTOR7]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(<32 x s16>) = G_SUB [[AIE_BROADCAST_VECTOR8]], [[AND3]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[COPY1]](<32 x s16>), [[AIE_BROADCAST_VECTOR9]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[COPY1]], [[SUB1]], [[INT3]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vge16), [[AIE_VSEL]](<32 x s16>), [[AIE_VSEL1]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 -1
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[OR]], [[C4]]
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[INT4]], [[XOR]]
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<32 x s1>) = G_BITCAST [[AND4]](s32)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s32) = G_BITCAST [[BITCAST]](<32 x s1>)
++    ; CHECK-NEXT: $r0 = COPY [[BITCAST1]](s32)
++    %0:_(<32 x s16>) = COPY $x0
++    %1:_(<32 x s16>) = COPY $x1
++    %2:_(<32 x s1>) = G_FCMP floatpred(oge), %0, %1
++    %3:_(s32) = G_BITCAST %2
++    $r0 = COPY %3
++...
++---
++name:            fcmp_une_v32s32
++body:             |
++  bb.0:
++    liveins: $y2, $y3
++    ; CHECK-LABEL: name: fcmp_une_v32s32
++    ; CHECK: liveins: $y2, $y3
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<32 x s32>) = COPY $y2
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<32 x s32>) = COPY $y3
++    ; CHECK-NEXT: [[UV:%[0-9]+]]:_(<16 x s32>), [[UV1:%[0-9]+]]:_(<16 x s32>) = G_UNMERGE_VALUES [[COPY]](<32 x s32>)
++    ; CHECK-NEXT: [[UV2:%[0-9]+]]:_(<16 x s32>), [[UV3:%[0-9]+]]:_(<16 x s32>) = G_UNMERGE_VALUES [[COPY1]](<32 x s32>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 65535
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV2]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 2139095040
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR1]](<16 x s32>), [[AND]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR3]](<16 x s32>), [[AND1]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT1]], [[INT]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_BROADCAST_VECTOR5]], [[AND2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[UV]](<16 x s32>), [[AIE_BROADCAST_VECTOR6]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[UV]], [[SUB]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV2]], [[AIE_BROADCAST_VECTOR7]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_BROADCAST_VECTOR8]], [[AND3]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[UV2]](<16 x s32>), [[AIE_BROADCAST_VECTOR9]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[UV2]], [[SUB1]], [[INT3]](s32)
++    ; CHECK-NEXT: [[SUB2:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_VSEL]], [[AIE_VSEL1]]
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB2]](<16 x s32>)
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[INT4]], [[C]]
++    ; CHECK-NEXT: [[OR1:%[0-9]+]]:_(s32) = G_OR [[XOR]], [[OR]]
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[OR1]], [[C]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR10:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND5:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV3]], [[AIE_BROADCAST_VECTOR10]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR11:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT5:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR11]](<16 x s32>), [[AND5]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR12:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND6:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV1]], [[AIE_BROADCAST_VECTOR12]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR13:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C2]](s32)
++    ; CHECK-NEXT: [[INT6:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[AIE_BROADCAST_VECTOR13]](<16 x s32>), [[AND6]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[OR2:%[0-9]+]]:_(s32) = G_OR [[INT6]], [[INT5]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR14:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND7:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV1]], [[AIE_BROADCAST_VECTOR14]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR15:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[SUB3:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_BROADCAST_VECTOR15]], [[AND7]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR16:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT7:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[UV1]](<16 x s32>), [[AIE_BROADCAST_VECTOR16]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL2:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[UV1]], [[SUB3]], [[INT7]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR17:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[AND8:%[0-9]+]]:_(<16 x s32>) = G_AND [[UV3]], [[AIE_BROADCAST_VECTOR17]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR18:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[SUB4:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_BROADCAST_VECTOR18]], [[AND8]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR19:%[0-9]+]]:_(<16 x s32>) = G_AIE_BROADCAST_VECTOR [[C4]](s32)
++    ; CHECK-NEXT: [[INT8:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt32), [[UV3]](<16 x s32>), [[AIE_BROADCAST_VECTOR19]](<16 x s32>), [[C3]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL3:%[0-9]+]]:_(<16 x s32>) = G_AIE_VSEL [[UV3]], [[SUB4]], [[INT8]](s32)
++    ; CHECK-NEXT: [[SUB5:%[0-9]+]]:_(<16 x s32>) = G_SUB [[AIE_VSEL2]], [[AIE_VSEL3]]
++    ; CHECK-NEXT: [[INT9:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.veqz32), [[SUB5]](<16 x s32>)
++    ; CHECK-NEXT: [[XOR1:%[0-9]+]]:_(s32) = G_XOR [[INT9]], [[C]]
++    ; CHECK-NEXT: [[OR3:%[0-9]+]]:_(s32) = G_OR [[XOR1]], [[OR2]]
++    ; CHECK-NEXT: [[C5:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[OR3]], [[C5]](s32)
++    ; CHECK-NEXT: [[OR4:%[0-9]+]]:_(s32) = G_OR [[AND4]], [[SHL]]
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<32 x s1>) = G_BITCAST [[OR4]](s32)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s32) = G_BITCAST [[BITCAST]](<32 x s1>)
++    ; CHECK-NEXT: $r0 = COPY [[BITCAST1]](s32)
++    %0:_(<32 x s32>) = COPY $y2
++    %1:_(<32 x s32>) = COPY $y3
++    %2:_(<32 x s1>) = G_FCMP floatpred(une), %0, %1
++    %3:_(s32) = G_BITCAST %2
++    $r0 = COPY %3
++...
++---
++name:            fcmp_olt_v16s16
++body:             |
++  bb.0:
++    liveins: $wl0, $wl1
++    ; CHECK-LABEL: name: fcmp_olt_v16s16
++    ; CHECK: liveins: $wl0, $wl1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(<16 x s16>) = COPY $wl0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(<16 x s16>) = COPY $wl1
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<16 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[CONCAT_VECTORS:%[0-9]+]]:_(<32 x s16>) = G_CONCAT_VECTORS [[COPY1]](<16 x s16>), [[DEF]](<16 x s16>)
++    ; CHECK-NEXT: [[CONCAT_VECTORS1:%[0-9]+]]:_(<32 x s16>) = G_CONCAT_VECTORS [[COPY]](<16 x s16>), [[DEF]](<16 x s16>)
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 32767
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(<32 x s16>) = G_AND [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 32640
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR1:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR1]](<32 x s16>), [[AND]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR2:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(<32 x s16>) = G_AND [[CONCAT_VECTORS1]], [[AIE_BROADCAST_VECTOR2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR3:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_BROADCAST_VECTOR3]](<32 x s16>), [[AND1]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT1]], [[INT]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR4:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(<32 x s16>) = G_AND [[CONCAT_VECTORS1]], [[AIE_BROADCAST_VECTOR4]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR5:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(<32 x s16>) = G_SUB [[AIE_BROADCAST_VECTOR5]], [[AND2]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR6:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT2:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[CONCAT_VECTORS1]](<32 x s16>), [[AIE_BROADCAST_VECTOR6]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[CONCAT_VECTORS1]], [[SUB]], [[INT2]](s32)
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR7:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C]](s32)
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(<32 x s16>) = G_AND [[CONCAT_VECTORS]], [[AIE_BROADCAST_VECTOR7]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR8:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(<32 x s16>) = G_SUB [[AIE_BROADCAST_VECTOR8]], [[AND3]]
++    ; CHECK-NEXT: [[AIE_BROADCAST_VECTOR9:%[0-9]+]]:_(<32 x s16>) = G_AIE_BROADCAST_VECTOR [[C3]](s32)
++    ; CHECK-NEXT: [[INT3:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[CONCAT_VECTORS]](<32 x s16>), [[AIE_BROADCAST_VECTOR9]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[AIE_VSEL1:%[0-9]+]]:_(<32 x s16>) = G_AIE_VSEL [[CONCAT_VECTORS]], [[SUB1]], [[INT3]](s32)
++    ; CHECK-NEXT: [[INT4:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie2p.vlt16), [[AIE_VSEL]](<32 x s16>), [[AIE_VSEL1]](<32 x s16>), [[C2]](s32)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 -1
++    ; CHECK-NEXT: [[XOR:%[0-9]+]]:_(s32) = G_XOR [[OR]], [[C4]]
++    ; CHECK-NEXT: [[AND4:%[0-9]+]]:_(s32) = G_AND [[INT4]], [[XOR]]
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s16) = G_TRUNC [[AND4]](s32)
++    ; CHECK-NEXT: [[BITCAST:%[0-9]+]]:_(<16 x s1>) = G_BITCAST [[TRUNC]](s16)
++    ; CHECK-NEXT: [[BITCAST1:%[0-9]+]]:_(s16) = G_BITCAST [[BITCAST]](<16 x s1>)
++    ; CHECK-NEXT: [[ANYEXT:%[0-9]+]]:_(s32) = G_ANYEXT [[BITCAST1]](s16)
++    ; CHECK-NEXT: $r0 = COPY [[ANYEXT]](s32)
++    %0:_(<16 x s16>) = COPY $wl0
++    %1:_(<16 x s16>) = COPY $wl1
++    %2:_(<16 x s1>) = G_FCMP floatpred(olt), %0, %1
++    %3:_(s16) = G_BITCAST %2
++    %4:_(s32) = G_ANYEXT %3
++    $r0 = COPY %4
++...
+diff --git a/llvm/test/CodeGen/AIE/aie2p/fminmax.ll b/llvm/test/CodeGen/AIE/aie2p/fminmax.ll
+new file mode 100644
+index 000000000000..6a8478ace2fd
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/fminmax.ll
+@@ -0,0 +1,121 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 5
++;
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++; RUN: llc -O2 -mtriple=aie2p -verify-machineinstrs -o - < %s | FileCheck %s
++
++; Float minimum and maximum are computed on the bit pattern, with integer
++; instructions only. They failed to legalize before.
++
++define float @maxnum_f32(float %a, float %b) {
++; CHECK-LABEL: maxnum_f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    movxm r4, #2147483647
++; CHECK-NEXT:    mova r0, #-31; movxm r5, #4194304
++; CHECK-NEXT:    ashl r3, r2, r0
++; CHECK-NEXT:    ashl r0, r1, r0
++; CHECK-NEXT:    and r6, r2, r5
++; CHECK-NEXT:    and r7, r2, r4
++; CHECK-NEXT:    and r3, r3, r4
++; CHECK-NEXT:    and r0, r0, r4
++; CHECK-NEXT:    eqz r6, r6
++; CHECK-NEXT:    and r4, r1, r4
++; CHECK-NEXT:    xor r3, r2, r3
++; CHECK-NEXT:    xor r0, r1, r0
++; CHECK-NEXT:    lt r27, r3, r0
++; CHECK-NEXT:    movxm r3, #2139095040
++; CHECK-NEXT:    sel.nez r0, r1, r2, r27
++; CHECK-NEXT:    ltu r27, r3, r7
++; CHECK-NEXT:    and r6, r27, r6
++; CHECK-NEXT:    sel.nez r0, r1, r0, r27
++; CHECK-NEXT:    ltu r27, r3, r4
++; CHECK-NEXT:    sel.nez r0, r2, r0, r27
++; CHECK-NEXT:    or r2, r2, r5
++; CHECK-NEXT:    or r3, r27, r27; mov r27, r6
++; CHECK-NEXT:    sel.nez r0, r2, r0, r27
++; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    or r2, r1, r5 // Delay Slot 5
++; CHECK-NEXT:    and r1, r1, r5 // Delay Slot 4
++; CHECK-NEXT:    eqz r1, r1 // Delay Slot 3
++; CHECK-NEXT:    and r27, r3, r1 // Delay Slot 2
++; CHECK-NEXT:    sel.nez r0, r2, r0, r27 // Delay Slot 1
++  %r = call float @llvm.maxnum.f32(float %a, float %b)
++  ret float %r
++}
++
++define float @minnum_nnan_f32(float %a, float %b) {
++; CHECK-LABEL: minnum_nnan_f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mova r0, #-31; nopb ; movxm r4, #2147483647
++; CHECK-NEXT:    ashl r3, r2, r0
++; CHECK-NEXT:    ashl r0, r1, r0
++; CHECK-NEXT:    and r3, r3, r4
++; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    and r0, r0, r4 // Delay Slot 5
++; CHECK-NEXT:    xor r3, r2, r3 // Delay Slot 4
++; CHECK-NEXT:    xor r0, r1, r0 // Delay Slot 3
++; CHECK-NEXT:    lt r27, r0, r3 // Delay Slot 2
++; CHECK-NEXT:    sel.nez r0, r1, r2, r27 // Delay Slot 1
++  %r = call nnan float @llvm.minnum.f32(float %a, float %b)
++  ret float %r
++}
++
++define float @maximum_f32(float %a, float %b) {
++; CHECK-LABEL: maximum_f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; movxm r4, #2147483647
++; CHECK-NEXT:    mova r0, #-31; movxm r6, #2139095040
++; CHECK-NEXT:    ashl r3, r2, r0
++; CHECK-NEXT:    ashl r0, r1, r0
++; CHECK-NEXT:    and r3, r3, r4
++; CHECK-NEXT:    and r0, r0, r4
++; CHECK-NEXT:    xor r3, r2, r3
++; CHECK-NEXT:    xor r0, r1, r0
++; CHECK-NEXT:    lt r27, r3, r0
++; CHECK-NEXT:    movxm r3, #4194304
++; CHECK-NEXT:    or r5, r2, r3
++; CHECK-NEXT:    sel.nez r0, r1, r2, r27
++; CHECK-NEXT:    and r2, r2, r4
++; CHECK-NEXT:    ltu r27, r6, r2
++; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    or r2, r1, r3 // Delay Slot 5
++; CHECK-NEXT:    and r1, r1, r4 // Delay Slot 4
++; CHECK-NEXT:    sel.nez r0, r5, r0, r27 // Delay Slot 3
++; CHECK-NEXT:    ltu r27, r6, r1 // Delay Slot 2
++; CHECK-NEXT:    sel.nez r0, r2, r0, r27 // Delay Slot 1
++  %r = call float @llvm.maximum.f32(float %a, float %b)
++  ret float %r
++}
++
++define bfloat @minimum_bf16(bfloat %a, bfloat %b) {
++; CHECK-LABEL: minimum_bf16:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; movxm r4, #2147483647
++; CHECK-NEXT:    mova r0, #16; movxm r6, #2139095040
++; CHECK-NEXT:    lshl r1, r1, r0
++; CHECK-NEXT:    mova r2, #-31; lshl r0, r2, r0
++; CHECK-NEXT:    ashl r3, r0, r2
++; CHECK-NEXT:    ashl r2, r1, r2
++; CHECK-NEXT:    and r3, r3, r4
++; CHECK-NEXT:    and r2, r2, r4
++; CHECK-NEXT:    xor r3, r0, r3
++; CHECK-NEXT:    xor r2, r1, r2
++; CHECK-NEXT:    lt r27, r2, r3
++; CHECK-NEXT:    movxm r3, #4194304
++; CHECK-NEXT:    or r5, r0, r3
++; CHECK-NEXT:    sel.nez r2, r1, r0, r27
++; CHECK-NEXT:    and r0, r0, r4
++; CHECK-NEXT:    ltu r27, r6, r0
++; CHECK-NEXT:    sel.nez r0, r5, r2, r27
++; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    or r2, r1, r3 // Delay Slot 5
++; CHECK-NEXT:    and r1, r1, r4 // Delay Slot 4
++; CHECK-NEXT:    ltu r27, r6, r1 // Delay Slot 3
++; CHECK-NEXT:    mova r1, #-16; sel.nez r0, r2, r0, r27 // Delay Slot 2
++; CHECK-NEXT:    lshl r0, r0, r1 // Delay Slot 1
++  %r = call bfloat @llvm.minimum.bf16(bfloat %a, bfloat %b)
++  ret bfloat %r
++}
+diff --git a/llvm/test/CodeGen/AIE/aie2p/vector-fcmp-fminmax.ll b/llvm/test/CodeGen/AIE/aie2p/vector-fcmp-fminmax.ll
+new file mode 100644
+index 000000000000..75ec030a20e8
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/vector-fcmp-fminmax.ll
+@@ -0,0 +1,818 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 5
++;
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++; RUN: llc -O2 -mtriple=aie2p -verify-machineinstrs -o - < %s | FileCheck %s
++
++; Float compares of vectors, and float minimum, maximum and their reductions on
++; vectors, are computed on the lanes' bit patterns with the integer vector
++; instructions, with no library call and no stack. All of these failed to
++; legalize before.
++
++define i16 @fcmp_olt_v16f32(<16 x float> %a, <16 x float> %b) {
++; CHECK-LABEL: fcmp_olt_v16f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; movxm r0, #2147483647; nops
++; CHECK-NEXT:    movxm r1, #65535
++; CHECK-NEXT:    vbcst.32 x4, r0
++; CHECK-NEXT:    movxm r0, #2139095040
++; CHECK-NEXT:    vbcst.32 x8, r0
++; CHECK-NEXT:    vband x6, x2, x4
++; CHECK-NEXT:    vband x4, x0, x4
++; CHECK-NEXT:    vlt.32 r16, x8, x6, vaddsign1
++; CHECK-NEXT:    mova r0, #0; vlt.32 r17, x8, x4, vaddsign1
++; CHECK-NEXT:    vbcst.32 x8, r0
++; CHECK-NEXT:    vlt.32 r18, x0, x8, vaddsign1
++; CHECK-NEXT:    vsub.32 x4, x8, x4
++; CHECK-NEXT:    vsel.32 x0, x0, x4, r18
++; CHECK-NEXT:    ret lr; vlt.32 r18, x2, x8, vaddsign1
++; CHECK-NEXT:    vsub.32 x4, x8, x6 // Delay Slot 5
++; CHECK-NEXT:    vsel.32 x2, x2, x4, r18 // Delay Slot 4
++; CHECK-NEXT:    or r0, r17, r16; vlt.32 r18, x0, x2, vaddsign1 // Delay Slot 3
++; CHECK-NEXT:    xor r0, r0, r1 // Delay Slot 2
++; CHECK-NEXT:    and r0, r18, r0 // Delay Slot 1
++  %c = fcmp olt <16 x float> %a, %b
++  %r = bitcast <16 x i1> %c to i16
++  ret i16 %r
++}
++
++define i16 @fcmp_ueq_v16f32(<16 x float> %a, <16 x float> %b) {
++; CHECK-LABEL: fcmp_ueq_v16f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #2147483647; nopv
++; CHECK-NEXT:    nopx ; vbcst.32 x4, r0
++; CHECK-NEXT:    movxm r0, #2139095040
++; CHECK-NEXT:    vbcst.32 x8, r0
++; CHECK-NEXT:    vband x6, x2, x4
++; CHECK-NEXT:    vband x4, x0, x4
++; CHECK-NEXT:    vlt.32 r16, x8, x6, vaddsign1
++; CHECK-NEXT:    mova r0, #0; vlt.32 r17, x8, x4, vaddsign1
++; CHECK-NEXT:    vbcst.32 x8, r0
++; CHECK-NEXT:    vlt.32 r18, x0, x8, vaddsign1
++; CHECK-NEXT:    vsub.32 x4, x8, x4
++; CHECK-NEXT:    vsel.32 x0, x0, x4, r18
++; CHECK-NEXT:    vlt.32 r18, x2, x8, vaddsign1
++; CHECK-NEXT:    ret lr; vsub.32 x4, x8, x6
++; CHECK-NEXT:    vsel.32 x2, x2, x4, r18 // Delay Slot 5
++; CHECK-NEXT:    vsub.32 x0, x0, x2 // Delay Slot 4
++; CHECK-NEXT:    veqz.32 r18, x0 // Delay Slot 3
++; CHECK-NEXT:    or r0, r17, r16 // Delay Slot 2
++; CHECK-NEXT:    or r0, r18, r0 // Delay Slot 1
++  %c = fcmp ueq <16 x float> %a, %b
++  %r = bitcast <16 x i1> %c to i16
++  ret i16 %r
++}
++
++define i16 @fcmp_uno_v16f32(<16 x float> %a, <16 x float> %b) {
++; CHECK-LABEL: fcmp_uno_v16f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; movxm r0, #2147483647
++; CHECK-NEXT:    vbcst.32 x4, r0
++; CHECK-NEXT:    movxm r0, #2139095040
++; CHECK-NEXT:    vband x2, x2, x4
++; CHECK-NEXT:    ret lr; vband x0, x0, x4
++; CHECK-NEXT:    vbcst.32 x6, r0 // Delay Slot 5
++; CHECK-NEXT:    vlt.32 r16, x6, x2, vaddsign1 // Delay Slot 4
++; CHECK-NEXT:    vlt.32 r17, x6, x0, vaddsign1 // Delay Slot 3
++; CHECK-NEXT:    nop // Delay Slot 2
++; CHECK-NEXT:    or r0, r17, r16 // Delay Slot 1
++  %c = fcmp uno <16 x float> %a, %b
++  %r = bitcast <16 x i1> %c to i16
++  ret i16 %r
++}
++
++define i32 @fcmp_oge_v32f32(<32 x float> %a, <32 x float> %b) {
++; CHECK-LABEL: fcmp_oge_v32f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #65535; nopv
++; CHECK-NEXT:    movxm r1, #2147483647
++; CHECK-NEXT:    vbcst.32 x2, r1
++; CHECK-NEXT:    movxm r1, #2139095040
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vband x1, x4, x2
++; CHECK-NEXT:    mova r1, #0; vbcst.32 x10, r1
++; CHECK-NEXT:    vbcst.32 x0, r1
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    vlt.32 r17, x10, x1, vaddsign1
++; CHECK-NEXT:    vsub.32 x1, x0, x1
++; CHECK-NEXT:    vsub.32 x8, x0, x8
++; CHECK-NEXT:    vlt.32 r18, x4, x0, vaddsign1
++; CHECK-NEXT:    vlt.32 r21, x5, x0, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x7, x0, vaddsign1
++; CHECK-NEXT:    or r1, r17, r16; vlt.32 r18, x6, x0, vaddsign1
++; CHECK-NEXT:    vsel.32 x4, x4, x1, r18
++; CHECK-NEXT:    vsel.32 x6, x6, x8, r18
++; CHECK-NEXT:    vge.32 r18, x4, x6, vaddsign1
++; CHECK-NEXT:    vband x4, x7, x2
++; CHECK-NEXT:    vband x2, x5, x2
++; CHECK-NEXT:    vlt.32 r20, x10, x2, vaddsign1
++; CHECK-NEXT:    vsub.32 x2, x0, x2
++; CHECK-NEXT:    xor r1, r1, r0; vsub.32 x0, x0, x4
++; CHECK-NEXT:    and r1, r18, r1; vlt.32 r19, x10, x4, vaddsign1
++; CHECK-NEXT:    extend.u16 r1, r1; vsel.32 x2, x5, x2, r21
++; CHECK-NEXT:    ret lr; vsel.32 x0, x7, x0, r16
++; CHECK-NEXT:    or r2, r20, r19; vge.32 r16, x2, x0, vaddsign1 // Delay Slot 5
++; CHECK-NEXT:    xor r0, r2, r0 // Delay Slot 4
++; CHECK-NEXT:    mova r2, #16; and r0, r16, r0 // Delay Slot 3
++; CHECK-NEXT:    lshl r0, r0, r2 // Delay Slot 2
++; CHECK-NEXT:    or r0, r1, r0 // Delay Slot 1
++  %c = fcmp oge <32 x float> %a, %b
++  %r = bitcast <32 x i1> %c to i32
++  ret i32 %r
++}
++
++define <16 x float> @maxnum_v16f32(<16 x float> %a, <16 x float> %b) {
++; CHECK-LABEL: maxnum_v16f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #2147483647; nopv
++; CHECK-NEXT:    nopx ; vbcst.32 x6, r0
++; CHECK-NEXT:    vband x8, x4, x6
++; CHECK-NEXT:    vbor x10, x4, x6
++; CHECK-NEXT:    vband x1, x2, x6
++; CHECK-NEXT:    mova r0, #0; vbor x6, x2, x6
++; CHECK-NEXT:    vbcst.32 x0, r0
++; CHECK-NEXT:    movxm r0, #2139095040
++; CHECK-NEXT:    vsub.32 x10, x10, x8
++; CHECK-NEXT:    vsub.32 x6, x6, x1
++; CHECK-NEXT:    vlt.32 r16, x4, x0, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x2, x0, vaddsign1
++; CHECK-NEXT:    vsel.32 x10, x4, x10, r16
++; CHECK-NEXT:    vsel.32 x6, x2, x6, r16
++; CHECK-NEXT:    vlt.32 r16, x6, x10, vaddsign1
++; CHECK-NEXT:    vbcst.32 x10, r0
++; CHECK-NEXT:    movxm r0, #4194304
++; CHECK-NEXT:    vlt.32 r17, x10, x1, vaddsign1
++; CHECK-NEXT:    vsel.32 x6, x2, x4, r16
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    vbcst.32 x8, r0
++; CHECK-NEXT:    vbor x10, x4, x8
++; CHECK-NEXT:    vsel.32 x6, x6, x2, r16
++; CHECK-NEXT:    vsel.32 x6, x6, x4, r17
++; CHECK-NEXT:    vband x4, x4, x8
++; CHECK-NEXT:    vsub.32 x4, x4, x0
++; CHECK-NEXT:    veqz.32 r18, x4
++; CHECK-NEXT:    vband x4, x2, x8
++; CHECK-NEXT:    ret lr; vsub.32 x0, x4, x0
++; CHECK-NEXT:    veqz.32 r18, x0 // Delay Slot 5
++; CHECK-NEXT:    and r16, r16, r18; vbor x2, x2, x8 // Delay Slot 4
++; CHECK-NEXT:    and r16, r17, r18; vsel.32 x0, x6, x10, r16 // Delay Slot 3
++; CHECK-NEXT:    vsel.32 x0, x0, x2, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call <16 x float> @llvm.maxnum.v16f32(<16 x float> %a, <16 x float> %b)
++  ret <16 x float> %r
++}
++
++define <32 x bfloat> @minimum_v32bf16(<32 x bfloat> %a, <32 x bfloat> %b) {
++; CHECK-LABEL: minimum_v32bf16:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #32767; nopv
++; CHECK-NEXT:    nops ; vmin_ge.bf16 x0, r16, x2, x4
++; CHECK-NEXT:    vbcst.16 x6, r0
++; CHECK-NEXT:    movxm r0, #32640
++; CHECK-NEXT:    vbcst.16 x10, r0
++; CHECK-NEXT:    vband x8, x2, x6
++; CHECK-NEXT:    vband x6, x4, x6
++; CHECK-NEXT:    mova r0, #64; vlt.16 r17, x10, x6, vaddsign1
++; CHECK-NEXT:    vbcst.16 x6, r0
++; CHECK-NEXT:    ret lr; vlt.16 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    vbor x4, x4, x6 // Delay Slot 5
++; CHECK-NEXT:    vbor x2, x2, x6 // Delay Slot 4
++; CHECK-NEXT:    vsel.16 x0, x0, x4, r17 // Delay Slot 3
++; CHECK-NEXT:    vsel.16 x0, x0, x2, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call <32 x bfloat> @llvm.minimum.v32bf16(<32 x bfloat> %a, <32 x bfloat> %b)
++  ret <32 x bfloat> %r
++}
++
++define float @reduce_fmax_v16f32(<16 x float> %a) {
++; CHECK-LABEL: reduce_fmax_v16f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mova r0, #32; nopb ; nopxm ; nops
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    movxm r0, #2147483647
++; CHECK-NEXT:    vbcst.32 x4, r0
++; CHECK-NEXT:    vband x6, x10, x4
++; CHECK-NEXT:    vbor x8, x10, x4
++; CHECK-NEXT:    vband x1, x0, x4
++; CHECK-NEXT:    mova r0, #0; vbor x3, x0, x4
++; CHECK-NEXT:    vbcst.32 x2, r0
++; CHECK-NEXT:    movxm r0, #2139095040
++; CHECK-NEXT:    vsub.32 x8, x8, x6
++; CHECK-NEXT:    vsub.32 x3, x3, x1
++; CHECK-NEXT:    vlt.32 r16, x10, x2, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x0, x2, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x10, x8, r16
++; CHECK-NEXT:    vsel.32 x3, x0, x3, r16
++; CHECK-NEXT:    vlt.32 r16, x3, x8, vaddsign1
++; CHECK-NEXT:    vbcst.32 x8, r0
++; CHECK-NEXT:    movxm r0, #4194304
++; CHECK-NEXT:    vlt.32 r17, x8, x1, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x8, x6, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x0, x10, r16
++; CHECK-NEXT:    vsel.32 x6, x3, x0, r16
++; CHECK-NEXT:    vsel.32 x1, x6, x10, r17
++; CHECK-NEXT:    vbcst.32 x6, r0
++; CHECK-NEXT:    vbor x3, x10, x6
++; CHECK-NEXT:    vband x10, x10, x6
++; CHECK-NEXT:    vsub.32 x10, x10, x2
++; CHECK-NEXT:    veqz.32 r18, x10
++; CHECK-NEXT:    vband x10, x0, x6
++; CHECK-NEXT:    vsub.32 x10, x10, x2
++; CHECK-NEXT:    veqz.32 r18, x10
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x6
++; CHECK-NEXT:    and r16, r17, r18; vsel.32 x10, x1, x3, r16
++; CHECK-NEXT:    mova r0, #16; vsel.32 x0, x10, x0, r16
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x5, x0, x4
++; CHECK-NEXT:    vbor x7, x0, x4
++; CHECK-NEXT:    vband x1, x10, x4
++; CHECK-NEXT:    vbor x3, x10, x4
++; CHECK-NEXT:    vsub.32 x7, x7, x5
++; CHECK-NEXT:    vlt.32 r16, x10, x2, vaddsign1
++; CHECK-NEXT:    vlt.32 r17, x8, x5, vaddsign1
++; CHECK-NEXT:    vsub.32 x3, x3, x1
++; CHECK-NEXT:    vlt.32 r16, x0, x2, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x10, x3, r16
++; CHECK-NEXT:    vsel.32 x7, x0, x7, r16
++; CHECK-NEXT:    vlt.32 r16, x7, x3, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x8, x1, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x0, x10, r16
++; CHECK-NEXT:    vsel.32 x1, x3, x0, r16
++; CHECK-NEXT:    vbor x3, x10, x6
++; CHECK-NEXT:    vsel.32 x1, x1, x10, r17
++; CHECK-NEXT:    vband x10, x10, x6
++; CHECK-NEXT:    vsub.32 x10, x10, x2
++; CHECK-NEXT:    veqz.32 r18, x10
++; CHECK-NEXT:    vband x10, x0, x6
++; CHECK-NEXT:    vsub.32 x10, x10, x2
++; CHECK-NEXT:    veqz.32 r18, x10
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x6
++; CHECK-NEXT:    and r16, r17, r18; vsel.32 x10, x1, x3, r16
++; CHECK-NEXT:    mova r0, #8; vsel.32 x0, x10, x0, r16
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x5, x0, x4
++; CHECK-NEXT:    vbor x7, x0, x4
++; CHECK-NEXT:    vband x1, x10, x4
++; CHECK-NEXT:    vbor x3, x10, x4
++; CHECK-NEXT:    vsub.32 x7, x7, x5
++; CHECK-NEXT:    vlt.32 r16, x10, x2, vaddsign1
++; CHECK-NEXT:    vlt.32 r17, x8, x5, vaddsign1
++; CHECK-NEXT:    vsub.32 x3, x3, x1
++; CHECK-NEXT:    vlt.32 r16, x0, x2, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x10, x3, r16
++; CHECK-NEXT:    vsel.32 x7, x0, x7, r16
++; CHECK-NEXT:    vlt.32 r16, x7, x3, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x8, x1, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x0, x10, r16
++; CHECK-NEXT:    vsel.32 x1, x3, x0, r16
++; CHECK-NEXT:    vbor x3, x10, x6
++; CHECK-NEXT:    vsel.32 x1, x1, x10, r17
++; CHECK-NEXT:    vband x10, x10, x6
++; CHECK-NEXT:    vsub.32 x10, x10, x2
++; CHECK-NEXT:    veqz.32 r18, x10
++; CHECK-NEXT:    vband x10, x0, x6
++; CHECK-NEXT:    vsub.32 x10, x10, x2
++; CHECK-NEXT:    veqz.32 r18, x10
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x6
++; CHECK-NEXT:    and r16, r17, r18; vsel.32 x10, x1, x3, r16
++; CHECK-NEXT:    vsel.32 x0, x10, x0, r16
++; CHECK-NEXT:    mova r0, #4; vband x5, x0, x4
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x1, x10, x4
++; CHECK-NEXT:    vbor x3, x10, x4
++; CHECK-NEXT:    vbor x4, x0, x4
++; CHECK-NEXT:    vlt.32 r16, x10, x2, vaddsign1
++; CHECK-NEXT:    vsub.32 x3, x3, x1
++; CHECK-NEXT:    vsub.32 x4, x4, x5
++; CHECK-NEXT:    vlt.32 r16, x0, x2, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x10, x3, r16
++; CHECK-NEXT:    vsel.32 x4, x0, x4, r16
++; CHECK-NEXT:    vlt.32 r16, x4, x3, vaddsign1
++; CHECK-NEXT:    vlt.32 r17, x8, x5, vaddsign1
++; CHECK-NEXT:    vsel.32 x4, x0, x10, r16
++; CHECK-NEXT:    vlt.32 r16, x8, x1, vaddsign1
++; CHECK-NEXT:    vbor x8, x10, x6
++; CHECK-NEXT:    vsel.32 x4, x4, x0, r16
++; CHECK-NEXT:    vsel.32 x4, x4, x10, r17
++; CHECK-NEXT:    vband x10, x10, x6
++; CHECK-NEXT:    vsub.32 x10, x10, x2
++; CHECK-NEXT:    veqz.32 r18, x10
++; CHECK-NEXT:    vband x10, x0, x6
++; CHECK-NEXT:    vsub.32 x2, x10, x2
++; CHECK-NEXT:    ret lr; veqz.32 r18, x2
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x6 // Delay Slot 5
++; CHECK-NEXT:    and r16, r17, r18; vsel.32 x2, x4, x8, r16 // Delay Slot 4
++; CHECK-NEXT:    vsel.32 x0, x2, x0, r16 // Delay Slot 3
++; CHECK-NEXT:    vextract.32 r0, x0, #0, vaddsign1 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call float @llvm.vector.reduce.fmax.v16f32(<16 x float> %a)
++  ret float %r
++}
++
++define float @reduce_fmaximum_v16f32(<16 x float> %a) {
++; CHECK-LABEL: reduce_fmaximum_v16f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mova r0, #32; nopb ; nopxm ; nops
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    movxm r0, #2147483647
++; CHECK-NEXT:    vbcst.32 x2, r0
++; CHECK-NEXT:    vband x8, x10, x2
++; CHECK-NEXT:    vbor x6, x10, x2
++; CHECK-NEXT:    vband x1, x0, x2
++; CHECK-NEXT:    mova r0, #0; vbor x3, x0, x2
++; CHECK-NEXT:    vbcst.32 x4, r0
++; CHECK-NEXT:    movxm r0, #2139095040
++; CHECK-NEXT:    vsub.32 x6, x6, x8
++; CHECK-NEXT:    vsub.32 x3, x3, x1
++; CHECK-NEXT:    vlt.32 r16, x10, x4, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x6, x10, x6, r16
++; CHECK-NEXT:    vsel.32 x3, x0, x3, r16
++; CHECK-NEXT:    vlt.32 r16, x3, x6, vaddsign1
++; CHECK-NEXT:    vbcst.32 x6, r0
++; CHECK-NEXT:    movxm r0, #4194304
++; CHECK-NEXT:    vlt.32 r18, x6, x8, vaddsign1
++; CHECK-NEXT:    vbcst.32 x8, r0
++; CHECK-NEXT:    vlt.32 r17, x6, x1, vaddsign1
++; CHECK-NEXT:    vsel.32 x1, x0, x10, r16
++; CHECK-NEXT:    vbor x10, x10, x8
++; CHECK-NEXT:    vbor x0, x0, x8
++; CHECK-NEXT:    vsel.32 x10, x1, x10, r18
++; CHECK-NEXT:    mova r0, #16; vsel.32 x0, x10, x0, r17
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x5, x0, x2
++; CHECK-NEXT:    vbor x7, x0, x2
++; CHECK-NEXT:    vband x1, x10, x2
++; CHECK-NEXT:    vbor x3, x10, x2
++; CHECK-NEXT:    vsub.32 x7, x7, x5
++; CHECK-NEXT:    vlt.32 r16, x10, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x3, x3, x1
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x10, x3, r16
++; CHECK-NEXT:    vsel.32 x7, x0, x7, r16
++; CHECK-NEXT:    vlt.32 r16, x7, x3, vaddsign1
++; CHECK-NEXT:    vlt.32 r17, x6, x1, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x0, x10, r16
++; CHECK-NEXT:    vbor x10, x10, x8
++; CHECK-NEXT:    vbor x0, x0, x8
++; CHECK-NEXT:    vlt.32 r16, x6, x5, vaddsign1
++; CHECK-NEXT:    vsel.32 x10, x3, x10, r17
++; CHECK-NEXT:    mova r0, #8; vsel.32 x0, x10, x0, r16
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x5, x0, x2
++; CHECK-NEXT:    vbor x7, x0, x2
++; CHECK-NEXT:    vband x1, x10, x2
++; CHECK-NEXT:    vbor x3, x10, x2
++; CHECK-NEXT:    vsub.32 x7, x7, x5
++; CHECK-NEXT:    vlt.32 r16, x10, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x3, x3, x1
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x10, x3, r16
++; CHECK-NEXT:    vsel.32 x7, x0, x7, r16
++; CHECK-NEXT:    vlt.32 r16, x7, x3, vaddsign1
++; CHECK-NEXT:    vlt.32 r17, x6, x1, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x0, x10, r16
++; CHECK-NEXT:    vbor x10, x10, x8
++; CHECK-NEXT:    vbor x0, x0, x8
++; CHECK-NEXT:    vlt.32 r16, x6, x5, vaddsign1
++; CHECK-NEXT:    vsel.32 x10, x3, x10, r17
++; CHECK-NEXT:    vsel.32 x0, x10, x0, r16
++; CHECK-NEXT:    mova r0, #4; vband x5, x0, x2
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x1, x10, x2
++; CHECK-NEXT:    vbor x3, x10, x2
++; CHECK-NEXT:    vbor x2, x0, x2
++; CHECK-NEXT:    vlt.32 r16, x10, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x3, x3, x1
++; CHECK-NEXT:    vsub.32 x2, x2, x5
++; CHECK-NEXT:    vlt.32 r17, x6, x1, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x3, x10, x3, r16
++; CHECK-NEXT:    vsel.32 x2, x0, x2, r16
++; CHECK-NEXT:    vlt.32 r16, x2, x3, vaddsign1
++; CHECK-NEXT:    vbor x4, x10, x8
++; CHECK-NEXT:    vsel.32 x2, x0, x10, r16
++; CHECK-NEXT:    ret lr; vbor x0, x0, x8
++; CHECK-NEXT:    vlt.32 r16, x6, x5, vaddsign1 // Delay Slot 5
++; CHECK-NEXT:    vsel.32 x2, x2, x4, r17 // Delay Slot 4
++; CHECK-NEXT:    vsel.32 x0, x2, x0, r16 // Delay Slot 3
++; CHECK-NEXT:    vextract.32 r0, x0, #0, vaddsign1 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call float @llvm.vector.reduce.fmaximum.v16f32(<16 x float> %a)
++  ret float %r
++}
++
++define bfloat @reduce_fmax_v32bf16(<32 x bfloat> %a) {
++; CHECK-LABEL: reduce_fmax_v32bf16:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mova r0, #32
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    movxm r0, #32767
++; CHECK-NEXT:    vbcst.16 x4, r0
++; CHECK-NEXT:    movxm r0, #32640
++; CHECK-NEXT:    vmax_lt.bf16 x2, r16, x0, x10
++; CHECK-NEXT:    vbcst.16 x6, r0
++; CHECK-NEXT:    vband x8, x0, x4
++; CHECK-NEXT:    vband x1, x10, x4
++; CHECK-NEXT:    vlt.16 r16, x6, x1, vaddsign1
++; CHECK-NEXT:    vlt.16 r17, x6, x8, vaddsign1
++; CHECK-NEXT:    vsel.16 x2, x2, x0, r16
++; CHECK-NEXT:    mova r0, #64; vsel.16 x1, x2, x10, r17
++; CHECK-NEXT:    mova r0, #0; vbcst.16 x2, r0
++; CHECK-NEXT:    vbcst.16 x8, r0
++; CHECK-NEXT:    vbor x3, x10, x2
++; CHECK-NEXT:    vband x10, x10, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x2
++; CHECK-NEXT:    and r16, r17, r18; vsel.16 x10, x1, x3, r16
++; CHECK-NEXT:    mova r0, #16; vsel.16 x0, x10, x0, r16
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x3, x10, x4
++; CHECK-NEXT:    vmax_lt.bf16 x1, r16, x0, x10
++; CHECK-NEXT:    vlt.16 r16, x6, x3, vaddsign1
++; CHECK-NEXT:    vband x3, x0, x4
++; CHECK-NEXT:    vlt.16 r17, x6, x3, vaddsign1
++; CHECK-NEXT:    vbor x3, x10, x2
++; CHECK-NEXT:    vsel.16 x1, x1, x0, r16
++; CHECK-NEXT:    vsel.16 x1, x1, x10, r17
++; CHECK-NEXT:    vband x10, x10, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x2
++; CHECK-NEXT:    and r16, r17, r18; vsel.16 x10, x1, x3, r16
++; CHECK-NEXT:    mova r0, #8; vsel.16 x0, x10, x0, r16
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x3, x10, x4
++; CHECK-NEXT:    vmax_lt.bf16 x1, r16, x0, x10
++; CHECK-NEXT:    vlt.16 r16, x6, x3, vaddsign1
++; CHECK-NEXT:    vband x3, x0, x4
++; CHECK-NEXT:    vlt.16 r17, x6, x3, vaddsign1
++; CHECK-NEXT:    vbor x3, x10, x2
++; CHECK-NEXT:    vsel.16 x1, x1, x0, r16
++; CHECK-NEXT:    vsel.16 x1, x1, x10, r17
++; CHECK-NEXT:    vband x10, x10, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x2
++; CHECK-NEXT:    and r16, r17, r18; vsel.16 x10, x1, x3, r16
++; CHECK-NEXT:    mova r0, #4; vsel.16 x0, x10, x0, r16
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x3, x10, x4
++; CHECK-NEXT:    vmax_lt.bf16 x1, r16, x0, x10
++; CHECK-NEXT:    vlt.16 r16, x6, x3, vaddsign1
++; CHECK-NEXT:    vband x3, x0, x4
++; CHECK-NEXT:    vlt.16 r17, x6, x3, vaddsign1
++; CHECK-NEXT:    vbor x3, x10, x2
++; CHECK-NEXT:    vsel.16 x1, x1, x0, r16
++; CHECK-NEXT:    vsel.16 x1, x1, x10, r17
++; CHECK-NEXT:    vband x10, x10, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x2
++; CHECK-NEXT:    and r16, r17, r18; vsel.16 x10, x1, x3, r16
++; CHECK-NEXT:    vsel.16 x0, x10, x0, r16
++; CHECK-NEXT:    mova r0, #2; vband x3, x0, x4
++; CHECK-NEXT:    vshift x10, x0, x0, r0
++; CHECK-NEXT:    vband x4, x10, x4
++; CHECK-NEXT:    vmax_lt.bf16 x1, r16, x0, x10
++; CHECK-NEXT:    vlt.16 r17, x6, x3, vaddsign1
++; CHECK-NEXT:    vlt.16 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vbor x6, x10, x2
++; CHECK-NEXT:    vsel.16 x4, x1, x0, r16
++; CHECK-NEXT:    vsel.16 x4, x4, x10, r17
++; CHECK-NEXT:    vband x10, x10, x2
++; CHECK-NEXT:    vsub.16 x10, x10, x8
++; CHECK-NEXT:    veqz.16 r18, x10
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.16 x8, x10, x8
++; CHECK-NEXT:    ret lr; veqz.16 r18, x8
++; CHECK-NEXT:    and r16, r16, r18; vbor x0, x0, x2 // Delay Slot 5
++; CHECK-NEXT:    and r16, r17, r18; vsel.16 x4, x4, x6, r16 // Delay Slot 4
++; CHECK-NEXT:    vsel.16 x0, x4, x0, r16 // Delay Slot 3
++; CHECK-NEXT:    vextract.16 r0, x0, #0, vaddsign1 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call bfloat @llvm.vector.reduce.fmax.v32bf16(<32 x bfloat> %a)
++  ret bfloat %r
++}
++
++define i32 @fcmp_one_v32bf16(<32 x bfloat> %a, <32 x bfloat> %b) {
++; CHECK-LABEL: fcmp_one_v32bf16:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    movxm r0, #32767
++; CHECK-NEXT:    nopx ; vbcst.16 x4, r0
++; CHECK-NEXT:    movxm r0, #32640
++; CHECK-NEXT:    vbcst.16 x8, r0
++; CHECK-NEXT:    vband x6, x2, x4
++; CHECK-NEXT:    vband x4, x0, x4
++; CHECK-NEXT:    vlt.16 r16, x8, x6, vaddsign1
++; CHECK-NEXT:    mova r0, #0; vlt.16 r17, x8, x4, vaddsign1
++; CHECK-NEXT:    vbcst.16 x8, r0
++; CHECK-NEXT:    vlt.16 r18, x0, x8, vaddsign1
++; CHECK-NEXT:    vsub.16 x4, x8, x4
++; CHECK-NEXT:    vsel.16 x0, x0, x4, r18
++; CHECK-NEXT:    vlt.16 r18, x2, x8, vaddsign1
++; CHECK-NEXT:    vsub.16 x4, x8, x6
++; CHECK-NEXT:    ret lr; vsel.16 x2, x2, x4, r18
++; CHECK-NEXT:    vsub.16 x0, x0, x2 // Delay Slot 5
++; CHECK-NEXT:    mova r1, #-1; or r0, r17, r16; veqz.16 r18, x0 // Delay Slot 4
++; CHECK-NEXT:    xor r0, r0, r1 // Delay Slot 3
++; CHECK-NEXT:    xor r2, r18, r1 // Delay Slot 2
++; CHECK-NEXT:    and r0, r2, r0 // Delay Slot 1
++  %c = fcmp one <32 x bfloat> %a, %b
++  %r = bitcast <32 x i1> %c to i32
++  ret i32 %r
++}
++
++define <16 x float> @maxnum_nnan_v16f32(<16 x float> %a, <16 x float> %b) {
++; CHECK-LABEL: maxnum_nnan_v16f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #2147483647; nopv
++; CHECK-NEXT:    vbcst.32 x0, r0
++; CHECK-NEXT:    vband x6, x4, x0
++; CHECK-NEXT:    mova r0, #0; vbor x8, x4, x0
++; CHECK-NEXT:    vbcst.32 x10, r0
++; CHECK-NEXT:    vsub.32 x6, x8, x6
++; CHECK-NEXT:    vband x8, x2, x0
++; CHECK-NEXT:    vbor x0, x2, x0
++; CHECK-NEXT:    vlt.32 r16, x4, x10, vaddsign1
++; CHECK-NEXT:    vsub.32 x0, x0, x8
++; CHECK-NEXT:    vlt.32 r16, x2, x10, vaddsign1
++; CHECK-NEXT:    ret lr; vsel.32 x6, x4, x6, r16
++; CHECK-NEXT:    vsel.32 x0, x2, x0, r16 // Delay Slot 5
++; CHECK-NEXT:    vlt.32 r16, x0, x6, vaddsign1 // Delay Slot 4
++; CHECK-NEXT:    nop // Delay Slot 3
++; CHECK-NEXT:    vsel.32 x0, x2, x4, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call nnan <16 x float> @llvm.maxnum.v16f32(<16 x float> %a, <16 x float> %b)
++  ret <16 x float> %r
++}
++
++; An nnan reduction stays a reduction: it is not expanded into compares and
++; selects before instruction selection.
++define float @reduce_fmin_nnan_v16f32(<16 x float> %a) {
++; CHECK-LABEL: reduce_fmin_nnan_v16f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mova r0, #32; nopxm
++; CHECK-NEXT:    vshift x6, x0, x0, r0
++; CHECK-NEXT:    movxm r0, #2147483647
++; CHECK-NEXT:    mova r0, #0; vbcst.32 x2, r0
++; CHECK-NEXT:    vbcst.32 x4, r0
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vbor x10, x6, x2
++; CHECK-NEXT:    vbor x1, x0, x2
++; CHECK-NEXT:    vsub.32 x8, x10, x8
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vlt.32 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x10, x1, x10
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x6, x8, r16
++; CHECK-NEXT:    vsel.32 x10, x0, x10, r16
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    mova r0, #16; vsel.32 x0, x6, x0, r16
++; CHECK-NEXT:    vshift x6, x0, x0, r0
++; CHECK-NEXT:    vbor x1, x0, x2
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vbor x10, x6, x2
++; CHECK-NEXT:    vlt.32 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x8, x10, x8
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.32 x10, x1, x10
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x6, x8, r16
++; CHECK-NEXT:    vsel.32 x10, x0, x10, r16
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    mova r0, #8; vsel.32 x0, x6, x0, r16
++; CHECK-NEXT:    vshift x6, x0, x0, r0
++; CHECK-NEXT:    vbor x1, x0, x2
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vbor x10, x6, x2
++; CHECK-NEXT:    vlt.32 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x8, x10, x8
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.32 x10, x1, x10
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x6, x8, r16
++; CHECK-NEXT:    vsel.32 x10, x0, x10, r16
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    mova r0, #4; vsel.32 x0, x6, x0, r16
++; CHECK-NEXT:    vshift x6, x0, x0, r0
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vbor x10, x6, x2
++; CHECK-NEXT:    vlt.32 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x8, x10, x8
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vbor x2, x0, x2
++; CHECK-NEXT:    vsub.32 x2, x2, x10
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x6, x8, r16
++; CHECK-NEXT:    ret lr; vsel.32 x2, x0, x2, r16
++; CHECK-NEXT:    vlt.32 r16, x2, x8, vaddsign1 // Delay Slot 5
++; CHECK-NEXT:    nop // Delay Slot 4
++; CHECK-NEXT:    vsel.32 x0, x6, x0, r16 // Delay Slot 3
++; CHECK-NEXT:    vextract.32 r0, x0, #0, vaddsign1 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call nnan float @llvm.vector.reduce.fmin.v16f32(<16 x float> %a)
++  ret float %r
++}
++
++define float @reduce_fmax_nnan_v8f32(<8 x float> %a) {
++; CHECK-LABEL: reduce_fmax_nnan_v8f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    mova r0, #32; nopx ; vmov wh0, wl0
++; CHECK-NEXT:    vshift x6, x0, x0, r0
++; CHECK-NEXT:    movxm r0, #2147483647
++; CHECK-NEXT:    mova r0, #0; vbcst.32 x2, r0
++; CHECK-NEXT:    vbcst.32 x4, r0
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vbor x10, x6, x2
++; CHECK-NEXT:    vbor x1, x0, x2
++; CHECK-NEXT:    vsub.32 x8, x10, x8
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vlt.32 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x10, x1, x10
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x6, x8, r16
++; CHECK-NEXT:    vsel.32 x10, x0, x10, r16
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    mova r0, #16; vsel.32 x0, x0, x6, r16
++; CHECK-NEXT:    vshift x6, x0, x0, r0
++; CHECK-NEXT:    vbor x1, x0, x2
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vbor x10, x6, x2
++; CHECK-NEXT:    vlt.32 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x8, x10, x8
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.32 x10, x1, x10
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x6, x8, r16
++; CHECK-NEXT:    vsel.32 x10, x0, x10, r16
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    mova r0, #8; vsel.32 x0, x0, x6, r16
++; CHECK-NEXT:    vshift x6, x0, x0, r0
++; CHECK-NEXT:    vbor x1, x0, x2
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vbor x10, x6, x2
++; CHECK-NEXT:    vlt.32 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x8, x10, x8
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vsub.32 x10, x1, x10
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x6, x8, r16
++; CHECK-NEXT:    vsel.32 x10, x0, x10, r16
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    nop
++; CHECK-NEXT:    mova r0, #4; vsel.32 x0, x0, x6, r16
++; CHECK-NEXT:    vshift x6, x0, x0, r0
++; CHECK-NEXT:    vband x8, x6, x2
++; CHECK-NEXT:    vbor x10, x6, x2
++; CHECK-NEXT:    vlt.32 r16, x6, x4, vaddsign1
++; CHECK-NEXT:    vsub.32 x8, x10, x8
++; CHECK-NEXT:    vband x10, x0, x2
++; CHECK-NEXT:    vbor x2, x0, x2
++; CHECK-NEXT:    vsub.32 x2, x2, x10
++; CHECK-NEXT:    vlt.32 r16, x0, x4, vaddsign1
++; CHECK-NEXT:    vsel.32 x8, x6, x8, r16
++; CHECK-NEXT:    ret lr; vsel.32 x2, x0, x2, r16
++; CHECK-NEXT:    vlt.32 r16, x2, x8, vaddsign1 // Delay Slot 5
++; CHECK-NEXT:    nop // Delay Slot 4
++; CHECK-NEXT:    vsel.32 x0, x0, x6, r16 // Delay Slot 3
++; CHECK-NEXT:    vextract.32 r0, x0, #0, vaddsign1 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call nnan float @llvm.vector.reduce.fmax.v8f32(<8 x float> %a)
++  ret float %r
++}
++
++; A 256-bit vector is padded to 512 bits; the result is the low half.
++define i16 @fcmp_olt_v16bf16(<16 x bfloat> %a, <16 x bfloat> %b) {
++; CHECK-LABEL: fcmp_olt_v16bf16:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #32767; nopv
++; CHECK-NEXT:    vbcst.16 x4, r0
++; CHECK-NEXT:    movxm r0, #32640
++; CHECK-NEXT:    vbcst.16 x8, r0
++; CHECK-NEXT:    vband x6, x2, x4
++; CHECK-NEXT:    vband x4, x0, x4
++; CHECK-NEXT:    vlt.16 r16, x8, x6, vaddsign1
++; CHECK-NEXT:    mova r0, #0; vlt.16 r17, x8, x4, vaddsign1
++; CHECK-NEXT:    vbcst.16 x8, r0
++; CHECK-NEXT:    vlt.16 r18, x0, x8, vaddsign1
++; CHECK-NEXT:    vsub.16 x4, x8, x4
++; CHECK-NEXT:    vsel.16 x0, x0, x4, r18
++; CHECK-NEXT:    ret lr; vlt.16 r18, x2, x8, vaddsign1
++; CHECK-NEXT:    vsub.16 x4, x8, x6 // Delay Slot 5
++; CHECK-NEXT:    vsel.16 x2, x2, x4, r18 // Delay Slot 4
++; CHECK-NEXT:    mova r1, #-1; or r0, r17, r16; vlt.16 r16, x0, x2, vaddsign1 // Delay Slot 3
++; CHECK-NEXT:    xor r0, r0, r1 // Delay Slot 2
++; CHECK-NEXT:    and r0, r16, r0 // Delay Slot 1
++  %c = fcmp olt <16 x bfloat> %a, %b
++  %r = bitcast <16 x i1> %c to i16
++  ret i16 %r
++}
++
++define <8 x float> @maxnum_v8f32(<8 x float> %a, <8 x float> %b) {
++; CHECK-LABEL: maxnum_v8f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #2147483647; nopv
++; CHECK-NEXT:    nopx ; vbcst.32 x6, r0
++; CHECK-NEXT:    vband x8, x4, x6
++; CHECK-NEXT:    vbor x10, x4, x6
++; CHECK-NEXT:    vband x1, x2, x6
++; CHECK-NEXT:    mova r0, #0; vbor x6, x2, x6
++; CHECK-NEXT:    vbcst.32 x0, r0
++; CHECK-NEXT:    movxm r0, #2139095040
++; CHECK-NEXT:    vsub.32 x10, x10, x8
++; CHECK-NEXT:    vsub.32 x6, x6, x1
++; CHECK-NEXT:    vlt.32 r16, x4, x0, vaddsign1
++; CHECK-NEXT:    vlt.32 r16, x2, x0, vaddsign1
++; CHECK-NEXT:    vsel.32 x10, x4, x10, r16
++; CHECK-NEXT:    vsel.32 x6, x2, x6, r16
++; CHECK-NEXT:    vlt.32 r16, x6, x10, vaddsign1
++; CHECK-NEXT:    vbcst.32 x10, r0
++; CHECK-NEXT:    movxm r0, #4194304
++; CHECK-NEXT:    vlt.32 r17, x10, x1, vaddsign1
++; CHECK-NEXT:    vsel.32 x6, x2, x4, r16
++; CHECK-NEXT:    vlt.32 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    vbcst.32 x8, r0
++; CHECK-NEXT:    vbor x10, x4, x8
++; CHECK-NEXT:    vsel.32 x6, x6, x2, r16
++; CHECK-NEXT:    vsel.32 x6, x6, x4, r17
++; CHECK-NEXT:    vband x4, x4, x8
++; CHECK-NEXT:    vsub.32 x4, x4, x0
++; CHECK-NEXT:    veqz.32 r18, x4
++; CHECK-NEXT:    vband x4, x2, x8
++; CHECK-NEXT:    ret lr; vsub.32 x0, x4, x0
++; CHECK-NEXT:    veqz.32 r18, x0 // Delay Slot 5
++; CHECK-NEXT:    and r16, r16, r18; vbor x2, x2, x8 // Delay Slot 4
++; CHECK-NEXT:    and r16, r17, r18; vsel.32 x0, x6, x10, r16 // Delay Slot 3
++; CHECK-NEXT:    vsel.32 x0, x0, x2, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call <8 x float> @llvm.maxnum.v8f32(<8 x float> %a, <8 x float> %b)
++  ret <8 x float> %r
++}
++
++define <8 x float> @minnum_nnan_v8f32(<8 x float> %a, <8 x float> %b) {
++; CHECK-LABEL: minnum_nnan_v8f32:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #2147483647; nopv
++; CHECK-NEXT:    vbcst.32 x0, r0
++; CHECK-NEXT:    vband x6, x4, x0
++; CHECK-NEXT:    mova r0, #0; vbor x8, x4, x0
++; CHECK-NEXT:    vbcst.32 x10, r0
++; CHECK-NEXT:    vsub.32 x6, x8, x6
++; CHECK-NEXT:    vband x8, x2, x0
++; CHECK-NEXT:    vbor x0, x2, x0
++; CHECK-NEXT:    vlt.32 r16, x4, x10, vaddsign1
++; CHECK-NEXT:    vsub.32 x0, x0, x8
++; CHECK-NEXT:    vlt.32 r16, x2, x10, vaddsign1
++; CHECK-NEXT:    ret lr; vsel.32 x6, x4, x6, r16
++; CHECK-NEXT:    vsel.32 x0, x2, x0, r16 // Delay Slot 5
++; CHECK-NEXT:    vlt.32 r16, x0, x6, vaddsign1 // Delay Slot 4
++; CHECK-NEXT:    nop // Delay Slot 3
++; CHECK-NEXT:    vsel.32 x0, x4, x2, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call nnan <8 x float> @llvm.minnum.v8f32(<8 x float> %a, <8 x float> %b)
++  ret <8 x float> %r
++}
++
++define <16 x bfloat> @maximum_v16bf16(<16 x bfloat> %a, <16 x bfloat> %b) {
++; CHECK-LABEL: maximum_v16bf16:
++; CHECK:       // %bb.0:
++; CHECK-NEXT:    nopa ; nopb ; nops ; movxm r0, #32767; nopv
++; CHECK-NEXT:    nops ; vmax_lt.bf16 x0, r16, x2, x4
++; CHECK-NEXT:    vbcst.16 x6, r0
++; CHECK-NEXT:    movxm r0, #32640
++; CHECK-NEXT:    vbcst.16 x10, r0
++; CHECK-NEXT:    vband x8, x2, x6
++; CHECK-NEXT:    vband x6, x4, x6
++; CHECK-NEXT:    mova r0, #64; vlt.16 r17, x10, x6, vaddsign1
++; CHECK-NEXT:    vbcst.16 x6, r0
++; CHECK-NEXT:    ret lr; vlt.16 r16, x10, x8, vaddsign1
++; CHECK-NEXT:    vbor x4, x4, x6 // Delay Slot 5
++; CHECK-NEXT:    vbor x2, x2, x6 // Delay Slot 4
++; CHECK-NEXT:    vsel.16 x0, x0, x4, r17 // Delay Slot 3
++; CHECK-NEXT:    vsel.16 x0, x0, x2, r16 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++  %r = call <16 x bfloat> @llvm.maximum.v16bf16(<16 x bfloat> %a, <16 x bfloat> %b)
++  ret <16 x bfloat> %r
++}

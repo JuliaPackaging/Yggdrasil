@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Tue, 22 Dec 2026 01:01:36 +0000
+Subject: [PATCH] [AIE2P][AIE2PS] Extend i8 vectors with vunpack
+
+`G_ZEXT`, `G_SEXT` and `G_ANYEXT` from `<32 x s8>` to `<32 x s16>` and
+from `<64 x s8>` to `<64 x s16>` had no rule on AIE2P and AIE2PS, so llc
+stopped with "unable to legalize instruction". Lower them to the
+`unpack` intrinsics that widen 8-bit lanes to 16 bits, with the sign
+operand set for `G_SEXT`. A loaded operand folds into the load as
+`vldb.unpack`.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/{{pr:aie2p-vector-extend-i8-i16}}
+ llvm/lib/Target/AIE/AIELegalizerHelper.cpp    |  22 ++
+ llvm/lib/Target/AIE/AIELegalizerHelper.h      |   3 +
+ .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |  14 +-
+ .../Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp |  14 +-
+ .../GlobalISel/legalize-vector-extend-i8.mir  | 156 +++++++++++++
+ llvm/test/CodeGen/AIE/vector-extend-i8.ll     | 208 ++++++++++++++++++
+ 6 files changed, 415 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AIE/GlobalISel/legalize-vector-extend-i8.mir
+ create mode 100644 llvm/test/CodeGen/AIE/vector-extend-i8.ll
+
+diff --git a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+index c2ac3a841758..5e2328ad9bc4 100644
+--- a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
++++ b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+@@ -2089,6 +2089,28 @@ bool AIELegalizerHelper::legalizeG_CONCAT_VECTORS(LegalizerHelper &Helper,
+   return true;
+ }
+ 
++// G_ZEXT, G_ANYEXT and G_SEXT from 256 or 512 bits of s8 lanes to s16 lanes,
++// with the VUNPACK intrinsic for that width. VUNPACK sign-extends when its sign
++// operand is 1 and zero-extends otherwise.
++bool AIELegalizerHelper::legalizeVectorExtendS8ToS16(
++    LegalizerHelper &Helper, MachineInstr &MI, Intrinsic::ID Unpack256,
++    Intrinsic::ID Unpack512) const {
++  MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
++  const auto [DstReg, DstTy, SrcReg, SrcTy] = MI.getFirst2RegLLTs();
++  assert(SrcTy.getElementType() == LLT::scalar(8) &&
++         DstTy.getElementType() == LLT::scalar(16) &&
++         "Expected an extension of s8 lanes to s16");
++  const Intrinsic::ID ID = SrcTy.getSizeInBits() == 256 ? Unpack256 : Unpack512;
++  const bool Signed = MI.getOpcode() == TargetOpcode::G_SEXT;
++  const Register Sign =
++      MIRBuilder.buildConstant(LLT::scalar(32), Signed).getReg(0);
++  MIRBuilder.buildIntrinsic(ID, DstReg, false, false)
++      .addUse(SrcReg)
++      .addUse(Sign);
++  MI.eraseFromParent();
++  return true;
++}
++
+ bool AIELegalizerHelper::legalizeG_ZEXT_G_ANYEXT(LegalizerHelper &Helper,
+                                                  MachineInstr &MI) const {
+   MachineIRBuilder &MIRBuilder = Helper.MIRBuilder;
+diff --git a/llvm/lib/Target/AIE/AIELegalizerHelper.h b/llvm/lib/Target/AIE/AIELegalizerHelper.h
+index 7afae67d3c4e..eed67feda96c 100644
+--- a/llvm/lib/Target/AIE/AIELegalizerHelper.h
++++ b/llvm/lib/Target/AIE/AIELegalizerHelper.h
+@@ -100,6 +100,9 @@ public:
+   bool legalizeG_SELECT(LegalizerHelper &Helper, MachineInstr &MI,
+                         const unsigned MaxBitSize = 512) const;
+   bool legalizeG_ZEXT_G_ANYEXT(LegalizerHelper &Helper, MachineInstr &MI) const;
++  bool legalizeVectorExtendS8ToS16(LegalizerHelper &Helper, MachineInstr &MI,
++                                   Intrinsic::ID Unpack256,
++                                   Intrinsic::ID Unpack512) const;
+   bool legalizeLoopDecrement(LegalizerHelper &Helper, MachineInstr &MI) const;
+   bool legalizeG_CONCAT_VECTORS(LegalizerHelper &Helper,
+                                 MachineInstr &MI) const;
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+index 77a86dc9cc6a..4cd6b700ecad 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+@@ -18,6 +18,7 @@
+ #include "llvm/CodeGen/GlobalISel/GenericMachineInstrs.h"
+ #include "llvm/CodeGen/GlobalISel/LegalizerInfo.h"
+ #include "llvm/CodeGen/TargetOpcodes.h"
++#include "llvm/IR/IntrinsicsAIE2P.h"
+ #include "llvm/Support/MathExtras.h"
+ 
+ using namespace llvm;
+@@ -266,9 +267,13 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+   // multiple parts. We also explicitly mark S16 -> S32 ZEXT as artificially
+   // legal because of G_ICMP, but this operation is removed by
+   // postlegalizer combiner.
++  // Vectors of s8 widen to s16 with VUNPACK, 256 or 512 bits of them at once.
++  const std::initializer_list<std::pair<LLT, LLT>> UnpackTypes = {
++      {V32S16, V32S8}, {V64S16, V64S8}};
+   getActionDefinitionsBuilder(G_ZEXT)
+       .legalFor({{S32, S20}, {S32, S16}})
+       .customIf(all(typeIs(0, V2S16), typeIs(1, V2S8)))
++      .customFor(UnpackTypes)
+       .clampScalar(0, S32, S32);
+ 
+   // A packed sub-register vector such as <2 x s8> reaches its scalar form
+@@ -276,9 +281,11 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+   getActionDefinitionsBuilder(G_ANYEXT)
+       .legalFor({{S32, S20}, {S32, S16}})
+       .customIf(all(typeIs(0, V2S16), typeIs(1, V2S8)))
++      .customFor(UnpackTypes)
+       .clampScalar(0, S32, S32);
+   getActionDefinitionsBuilder(G_SEXT)
+       .legalFor({{S32, S20}})
++      .customFor(UnpackTypes)
+       .clampScalar(0, S32, S32);
+   // FIXME: (s|z|any)ext s20 to s64 is broken.
+ 
+@@ -946,7 +953,12 @@ bool AIE2PLegalizerInfo::legalizeCustom(
+     return AIEHelper.legalizeG_CONCAT_VECTORS(Helper, MI);
+   case TargetOpcode::G_ANYEXT:
+   case TargetOpcode::G_ZEXT:
+-    return AIEHelper.legalizeG_ZEXT_G_ANYEXT(Helper, MI);
++  case TargetOpcode::G_SEXT:
++    if (Helper.MIRBuilder.getMRI()->getType(MI.getOperand(1).getReg()) == V2S8)
++      return AIEHelper.legalizeG_ZEXT_G_ANYEXT(Helper, MI);
++    return AIEHelper.legalizeVectorExtendS8ToS16(
++        Helper, MI, Intrinsic::aie2p_unpack_I512_I16_I8,
++        Intrinsic::aie2p_unpack_I1024_I16_I8);
+   case TargetOpcode::G_ADD:
+   case TargetOpcode::G_SUB:
+   case TargetOpcode::G_AND:
+diff --git a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+index 4dad168caf6b..9e6f84edfaf3 100644
+--- a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+@@ -18,6 +18,7 @@
+ #include "llvm/CodeGen/GlobalISel/GenericMachineInstrs.h"
+ #include "llvm/CodeGen/GlobalISel/LegalizerInfo.h"
+ #include "llvm/CodeGen/TargetOpcodes.h"
++#include "llvm/IR/IntrinsicsAIE2PS.h"
+ #include "llvm/Support/MathExtras.h"
+ 
+ using namespace llvm;
+@@ -266,9 +267,13 @@ AIE2PSLegalizerInfo::AIE2PSLegalizerInfo(const AIE2PSSubtarget &ST)
+   // multiple parts. We also explicitly mark S16 -> S32 ZEXT as artificially
+   // legal because of G_ICMP, but this operation is removed by
+   // postlegalizer combiner.
++  // Vectors of s8 widen to s16 with VUNPACK, 256 or 512 bits of them at once.
++  const std::initializer_list<std::pair<LLT, LLT>> UnpackTypes = {
++      {V32S16, V32S8}, {V64S16, V64S8}};
+   getActionDefinitionsBuilder(G_ZEXT)
+       .legalFor({{S32, S20}, {S32, S16}})
+       .customIf(all(typeIs(0, V2S16), typeIs(1, V2S8)))
++      .customFor(UnpackTypes)
+       .clampScalar(0, S32, S32);
+ 
+   // A packed sub-register vector such as <2 x s8> reaches its scalar form
+@@ -276,9 +281,11 @@ AIE2PSLegalizerInfo::AIE2PSLegalizerInfo(const AIE2PSSubtarget &ST)
+   getActionDefinitionsBuilder(G_ANYEXT)
+       .legalFor({{S32, S20}, {S32, S16}})
+       .customIf(all(typeIs(0, V2S16), typeIs(1, V2S8)))
++      .customFor(UnpackTypes)
+       .clampScalar(0, S32, S32);
+   getActionDefinitionsBuilder(G_SEXT)
+       .legalFor({{S32, S20}})
++      .customFor(UnpackTypes)
+       .clampScalar(0, S32, S32);
+   // FIXME: (s|z|any)ext s20 to s64 is broken.
+ 
+@@ -943,7 +950,12 @@ bool AIE2PSLegalizerInfo::legalizeCustom(
+     return AIEHelper.legalizeG_CONCAT_VECTORS(Helper, MI);
+   case TargetOpcode::G_ANYEXT:
+   case TargetOpcode::G_ZEXT:
+-    return AIEHelper.legalizeG_ZEXT_G_ANYEXT(Helper, MI);
++  case TargetOpcode::G_SEXT:
++    if (Helper.MIRBuilder.getMRI()->getType(MI.getOperand(1).getReg()) == V2S8)
++      return AIEHelper.legalizeG_ZEXT_G_ANYEXT(Helper, MI);
++    return AIEHelper.legalizeVectorExtendS8ToS16(
++        Helper, MI, Intrinsic::aie2ps_unpack_I512_I16_I8,
++        Intrinsic::aie2ps_unpack_I1024_I16_I8);
+   case TargetOpcode::G_ADD:
+   case TargetOpcode::G_SUB:
+   case TargetOpcode::G_AND:
+diff --git a/llvm/test/CodeGen/AIE/GlobalISel/legalize-vector-extend-i8.mir b/llvm/test/CodeGen/AIE/GlobalISel/legalize-vector-extend-i8.mir
+new file mode 100644
+index 000000000000..749cb224c9b2
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/GlobalISel/legalize-vector-extend-i8.mir
+@@ -0,0 +1,156 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 5
++#
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++# RUN: llc -mtriple aie2p -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefix=AIE2P
++# RUN: llc -mtriple aie2ps -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s --check-prefix=AIE2PS
++
++# Extending vectors of s8 to s16 is a VUNPACK, signed for G_SEXT.
++
++---
++name:            zext_v32s8
++body:             |
++  bb.0:
++    liveins: $wl0
++    ; AIE2P-LABEL: name: zext_v32s8
++    ; AIE2P: liveins: $wl0
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<32 x s8>) = COPY $wl0
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2p.unpack.I512.I16.I8), [[COPY]](<32 x s8>), [[C]](s32)
++    ; AIE2P-NEXT: $x0 = COPY [[INT]](<32 x s16>)
++    ;
++    ; AIE2PS-LABEL: name: zext_v32s8
++    ; AIE2PS: liveins: $wl0
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<32 x s8>) = COPY $wl0
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2ps.unpack.I512.I16.I8), [[COPY]](<32 x s8>), [[C]](s32)
++    ; AIE2PS-NEXT: $x0 = COPY [[INT]](<32 x s16>)
++    %0:_(<32 x s8>) = COPY $wl0
++    %1:_(<32 x s16>) = G_ZEXT %0
++    $x0 = COPY %1
++...
++---
++name:            sext_v32s8
++body:             |
++  bb.0:
++    liveins: $wl0
++    ; AIE2P-LABEL: name: sext_v32s8
++    ; AIE2P: liveins: $wl0
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<32 x s8>) = COPY $wl0
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2p.unpack.I512.I16.I8), [[COPY]](<32 x s8>), [[C]](s32)
++    ; AIE2P-NEXT: $x0 = COPY [[INT]](<32 x s16>)
++    ;
++    ; AIE2PS-LABEL: name: sext_v32s8
++    ; AIE2PS: liveins: $wl0
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<32 x s8>) = COPY $wl0
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2ps.unpack.I512.I16.I8), [[COPY]](<32 x s8>), [[C]](s32)
++    ; AIE2PS-NEXT: $x0 = COPY [[INT]](<32 x s16>)
++    %0:_(<32 x s8>) = COPY $wl0
++    %1:_(<32 x s16>) = G_SEXT %0
++    $x0 = COPY %1
++...
++---
++name:            anyext_v32s8
++body:             |
++  bb.0:
++    liveins: $wl0
++    ; AIE2P-LABEL: name: anyext_v32s8
++    ; AIE2P: liveins: $wl0
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<32 x s8>) = COPY $wl0
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2p.unpack.I512.I16.I8), [[COPY]](<32 x s8>), [[C]](s32)
++    ; AIE2P-NEXT: $x0 = COPY [[INT]](<32 x s16>)
++    ;
++    ; AIE2PS-LABEL: name: anyext_v32s8
++    ; AIE2PS: liveins: $wl0
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<32 x s8>) = COPY $wl0
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<32 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2ps.unpack.I512.I16.I8), [[COPY]](<32 x s8>), [[C]](s32)
++    ; AIE2PS-NEXT: $x0 = COPY [[INT]](<32 x s16>)
++    %0:_(<32 x s8>) = COPY $wl0
++    %1:_(<32 x s16>) = G_ANYEXT %0
++    $x0 = COPY %1
++...
++---
++name:            zext_v64s8
++body:             |
++  bb.0:
++    liveins: $x0
++    ; AIE2P-LABEL: name: zext_v64s8
++    ; AIE2P: liveins: $x0
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<64 x s8>) = COPY $x0
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<64 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2p.unpack.I1024.I16.I8), [[COPY]](<64 x s8>), [[C]](s32)
++    ; AIE2P-NEXT: $y2 = COPY [[INT]](<64 x s16>)
++    ;
++    ; AIE2PS-LABEL: name: zext_v64s8
++    ; AIE2PS: liveins: $x0
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<64 x s8>) = COPY $x0
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<64 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2ps.unpack.I1024.I16.I8), [[COPY]](<64 x s8>), [[C]](s32)
++    ; AIE2PS-NEXT: $y2 = COPY [[INT]](<64 x s16>)
++    %0:_(<64 x s8>) = COPY $x0
++    %1:_(<64 x s16>) = G_ZEXT %0
++    $y2 = COPY %1
++...
++---
++name:            sext_v64s8
++body:             |
++  bb.0:
++    liveins: $x0
++    ; AIE2P-LABEL: name: sext_v64s8
++    ; AIE2P: liveins: $x0
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<64 x s8>) = COPY $x0
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<64 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2p.unpack.I1024.I16.I8), [[COPY]](<64 x s8>), [[C]](s32)
++    ; AIE2P-NEXT: $y2 = COPY [[INT]](<64 x s16>)
++    ;
++    ; AIE2PS-LABEL: name: sext_v64s8
++    ; AIE2PS: liveins: $x0
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<64 x s8>) = COPY $x0
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<64 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2ps.unpack.I1024.I16.I8), [[COPY]](<64 x s8>), [[C]](s32)
++    ; AIE2PS-NEXT: $y2 = COPY [[INT]](<64 x s16>)
++    %0:_(<64 x s8>) = COPY $x0
++    %1:_(<64 x s16>) = G_SEXT %0
++    $y2 = COPY %1
++...
++---
++name:            anyext_v64s8
++body:             |
++  bb.0:
++    liveins: $x0
++    ; AIE2P-LABEL: name: anyext_v64s8
++    ; AIE2P: liveins: $x0
++    ; AIE2P-NEXT: {{  $}}
++    ; AIE2P-NEXT: [[COPY:%[0-9]+]]:_(<64 x s8>) = COPY $x0
++    ; AIE2P-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2P-NEXT: [[INT:%[0-9]+]]:_(<64 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2p.unpack.I1024.I16.I8), [[COPY]](<64 x s8>), [[C]](s32)
++    ; AIE2P-NEXT: $y2 = COPY [[INT]](<64 x s16>)
++    ;
++    ; AIE2PS-LABEL: name: anyext_v64s8
++    ; AIE2PS: liveins: $x0
++    ; AIE2PS-NEXT: {{  $}}
++    ; AIE2PS-NEXT: [[COPY:%[0-9]+]]:_(<64 x s8>) = COPY $x0
++    ; AIE2PS-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE2PS-NEXT: [[INT:%[0-9]+]]:_(<64 x s16>) = G_INTRINSIC intrinsic(@llvm.aie2ps.unpack.I1024.I16.I8), [[COPY]](<64 x s8>), [[C]](s32)
++    ; AIE2PS-NEXT: $y2 = COPY [[INT]](<64 x s16>)
++    %0:_(<64 x s8>) = COPY $x0
++    %1:_(<64 x s16>) = G_ANYEXT %0
++    $y2 = COPY %1
++...
+diff --git a/llvm/test/CodeGen/AIE/vector-extend-i8.ll b/llvm/test/CodeGen/AIE/vector-extend-i8.ll
+new file mode 100644
+index 000000000000..78d7a74fddec
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/vector-extend-i8.ll
+@@ -0,0 +1,208 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 5
++;
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++; RUN: llc -O2 -mtriple=aie2p -verify-machineinstrs -o - < %s | FileCheck %s --check-prefix=AIE2P
++; RUN: llc -O2 -mtriple=aie2ps -verify-machineinstrs -o - < %s | FileCheck %s --check-prefix=AIE2PS
++
++; Vectors of i8 extend to i16 with vunpack: unpacksign1 for sext, unpacksign0
++; for zext, and folded into the load when the operand is loaded.
++
++define <32 x i16> @zext_v32i8(<32 x i8> %a) {
++; AIE2P-LABEL: zext_v32i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; vunpack x0, wl2, unpacksign0; nops ; nopxm ; nopv
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    mov crunpacksize, #1 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: zext_v32i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vunpack x0, wl2, unpacksign0; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    movx crunpacksize, #1 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++  %r = zext <32 x i8> %a to <32 x i16>
++  ret <32 x i16> %r
++}
++
++define <32 x i16> @sext_v32i8(<32 x i8> %a) {
++; AIE2P-LABEL: sext_v32i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; vunpack x0, wl2, unpacksign1; nops ; nopxm ; nopv
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    mov crunpacksize, #1 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: sext_v32i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vunpack x0, wl2, unpacksign1; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    movx crunpacksize, #1 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++  %r = sext <32 x i8> %a to <32 x i16>
++  ret <32 x i16> %r
++}
++
++define <64 x i16> @zext_v64i8(<64 x i8> %a) {
++; AIE2P-LABEL: zext_v64i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; vunpack y2, x0, unpacksign0; nops ; nopxm ; nopv
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    mov crunpacksize, #1 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: zext_v64i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vunpack y2, x0, unpacksign0; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    movx crunpacksize, #1 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++  %r = zext <64 x i8> %a to <64 x i16>
++  ret <64 x i16> %r
++}
++
++define <64 x i16> @sext_v64i8(<64 x i8> %a) {
++; AIE2P-LABEL: sext_v64i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; vunpack y2, x0, unpacksign1; nops ; nopxm ; nopv
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    mov crunpacksize, #1 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: sext_v64i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vunpack y2, x0, unpacksign1; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    movx crunpacksize, #1 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++  %r = sext <64 x i8> %a to <64 x i16>
++  ret <64 x i16> %r
++}
++
++define <32 x i16> @sext_load_v32i8(ptr %p) {
++; AIE2P-LABEL: sext_load_v32i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; vldb.unpack x0, unpacksign1, [p0, #0]; nops ; nopxm ; nopv
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    mov crunpacksize, #1 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: sext_load_v32i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vldb.unpack x0, unpacksign1, [p0, #0]; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    movx crunpacksize, #1 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++  %a = load <32 x i8>, ptr %p, align 32
++  %r = sext <32 x i8> %a to <32 x i16>
++  ret <32 x i16> %r
++}
++
++define <32 x i16> @zext_load_v32i8(ptr %p) {
++; AIE2P-LABEL: zext_load_v32i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; vldb.unpack x0, unpacksign0, [p0, #0]; nops ; nopxm ; nopv
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    mov crunpacksize, #1 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: zext_load_v32i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vldb.unpack x0, unpacksign0, [p0, #0]; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    movx crunpacksize, #1 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++  %a = load <32 x i8>, ptr %p, align 32
++  %r = zext <32 x i8> %a to <32 x i16>
++  ret <32 x i16> %r
++}
++
++define <64 x i16> @sext_load_v64i8(ptr %p) {
++; AIE2P-LABEL: sext_load_v64i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; vldb.unpack y2, unpacksign1, [p0, #0]; nops ; nopxm ; nopv
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    mov crunpacksize, #1 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: sext_load_v64i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vldb.unpack y2, unpacksign1, [p0, #0]; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    movx crunpacksize, #1 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++  %a = load <64 x i8>, ptr %p, align 64
++  %r = sext <64 x i8> %a to <64 x i16>
++  ret <64 x i16> %r
++}
++
++define <64 x i16> @zext_load_v64i8(ptr %p) {
++; AIE2P-LABEL: zext_load_v64i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; vldb.unpack y2, unpacksign0, [p0, #0]; nops ; nopxm ; nopv
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    mov crunpacksize, #1 // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: zext_load_v64i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; vldb.unpack y2, unpacksign0, [p0, #0]; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    movx crunpacksize, #1 // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++  %a = load <64 x i8>, ptr %p, align 64
++  %r = zext <64 x i8> %a to <64 x i16>
++  ret <64 x i16> %r
++}
