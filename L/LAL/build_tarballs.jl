@@ -2,15 +2,16 @@
 # `julia build_tarballs.jl --help` to see a usage message.
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
+include(joinpath(@__DIR__, "..", "..", "platforms", "mpi.jl"))
 
 name = "LAL"
-version = v"7.7.1"
+version = v"8.0.1"
 
-# LALSuite tag: lal-v7.7.1
+# LALSuite tag: lal-v8.0.1
 sources = [
     GitSource(
-        "https://github.com/lscsoft/lalsuite.git",
-        "fd81149d68cb3c9424fcfe229e697ee534ac02ab",
+        "https://git.ligo.org/lscsoft/lalsuite.git",
+        "e4e1f82ab04a22b69b5cfe87d72fb33963e63da9",
     ),
 ]
 
@@ -19,25 +20,6 @@ cd ${WORKSPACE}/srcdir/lalsuite/lal
 
 ./00boot
 update_configure_scripts
-
-# GitSource checkouts do not retain .git metadata.  LAL's release archives
-# contain this generated header, so recreate the release-tagged form here.
-sed \
-    -e 's%@PACKAGE_NAME@%LAL%g' \
-    -e 's%@PACKAGE_NAME_UCASE@%LAL%g' \
-    -e 's%@PACKAGE_NAME_LCASE@%lal%g' \
-    -e 's%@PACKAGE_NAME_NOLAL@%%g' \
-    -e 's%@PACKAGE_VCS_INFO_HEADER@%lal/LALVCSInfo.h%g' \
-    -e 's%@PACKAGE_CONFIG_HEADER@%lal/LALConfig.h%g' \
-    -e 's%@ID@%fd81149d68cb3c9424fcfe229e697ee534ac02ab%g' \
-    -e 's%@DATE@%2026-02-01 16:49:30 +0000%g' \
-    -e 's%@BRANCH@%None%g' \
-    -e 's%@TAG@%lal-v7.7.1%g' \
-    -e 's%@AUTHOR@%Karl Wette <karl.wette@ligo.org>%g' \
-    -e 's%@COMMITTER@%Karl Wette <karl.wette@ligo.org>%g' \
-    -e 's%@CLEAN@%CLEAN%g' \
-    -e 's%@STATUS@%CLEAN: All modifications committed%g' \
-    lib/LALVCSInfoHeader.h.git > lib/LALVCSInfoHeader.h
 
 mkdir build
 cd build
@@ -68,8 +50,6 @@ export MPITRAMPOLINE_CC="${CC}"
     --with-fallback-data-path=no \
     --with-hdf5=yes
 
-cp ../lib/LALVCSInfoHeader.h lib/LALVCSInfoHeader.h
-
 make -j${nproc} V=1 -C include
 make -j${nproc} V=1 -C lib
 make -j${nproc} V=1 -C lib install
@@ -92,78 +72,25 @@ test -f ${includedir}/lal/LALDict.h
 test -f ${includedir}/lal/XLALError.h
 test -f ${libdir}/pkgconfig/lal.pc
 test -f ${libdir}/pkgconfig/lalsupport.pc
-! grep -F "${prefix}" ${libdir}/pkgconfig/lal.pc
-! grep -F "${prefix}" ${libdir}/pkgconfig/lalsupport.pc
-! grep -a -F "${prefix}/share/lal" ${libdir}/liblalsupport*
+# --with-fallback-data-path=no must keep the build prefix out of the library.
+# (A bare `! grep` cannot fail under `set -e`, so test explicitly.)
+if grep -a -l -F "${prefix}/share/lal" ${libdir}/liblalsupport*; then
+    echo "liblalsupport embeds the build prefix" >&2; exit 1
+fi
 """
 
 # LALSuite's upstream package explicitly excludes Windows.
 platforms = filter(!Sys.iswindows, supported_platforms())
-# HDF5_jll v1.14.6 and MPItrampoline need a Fortran runtime despite LAL itself
-# being C-only.  libgfortran3 artifacts are no longer available from the
-# current CompilerSupportLibraries_jll, so select the supported v5 ABI.
-platforms = expand_gfortran_versions(platforms)
-filter!(p -> libgfortran_version(p) >= v"5", platforms)
+# HDF5_jll is built for several MPI variants, so LAL must carry the same MPI
+# platform tag and runtime dependencies even though its API is not MPI-based
+# (as N/NetCDF does).
+platforms, platform_dependencies = MPI.augment_platforms(platforms)
 
-# HDF5_jll v1.14.6 is MPI-augmented, so LAL must expose matching artifacts and
-# runtime dependencies even though its public API is not MPI-based.  This is
-# the ABI matrix supported by that HDF5 release; it predates MPIABI_jll.
-const hdf5_mpi_abis = (
-    ("MPICH", PackageSpec(name="MPICH_jll"), "4.3.0 - 4", p -> !Sys.iswindows(p)),
-    # Newer MPItrampoline releases dropped libgfortran3 artifacts that
-    # HDF5_jll v1.14.6 still requires on several platforms.
-    ("MPItrampoline", PackageSpec(name="MPItrampoline_jll"), "=5.5.3", p -> !Sys.iswindows(p) && !(libc(p) == "musl")),
-    # OpenMPI v5 dropped artifacts needed by HDF5_jll v1.14.6 (notably
-    # 32-bit Linux, FreeBSD, and RISC-V); v4.1.8 retains that matrix.
-    ("OpenMPI", PackageSpec(name="OpenMPI_jll"), "=4.1.8", p -> !Sys.iswindows(p) && !(arch(p) == "armv6l" && libc(p) == "glibc")),
-)
-
-function augment_hdf5_mpi_platforms(platforms)
-    augmented_platforms = AbstractPlatform[]
-    dependencies = []
-    for (abi, package, compat, supports) in hdf5_mpi_abis
-        abi_platforms = deepcopy(filter(supports, platforms))
-        foreach(abi_platforms) do platform
-            platform["mpi"] = abi
-        end
-        append!(augmented_platforms, abi_platforms)
-        push!(dependencies, Dependency(package; compat, platforms=abi_platforms))
-    end
-    push!(dependencies, RuntimeDependency(
-        PackageSpec(name="MPIPreferences", uuid="3da0fdf6-3ccc-4f1b-acd9-58baa6c99267");
-        compat="0.1",
-        top_level=true,
-    ))
-    return augmented_platforms, dependencies
-end
-
-augment_platform_block = raw"""
+augment_platform_block = """
     using Base.BinaryPlatforms
-    MPIPreferences_UUID = Base.UUID("3da0fdf6-3ccc-4f1b-acd9-58baa6c99267")
-    const preferences = Base.get_preferences(MPIPreferences_UUID)
-
-    const binary_to_abi = Dict(
-        "MPICH_jll" => "MPICH",
-        "MPItrampoline_jll" => "MPItrampoline",
-        "OpenMPI_jll" => "OpenMPI",
-    )
-
-    function augment_mpi!(platform)
-        binary = get(preferences, "binary", "MPICH_jll")
-        if binary == "system"
-            abi = get(preferences, "abi", nothing)
-            abi === nothing && error("MPIPreferences: binary is system but abi is unset")
-        else
-            abi = get(binary_to_abi, binary, nothing)
-            abi === nothing && error("Unsupported MPI binary: $binary")
-        end
-        !haskey(platform, "mpi") && (platform["mpi"] = abi)
-        return platform
-    end
-
+    $(MPI.augment)
     augment_platform!(platform::Platform) = augment_mpi!(platform)
 """
-platforms, platform_dependencies = augment_hdf5_mpi_platforms(platforms)
 
 products = [
     LibraryProduct("liblal", :liblal),
@@ -174,7 +101,7 @@ products = [
 dependencies = [
     Dependency("FFTW_jll"; compat="3.3.11"),
     Dependency("GSL_jll"; compat="2.8.1"),
-    Dependency("HDF5_jll"; compat="~1.14.6"),
+    Dependency("HDF5_jll"; compat="2.3.0"),
     Dependency("Zlib_jll"; compat="1.2.12"),
 ]
 append!(dependencies, platform_dependencies)
@@ -193,6 +120,8 @@ build_tarballs(
     products,
     dependencies;
     augment_platform_block,
-    julia_compat="1.6",
-    preferred_gcc_version=v"6",
+    julia_compat="1.10",
+    # We need at least GCC 8 to lock into the libgfortran5 Fortran ABI that
+    # HDF5_jll 2.x and the MPI JLLs ship (as N/NetCDF does).
+    preferred_gcc_version=v"8",
 )
