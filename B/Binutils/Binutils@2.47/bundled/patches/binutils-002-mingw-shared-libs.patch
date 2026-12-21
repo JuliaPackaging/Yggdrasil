@@ -1,0 +1,127 @@
+Build shared libbfd, libopcodes, libctf and libsframe DLLs on mingw.
+
+Libtool only builds a Windows DLL for libraries linked with `-no-undefined`, and upstream
+passes that (together with an explicit libiberty) only for Cygwin hosts.
+
+diff --git a/bfd/configure b/bfd/configure
+--- a/bfd/configure
++++ b/bfd/configure
+@@ -15742,6 +15742,13 @@ if test "$enable_shared" = "yes"; then
+     SHARED_LDFLAGS="-no-undefined"
+     SHARED_LIBADD="-L`pwd`/../libiberty -liberty $SHARED_LIBADD -lcygwin -lkernel32"
+   ;;
++  *-*-mingw*)
++    # Don't re-export the static libiberty/libintl linked into the DLL; programs link those too.
++    SHARED_LDFLAGS="-no-undefined -Wl,--exclude-libs,ALL"
++    # There is no libc to name in `-Wl,-lc,--as-needed,...` below; link libm directly.
++    bfd_cv_ld_as_needed=no
++    SHARED_LIBADD="-L`pwd`/../libiberty -liberty $SHARED_LIBADD"
++  ;;
+   esac
+ 
+   if test -n "$SHARED_LIBADD"; then
+diff --git a/bfd/configure.ac b/bfd/configure.ac
+--- a/bfd/configure.ac
++++ b/bfd/configure.ac
+@@ -283,6 +283,13 @@ if test "$enable_shared" = "yes"; then
+     SHARED_LDFLAGS="-no-undefined"
+     SHARED_LIBADD="-L`pwd`/../libiberty -liberty $SHARED_LIBADD -lcygwin -lkernel32"
+   ;;
++  *-*-mingw*)
++    # Don't re-export the static libiberty/libintl linked into the DLL; programs link those too.
++    SHARED_LDFLAGS="-no-undefined -Wl,--exclude-libs,ALL"
++    # There is no libc to name in `-Wl,-lc,--as-needed,...` below; link libm directly.
++    bfd_cv_ld_as_needed=no
++    SHARED_LIBADD="-L`pwd`/../libiberty -liberty $SHARED_LIBADD"
++  ;;
+   esac
+ 
+   if test -n "$SHARED_LIBADD"; then
+diff --git a/libctf/configure b/libctf/configure
+--- a/libctf/configure
++++ b/libctf/configure
+@@ -17268,6 +17268,10 @@ if test "$enable_shared" = "yes"; then
+       SHARED_LDFLAGS="-no-undefined"
+       CTF_LIBADD="$CTF_LIBADD -lcygwin"
+       ;;
++    *-*-mingw*)
++      # Don't re-export the static libiberty/libintl linked into the DLL; programs link those too.
++      SHARED_LDFLAGS="-no-undefined -Wl,--exclude-libs,ALL"
++      ;;
+   esac
+ fi
+ 
+diff --git a/libctf/configure.ac b/libctf/configure.ac
+--- a/libctf/configure.ac
++++ b/libctf/configure.ac
+@@ -237,6 +237,10 @@ if test "$enable_shared" = "yes"; then
+       SHARED_LDFLAGS="-no-undefined"
+       CTF_LIBADD="$CTF_LIBADD -lcygwin"
+       ;;
++    *-*-mingw*)
++      # Don't re-export the static libiberty/libintl linked into the DLL; programs link those too.
++      SHARED_LDFLAGS="-no-undefined -Wl,--exclude-libs,ALL"
++      ;;
+   esac
+ fi
+ AC_SUBST(SHARED_LDFLAGS)
+diff --git a/libsframe/Makefile.am b/libsframe/Makefile.am
+--- a/libsframe/Makefile.am
++++ b/libsframe/Makefile.am
+@@ -51,7 +51,7 @@ endif
+ 
+ libsframe_la_SOURCES = sframe.c sframe-dump.c sframe-error.c
+ libsframe_la_CPPFLAGS = $(AM_CPPFLAGS)
+-libsframe_la_LDFLAGS = $(libsframe_version_info) $(libsframe_version_script)
++libsframe_la_LDFLAGS = $(libsframe_version_info) $(libsframe_version_script) -no-undefined
+ 
+ EXTRA_DIST = libtool-version libsframe.ver
+ diststuff: $(EXTRA_DIST) info
+diff --git a/libsframe/Makefile.in b/libsframe/Makefile.in
+--- a/libsframe/Makefile.in
++++ b/libsframe/Makefile.in
+@@ -574,7 +574,7 @@ libsframe_version_info = -version-info `grep -v '^\#' $(srcdir)/libtool-version`
+ @INSTALL_LIBBFD_FALSE@noinst_LTLIBRARIES = libsframe.la
+ libsframe_la_SOURCES = sframe.c sframe-dump.c sframe-error.c
+ libsframe_la_CPPFLAGS = $(AM_CPPFLAGS)
+-libsframe_la_LDFLAGS = $(libsframe_version_info) $(libsframe_version_script)
++libsframe_la_LDFLAGS = $(libsframe_version_info) $(libsframe_version_script) -no-undefined
+ EXTRA_DIST = libtool-version libsframe.ver
+ @BUILD_INFO_TRUE@AM_MAKEINFOFLAGS = --no-split
+ 
+diff --git a/opcodes/configure b/opcodes/configure
+--- a/opcodes/configure
++++ b/opcodes/configure
+@@ -14257,6 +14257,14 @@ if test "$enable_shared" = "yes"; then
+       SHARED_LDFLAGS="-no-undefined"
+       SHARED_LIBADD="-L`pwd`/../bfd -lbfd -L`pwd`/../libiberty -liberty $SHARED_LIBADD"
+       ;;
++    *-*-mingw*)
++      # Don't re-export the static libiberty/libintl linked into the DLL; programs link those too.
++      SHARED_LDFLAGS="-no-undefined -Wl,--exclude-libs,ALL"
++      # There is no libc to name in `-Wl,-lc,--as-needed,...` below; link libm directly.
++      bfd_cv_ld_as_needed=no
++      SHARED_LIBADD="../bfd/libbfd.la -L`pwd`/../libiberty -liberty ${SHARED_LIBADD}"
++      SHARED_DEPENDENCIES="../bfd/libbfd.la"
++      ;;
+     *)
+       SHARED_LIBADD="../bfd/libbfd.la ${SHARED_LIBADD}"
+       SHARED_DEPENDENCIES="../bfd/libbfd.la"
+diff --git a/opcodes/configure.ac b/opcodes/configure.ac
+--- a/opcodes/configure.ac
++++ b/opcodes/configure.ac
+@@ -196,6 +196,14 @@ if test "$enable_shared" = "yes"; then
+       SHARED_LDFLAGS="-no-undefined"
+       SHARED_LIBADD="-L`pwd`/../bfd -lbfd -L`pwd`/../libiberty -liberty $SHARED_LIBADD"
+       ;;
++    *-*-mingw*)
++      # Don't re-export the static libiberty/libintl linked into the DLL; programs link those too.
++      SHARED_LDFLAGS="-no-undefined -Wl,--exclude-libs,ALL"
++      # There is no libc to name in `-Wl,-lc,--as-needed,...` below; link libm directly.
++      bfd_cv_ld_as_needed=no
++      SHARED_LIBADD="../bfd/libbfd.la -L`pwd`/../libiberty -liberty ${SHARED_LIBADD}"
++      SHARED_DEPENDENCIES="../bfd/libbfd.la"
++      ;;
+     *)
+       SHARED_LIBADD="../bfd/libbfd.la ${SHARED_LIBADD}"
+       SHARED_DEPENDENCIES="../bfd/libbfd.la"

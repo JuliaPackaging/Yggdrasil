@@ -114,7 +114,10 @@ build_tarballs(;
     src_name = "Binutils",
     src_version = v"2.41",
     sources = [
-        ArchiveSource("https://ftpmirror.gnu.org/gnu/binutils/binutils-2.41.tar.xz",
+        ArchiveSource(["https://ftpmirror.gnu.org/gnu/binutils/binutils-2.41.tar.xz",
+                       "https://ftp.gnu.org/gnu/binutils/binutils-2.41.tar.xz",
+                       "https://mirrors.kernel.org/gnu/binutils/binutils-2.41.tar.xz",
+                       "https://sourceware.org/pub/binutils/releases/binutils-2.41.tar.xz"],
                       "ae9a5789e23459e59606e6714723f2d3ffc31c03174191ef0d015bdf06007450"),
         DirectorySource("./bundled/patches"; target="patches"),
     ],
