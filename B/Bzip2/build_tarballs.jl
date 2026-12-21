@@ -23,12 +23,15 @@ sed -i 's/sys\\stat\.h/sys\/stat\.h/g' bzip2.c
 CFLAGS="-Wall -Winline -O2 -g -D_FILE_OFFSET_BITS=64 -fPIC"
 OBJS="blocksort.o huffman.o crctable.o randtable.o compress.o decompress.o bzlib.o"
 make CC=${CC} CFLAGS="${CFLAGS}" -j${nproc} ${OBJS}
-# The Makefile is broken on Windows: `make install` copies `bzip2` and `bzip2recover`, but there the
-# linker writes `bzip2.exe` and `bzip2recover.exe`.  Build the programs and give them the plain names.
+# `make install` copies `bzip2` and `bzip2recover`, but on Windows some toolchains write
+# `bzip2.exe` and `bzip2recover.exe` instead.  Build the programs and give them the plain names.
 if [[ "${target}" == *-mingw* ]]; then
     make CC=${CC} CFLAGS="${CFLAGS}" bzip2 bzip2recover
-    install -vm 755 bzip2.exe bzip2
-    install -vm 755 bzip2recover.exe bzip2recover
+    for exe in bzip2 bzip2recover; do
+        if [[ -f ${exe}.exe ]]; then
+            mv -v ${exe}.exe ${exe}
+        fi
+    done
 fi
 make CC=${CC} CFLAGS="${CFLAGS}" PREFIX=${prefix} install
 
@@ -93,3 +96,5 @@ build_tarballs(;
     products,
     julia_compat = "1.6",
 )
+
+# build trigger: 1

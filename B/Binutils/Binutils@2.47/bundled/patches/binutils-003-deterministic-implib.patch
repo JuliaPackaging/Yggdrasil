@@ -1,0 +1,14 @@
+diff --git a/ld/pe-dll.c b/ld/pe-dll.c
+--- a/ld/pe-dll.c
++++ b/ld/pe-dll.c
+@@ -2927,6 +2927,10 @@ pe_dll_generate_implib (def_file *def, const char *impfilename, struct bfd_link_
+       return;
+     }
+ 
++  /* Import libraries are always written without timestamps or uids/gids, so
++     that they are reproducible.  */
++  outarch->flags |= BFD_DETERMINISTIC_OUTPUT;
++
+   if (verbose)
+     /* xgettext:c-format */
+     info_msg (_("Creating library file: %s\n"), impfilename);
