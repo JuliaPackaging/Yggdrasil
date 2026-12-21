@@ -30,7 +30,6 @@ cargo rustc --release --locked --lib -j${nproc} --target=${rust_target} -- "${RU
 
 RELDIR="target/${rust_target}/release"
 
-# Shared library (cdylib), named libframehopunwind on every platform.
 install -Dvm 0755 "${RELDIR}"/*framehopunwind.${dlext} "${libdir}/libframehopunwind.${dlext}"
 
 # Import library, so that -lframehopunwind links against the DLL.
