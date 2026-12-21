@@ -4,7 +4,7 @@ using BinaryBuilder, Pkg
 
 name = "Blosc2"
 
-version = v"3.10.0"
+version = v"3.10.1"
 # We add a version offset because:
 # - Blosc2 2.15 is not ABI-compatible with Blosc2 2.14
 #   (see the release notes <https://github.com/Blosc/c-blosc2/releases/tag/v2.15.0>)
@@ -29,7 +29,7 @@ ygg_version = VersionNumber(version.major * 100 + version_offset.major,
 
 # Collection of sources required to build Blosc2
 sources = [
-    GitSource("https://github.com/Blosc/c-blosc2.git", "b04e42ed53e432a4cb0834dbb12cd939b030f3f2"; tag="v$(version)"),
+    GitSource("https://github.com/Blosc/c-blosc2.git", "15f46c9073d16b7fdf6091575e77361ec4153b10"; tag="v$(version)"),
     DirectorySource("bundled"),
 ]
 
