@@ -44,7 +44,7 @@ products = [
 ]
 
 target_dependencies = [
-    JLLSource("Ncurses_jll"; version=v"6.6.2"),
+    JLLSource("Ncurses_jll"; version=v"6.6.3"),
 ]
 
 build_tarballs(;
