@@ -4,12 +4,12 @@ const YGGDRASIL_DIR = "../../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "MUMPS"
-version = v"5.9.1"
-ygg_version = v"5.9.6"
+version = v"5.9.2"
+ygg_version = v"5.9.7"
 
 sources = [
   ArchiveSource("https://mumps-solver.org/MUMPS_$(version).tar.gz",
-                "659c9b57646b5a003ac618baa1faf9dd2044e46c732b3daaccbc7158003e1b46")
+                "652d28a91c7ff886b4a5ea122df4e5d014bdb2eba0545e581be4d8fa50c0ff19")
 ]
 
 # Bash recipe for building across all platforms
@@ -136,6 +136,7 @@ augment_platform_block = """
 """
 
 platforms = supported_platforms()
+filter!(p -> !(libc(p) == "musl" && nbits(p) == 32), platforms)
 platforms = expand_gfortran_versions(platforms)
 platforms, platform_dependencies = MPI.augment_platforms(platforms)
 
