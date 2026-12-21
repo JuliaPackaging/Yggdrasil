@@ -18,6 +18,7 @@ function configure_nghttp2_build(version; kwargs...)
         v"1.69.0" => "68cb6900fde14c77f0cd7add0e094a862960eb99",
         v"1.70.0" => "85e300c79fb6dbcfa9c1013215c8710c1c2cd3d2",
         v"1.71.0" => "80dcb8140af050fac91a7e6af4fc6dd013404bd1",
+        v"1.72.0" => "f3ba7e87e1c7fa901030199c88bb519ce8f56151",
     )
 
     sources = [
