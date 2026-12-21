@@ -7,18 +7,19 @@ include(joinpath(@__DIR__, "..", "..", "platforms", "mpi.jl"))
 name = "LALSimulation"
 version = v"7.0.1"
 
-# LALSuite tag: lalsimulation-v7.0.1 (released with lal-v8.0.1)
+# Upstream release tarball for tag lalsimulation-v7.0.1 (released with
+# lal-v8.0.1), with a generated configure script and VCS header.  Yggdrasil CI's
+# LibGit2 rejects git.ligo.org's certificate.
 sources = [
-    GitSource(
-        "https://git.ligo.org/lscsoft/lalsuite.git",
-        "30ed3a150c05b8c4fba3309608dab468a711b518",
+    ArchiveSource(
+        "https://software.igwn.org/lscsoft/source/lalsuite/lalsimulation-$(version).tar.xz",
+        "d24fc718ed353ed2e637ee8d48f632161601ea4f2a706b5b48e87ba070cea936",
     ),
 ]
 
 script = raw"""
-cd ${WORKSPACE}/srcdir/lalsuite/lalsimulation
+cd ${WORKSPACE}/srcdir/lalsimulation-*
 
-./00boot
 update_configure_scripts
 
 mkdir build
