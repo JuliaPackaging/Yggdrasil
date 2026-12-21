@@ -1,28 +1,34 @@
 using BinaryBuilder
 
 name = "Electron"
-version = v"38.2.0"
+version = v"43.9.1"
 
 url_prefix = "https://github.com/electron/electron/releases/download/v$version/electron-v$version"
 sources = [
-    ArchiveSource("$(url_prefix)-linux-x64.zip", "f0028975282a6f2946797175ac406a95096f29c5dcda98048148668dfa36eff8"; unpack_target = "x86_64-linux-gnu"),
-    ArchiveSource("$(url_prefix)-linux-arm64.zip", "76116429b368c883f93eb98cbdb053f98d811c35943133fe3cf9b408018ebe2f"; unpack_target = "aarch64-linux-gnu"),
-    ArchiveSource("$(url_prefix)-linux-armv7l.zip", "a4345bb87504b6b2bef29c0dc53b99770b203a7052fd2c5d38fd3e16177d3e68"; unpack_target = "arm-linux-gnueabihf"),
+    ArchiveSource("$(url_prefix)-linux-x64.zip", "e533f1e5c5444359f13a01d0f622b03eb3605e8153fe75deec529511841c591b"; unpack_target = "x86_64-linux-gnu"),
+    ArchiveSource("$(url_prefix)-linux-arm64.zip", "13010ef6d4ef6aed570d5188603c368f6e9b5ee591ab6974546faefbab404e2b"; unpack_target = "aarch64-linux-gnu"),
+    ArchiveSource("$(url_prefix)-linux-armv7l.zip", "9625b3d681992c2f23a596d671b54fe51900001da73e0decbd1a786d72d7354a"; unpack_target = "arm-linux-gnueabihf"),
 
-    ArchiveSource("$(url_prefix)-linux-x64.zip", "f0028975282a6f2946797175ac406a95096f29c5dcda98048148668dfa36eff8"; unpack_target = "x86_64-linux-musl"),
-    ArchiveSource("$(url_prefix)-linux-arm64.zip", "76116429b368c883f93eb98cbdb053f98d811c35943133fe3cf9b408018ebe2f"; unpack_target = "aarch64-linux-musl"),
-    ArchiveSource("$(url_prefix)-linux-armv7l.zip", "a4345bb87504b6b2bef29c0dc53b99770b203a7052fd2c5d38fd3e16177d3e68"; unpack_target = "arm-linux-musleabihf"),
+    ArchiveSource("$(url_prefix)-linux-x64.zip", "e533f1e5c5444359f13a01d0f622b03eb3605e8153fe75deec529511841c591b"; unpack_target = "x86_64-linux-musl"),
+    ArchiveSource("$(url_prefix)-linux-arm64.zip", "13010ef6d4ef6aed570d5188603c368f6e9b5ee591ab6974546faefbab404e2b"; unpack_target = "aarch64-linux-musl"),
+    ArchiveSource("$(url_prefix)-linux-armv7l.zip", "9625b3d681992c2f23a596d671b54fe51900001da73e0decbd1a786d72d7354a"; unpack_target = "arm-linux-musleabihf"),
 
-    ArchiveSource("$(url_prefix)-darwin-x64.zip", "232a83cb11b37f67dc0683402463ef30ac0309afb8e96f3bc1ea53e72fafa789"; unpack_target = "x86_64-apple-darwin14"),
-    ArchiveSource("$(url_prefix)-darwin-arm64.zip", "cff178e2cb9ae0d957d43009ef46d249d5594bc107d7704130bc0ce2e234bbd1"; unpack_target = "aarch64-apple-darwin20"),
+    # The 7z that extracts `ArchiveSource`s refuses the framework symlinks in the macOS
+    # bundles that point through other symlinks, so these are unzipped in the script.
+    FileSource("$(url_prefix)-darwin-x64.zip", "87a3db70e9ee9d470b1dff87a8cd4c920e12f20d39ce64b992168d019bce2d7c"; filename = "darwin-x86_64.zip"),
+    FileSource("$(url_prefix)-darwin-arm64.zip", "96a870432851e6743226e98fde50679a2ba4a918652a052b53c77663717a2fb0"; filename = "darwin-aarch64.zip"),
 
-    ArchiveSource("$(url_prefix)-win32-x64.zip", "4382b317dbbbc0bbf8a301304749324b88207218aac240b670f1c1247c2a02b0"; unpack_target = "x86_64-w64-mingw32"),
-    ArchiveSource("$(url_prefix)-win32-ia32.zip", "b3bd0de05613ab5312013133de1587c35fdfa22e11e1f76fcaf6ea0248128f0c"; unpack_target = "i686-w64-mingw32"),
+    ArchiveSource("$(url_prefix)-win32-x64.zip", "81253a891db450cf0cee7da813605ad69e093f3a27a7b54d6ba9ca771db950dc"; unpack_target = "x86_64-w64-mingw32"),
+    ArchiveSource("$(url_prefix)-win32-ia32.zip", "7fd24b8d2ecce75dc4086644e405a9026d362d94902c56e62bc205f4870ab93b"; unpack_target = "i686-w64-mingw32"),
     # ArchiveSource("$(url_prefix)-win32-arm64.zip", "801e520e3ec8a0af1bdab5110846def06af3f427267351eb3c4359a00cd1294e"; unpack_target = "aarch64-w64-mingw32"),  # Not supported by BinaryBuilder
 ]
 
 script = raw"""
-cd ${WORKSPACE}/srcdir/${target}
+cd ${WORKSPACE}/srcdir
+if [[ "${target}" == *-apple-* ]]; then
+    unzip -q -d "${target}" "darwin-${target%%-*}.zip"
+fi
+cd ${target}
 
 # Function to copy license files
 copy_licenses() {

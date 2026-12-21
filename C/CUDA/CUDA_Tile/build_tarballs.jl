@@ -3,14 +3,14 @@
 using BinaryBuilder, Pkg
 
 name = "CUDA_Tile"
-version = v"13.3.2"
+version = v"13.4.3"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/NVIDIA/cuda-tile",
-              "e01244d89cd38e81dde50d60fbfee07ac6d7be22"),
+              "0192668c0315a21013846641dfaa369aa53ed8a3"),
     GitSource("https://github.com/llvm/llvm-project.git",
-              "57109befac92811d2253109242ca6fa69c961fb2")    # see cmake/IncludeLLVM.cmake
+              "d6a4b2ad0b90fad43565a25f1cbcbac6e6857dde")    # see cmake/IncludeLLVM.cmake
 ]
 
 # Bash recipe for building across all platforms
@@ -139,6 +139,9 @@ sed -i '/target_link_libraries(cuda-tile-tblgen/,/)/ s/)/  pthread\n)/' tools/cu
 ## Fix missing include
 sed -i 's|#include <vector>|#include <vector>\n#include <unordered_map>|' \
   tools/cuda-tile-tblgen/CudaTileOp.h
+## Only give the native tablegen tools an .exe suffix when the host is Windows,
+## not when cross-compiling for a Windows target
+sed -i 's/CMAKE_HOST_WIN32 OR WIN32 OR/CMAKE_HOST_WIN32 OR/' CMakeLists.txt
 
 mkdir build
 cd build/
@@ -175,6 +178,17 @@ make -j${nproc} install
 
 # XXX: remove third-party tools that aren't needed at run time
 rm -rf ${prefix}/third_party
+
+# the products are statically linked executables: the static libraries, objects and
+# TableGen/C headers that the install rules add are only of use for building against
+# CUDA Tile, which nothing does
+rm -rf ${prefix}/lib ${prefix}/include
+
+# the executables keep their symbol tables otherwise. on macOS, stripping would invalidate
+# the linker's ad-hoc code signature.
+if [[ ${target} != *-apple-* ]]; then
+    strip ${bindir}/*
+fi
 """
 
 # These are the platforms we will build for by default, unless further

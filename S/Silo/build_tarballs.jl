@@ -6,20 +6,16 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "Silo"
-version = v"4.12.0"
-ygg_version = v"4.12.1"         # we bumped the version to build against the new MPIABI
+version = v"4.12.2"
+ygg_version = v"4.12.4"         # we bumped the version to build against the new MPIABI
 
 sources = [
-    ArchiveSource("https://github.com/LLNL/Silo/releases/download/$(version)/Silo-$(version).tar.xz",
-                  "bde1685e4547d5dd7416bd6215b41f837efef0e4934d938ba776957afbebdff0"),
+    GitSource("https://github.com/llnl/Silo", "3285c796318ac7ffc442ec5593abb1159b59e753"; tag="$(version)"),
     DirectorySource("bundled"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/Silo*
-
-# Correct HDF5 compatibility
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/505.patch
 
 # Correct Windows support
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/windows.patch
@@ -36,7 +32,7 @@ cmake_options=(
     -DSILO_ENABLE_BROWSER=OFF
     -DSILO_ENABLE_FORTRAN=OFF
     -DSILO_ENABLE_HDF5=ON
-    -DSILO_ENABLE_JSON=ON
+    -DSILO_ENABLE_JSON=OFF
     -DSILO_ENABLE_PYTHON_MODULE=OFF
     -DSILO_ENABLE_SHARED=ON
     -DSILO_ENABLE_SILEX=OFF
@@ -74,7 +70,7 @@ products = [
 ]
 
 dependencies = [
-    Dependency("HDF5_jll"; compat="2.1.1"),
+    Dependency("HDF5_jll"; compat="2.2.1"),
     Dependency("Zlib_jll"; compat="1.2.12"),
 ]
 append!(dependencies, platform_dependencies)

@@ -1,0 +1,47 @@
+Subject: [PATCH] gengtype-lex.c: include config.h for the host gengtype
+
+The prebuilt gcc/gengtype-lex.c starts with `#include "bconfig.h"`, which
+gcc/Makefile.in prepends to flex's output, so the host gengtype (built with
+-DHOST_GENERATOR_FILE, which is installed for plugins) is compiled against the
+build machine's auto-build.h before its own config.h. On a host without
+fread_unlocked (e.g. darwin) built on a glibc build machine, system.h then
+maps fread to fread_unlocked and gengtype fails to link:
+
+  Undefined symbols for architecture x86_64: "_fread_unlocked",
+  referenced from: yylex(char const**) in gengtype-lex.o
+
+Backport of the gengtype-lex.c rule from upstream GCC 8 (Boris Kolpackov,
+2017-11-14, "Makefile.in (gengtype-lex.c): Fix broken AIX workaround",
+part of the MinGW plugin support), applied to both the Makefile.in rule and
+the prebuilt gengtype-lex.c that GCC 6.5.0 ships.
+
+diff --git a/gcc/Makefile.in b/gcc/Makefile.in
+index 51e2bc86e..982aa90db 100644
+--- a/gcc/Makefile.in
++++ b/gcc/Makefile.in
+@@ -2676,7 +2676,11 @@ $(genprog:%=build/gen%$(build_exeext)): build/gen%$(build_exeext): build/gen%.o
+ # any system header is included.
+ gengtype-lex.c : gengtype-lex.l
+ 	-$(FLEX) $(FLEXFLAGS) -o$@ $< && { \
+-	  echo '#include "bconfig.h"' > $@.tmp; \
++	  echo '#ifdef HOST_GENERATOR_FILE' > $@.tmp; \
++	  echo '#include "config.h"'       >> $@.tmp; \
++	  echo '#else'                     >> $@.tmp; \
++	  echo '#include "bconfig.h"'      >> $@.tmp; \
++	  echo '#endif'                    >> $@.tmp; \
+ 	  cat $@ >> $@.tmp; \
+ 	  mv $@.tmp $@; \
+ 	}
+diff --git a/gcc/gengtype-lex.c b/gcc/gengtype-lex.c
+index 021c1cb4e..1126dd899 100644
+--- a/gcc/gengtype-lex.c
++++ b/gcc/gengtype-lex.c
+@@ -1,4 +1,8 @@
++#ifdef HOST_GENERATOR_FILE
++#include "config.h"
++#else
+ #include "bconfig.h"
++#endif
+ #line 2 "gengtype-lex.c"
+ 
+ #line 4 "gengtype-lex.c"

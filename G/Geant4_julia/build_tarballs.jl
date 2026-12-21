@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "Geant4_julia"
-version = v"0.4.0"
+version = v"0.5.0"
 
 # Collection of sources required to build Geant4_julia
 sources = [
     GitSource("https://github.com/peremato/Geant4_cxxwrap.git",
-              "660ca242cb8c8d4e978653962e39bdc6ba717e4b"),
+              "fe6e44f7fe3ad7dd276a6fff66f8ded7e6b58a96"),
 ]
 
 # Bash recipe for building across all platforms
@@ -33,6 +33,7 @@ include("../../L/libjulia/common.jl")
 # Filter Julia versions:
 # - Remove versions below current LTS (1.10)
 filter!(x -> x >= v"1.10", julia_versions)
+filter!(x -> x < v"1.15", julia_versions) # Until we support 1.15, we don't want to build for it yet.
 
 # platforms supported by libjulia
 platforms = vcat(libjulia_platforms.(julia_versions)...)
@@ -57,10 +58,10 @@ dependencies = [
     BuildDependency("libjulia_jll"),
     BuildDependency("Xorg_xorgproto_jll"),
     Dependency("libcxxwrap_julia_jll"; compat="0.14.7"),
-    Dependency("Geant4_jll"; compat="~11.4.1")
+    Dependency("Geant4_jll"; compat="~11.5.0")
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; 
                preferred_gcc_version=v"9", 
-               julia_compat="1.6")
+               julia_compat="1.10")

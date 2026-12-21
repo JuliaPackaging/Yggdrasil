@@ -2,243 +2,216 @@ using BinaryBuilder, Pkg
 
 const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
+include(joinpath(YGGDRASIL_DIR, "platforms", "msvc.jl"))
 
 name = "oneAPI_Support"
-version = v"0.9.2"
+version = v"0.13.0"
 
-generic_sources = [
-    GitSource("https://github.com/JuliaGPU/oneAPI.jl",
-              "719d893822f736af58589dfb46444c56f83519cb")
+oneapi_jl = GitSource("https://github.com/JuliaGPU/oneAPI.jl",
+                      "b623e466b97091d4fd95fd32f0366cf371af9941")
+
+# The oneAPI toolkit components, from Intel's conda channel. These are the packages that
+# `dpcpp_linux-64=2026.3 mkl-devel-dpcpp=2026.3.0` resolve to, without the compiler itself
+# (the library is built with our own toolchain) and without the oneMKL domains that the
+# wrappers don't use. To update, keep the versions in sync with oneAPI_Support_Headers_jll,
+# and find the new builds and hashes with
+#   conda create --dry-run --json -p /tmp/env --override-channels \
+#         -c https://software.repos.intel.com/python/conda/ -c conda-forge \
+#         dpcpp_linux-64=X.Y mkl-devel-dpcpp=X.Y.Z
+# and the channel's repodata.json.
+conda_packages = [
+    # SYCL headers and runtime, Unified Runtime with its Level Zero adapters, and the
+    # Intel compiler runtime libraries these depend on
+    ("intel-sycl-rt",       "2026.3.0-intel_625", "b273a8a681f2583eaf0d8464f9e62669a8bd2f30301d7543dbe3265abcf531bf"),
+    ("intel-cmplr-lib-ur",  "2026.3.0-intel_625", "bf7b7c75cdf79d11616b218875bc377162ba7b5c866f0939cb8decade31a5525"),
+    ("intel-cmplr-lib-rt",  "2026.3.0-intel_625", "74eb368ecb09a69a7889a46cdc75229b8865404042efeeae1d5aafd4328ea77c"),
+    ("umf",                 "1.3.0-intel_129",    "e339d9106bf5771aef8d9d9ed945dd1e3dc885d86c7f6ebd00814bb747f73ea1"),
+    # oneMKL: headers, host libraries, and the SYCL domains that are wrapped
+    ("mkl",                 "2026.3.0-intel_543",   "f68d11053d5e986752d55f2b72f9e9eb0e7566883f8ef18a3fb42225e1d83ae6"),
+    ("mkl-include",         "2026.3.0-intel_543",   "97d961fc88e6409aea2d7d3056753356aacc3d0bbee7ad2acc0320e5fe2026da"),
+    ("onemkl-sycl-include", "2026.3.0-intel_543",   "1233b37d94abbc83e87e40dea7d3bf36a06a4077242888ad61ee395b02237c55"),
+    ("onemkl-sycl-blas",    "2026.3.0-intel_543",   "bfb811f8378a56104c27b3e78a1addffc04ced66ffc92d7146f6a7d06351c8ea"),
+    ("onemkl-sycl-lapack",  "2026.3.0-intel_543",   "0a61de94ab7cce85da47fe2ce3960bb4902493d3db1fbe8f4a527c85b28ce357"),
+    ("onemkl-sycl-sparse",  "2026.3.0-intel_543",   "951b72a010d12d617552792df0bea7a649fae1d96b63480214c644f7778ecdd2"),
+    ("onemkl-sycl-dft",     "2026.3.0-intel_543",   "e77d613407957aa07b529bd6db3687ee6ae306526dca996d15ce42d1ebc407c7"),
 ]
-platforms = expand_cxxstring_abis([Platform("x86_64", "linux"; libc="glibc")])
-platform_sources = Dict(
-    # these are the deps installed by Anaconda for dpcpp_linux-64 and mkl-devel-dpcpp
-    # https://conda.anaconda.org/intel/linux-64
-    platform => [
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/compiler_shared-2025.2.0-intel_766.conda",
-            "5adbaa605f2fb1d1abc01b3bb92b15dd3b0a2d17d83e10632267b7c2db81f96d",
-            filename="compiler_shared",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/dpcpp-cpp-rt-2025.2.0-intel_766.conda",
-            "72b0cd92ef6822a6d135cb5918fbd22351f78ef67ded2bbf48e939cc96f09b28",
-            filename="dpcpp-cpp-rt",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/dpcpp_impl_linux-64-2025.2.0-intel_766.conda",
-            "799c13a0c1da92c8748068746c7433bb3540bce75d58b8cb80a396895a74e683",
-            filename="dpcpp_impl_linux-64",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/dpcpp_linux-64-2025.2.0-intel_766.conda",
-            "85ac32ce4cc04e43a823fab651f58d50b88cdac055e54e2ac2979d86ce2ac7bc",
-            filename="dpcpp_linux-64",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/intel-cmplr-lib-rt-2025.2.0-intel_766.conda",
-            "d93bb638b85773694d8f8d462a3cc81805b01cb1c25b85359874c6d57f555504",
-            filename="intel-cmplr-lib-rt",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/intel-cmplr-lib-ur-2025.2.0-intel_766.conda",
-            "de1e0f84c2d5e3f9cf3fbb72d6e309c5504ef85633342ebc26c39f01320aa80a",
-            filename="intel-cmplr-lib-ur",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/intel-cmplr-lic-rt-2025.2.0-intel_766.conda",
-            "09a5b746348997b89573ba5d1fdaa5334d9e097eefb3ad7079d30e54342e6f6b",
-            filename="intel-cmplr-lic-rt",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/intel-opencl-rt-2025.2.0-intel_766.conda",
-            "ecdcefe9abb6937a0f070b6398f31aa99b11fed0a4d6910c182e62b97bc11218",
-            filename="intel-opencl-rt",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/intel-openmp-2025.2.0-intel_766.conda",
-            "192b1cb550a82d3d81761db2310e24c3b8bb7f7f9c28ad22b1f63ee98f366b92",
-            filename="intel-openmp",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/intel-sycl-rt-2025.2.0-intel_766.conda",
-            "5183872e85c1ad972ca38d459bc9e294109aca478b9fbc048195e40a5a3d6f0b",
-            filename="intel-sycl-rt",
-        ),
 
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/mkl-2025.2.0-intel_628.conda",
-            "3d6ac337434cb3d6f2e50229d5ab948eb83ea4a7364c2ce7e4fa40a4bbca3f90",
-            filename="mkl",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/mkl-devel-2025.2.0-intel_628.conda",
-            "41cd0618c0faf8934d6c9661e559ded53048cdf39b430eb152e6c2c156949f41",
-            filename="mkl-devel",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/mkl-devel-dpcpp-2025.2.0-intel_628.conda",
-            "b60be992607a7c8f4977ad51539f3528a474d555bbc424412d30df5ef2887d59",
-            filename="mkl-devel-dpcpp",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/mkl-dpcpp-2025.2.0-intel_628.conda",
-            "226c7ce815412a1facef0cf7744ba1997125927a4021b3525775619951e3934f",
-            filename="mkl-dpcpp",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/mkl-include-2025.2.0-intel_628.conda",
-            "b8485a410756687dae93c2b83f58a01bf38e94c32279d845f72e8c0d60de83ab",
-            filename="mkl-include",
-        ),
+# The same versions for Windows (with other build numbers), plus the import libraries
+# that linking needs there, and oneTBB with its thread composability manager, which
+# oneMKL's Windows libraries import. Find them with `conda create` as above, with
+# `--platform win-64` and `dpcpp_win-64=X.Y`.
+conda_packages_windows = [
+    ("intel-sycl-rt",       "2026.3.0-intel_626",      "4ee1ae9bcf2a75ce3e9547139b5b1a81d14f71a8c20ba8cf567a3de486421635"),
+    ("intel-cmplr-lib-ur",  "2026.3.0-intel_626",      "d36b8f870f5009dd99cfa4a07e509d8f345263ff91d3159bd1cd625c3b368ecf"),
+    ("intel-cmplr-lib-rt",  "2026.3.0-intel_626",      "95353bacd625ddaf08a4ca25fd5c1cd04ee17447101ee83218d3504286ebd9cc"),
+    ("umf",                 "1.3.0-intel_130",         "ca1671b02cfc533cdac0a209e95f1e428bc0143efdfa6c40dd6e6940a3ab9d20"),
+    ("tcm",                 "1.6.0-intel_179",         "13615cd15684db06d3589ce8e56e058cf134ab0f07b4c3e2f1e54ef6f501db88"),
+    ("tbb",                 "2023.3.0-vc14_intel_380", "7ef3fa70a589b249a6fdb1767714a7b8176e7e982263c87f1a2936e8266a3bae"),
+    ("mkl",                 "2026.3.0-intel_544",        "1d1674b2f88159ee4cb8b8112dd61e29113493beb36c6fe121273c155b59a00f"),
+    ("mkl-include",         "2026.3.0-intel_544",        "503545fb131ceabd78bd66b60471d1223a25ad4430c570ef8a12002582a9784e"),
+    ("mkl-devel",           "2026.3.0-intel_544",        "61424bbae2dc01d0bb4edec06a2da710413b126016df847b66db488280be7aec"),
+    ("mkl-devel-dpcpp",     "2026.3.0-intel_544",        "57cb1481d1707e61105e3132151b0b2f635422bf36630100ed5f6ffc53f5624b"),
+    ("onemkl-sycl-include", "2026.3.0-intel_544",        "c469364bc725c442f35639d7f0f81c83f56c3ac93d37fd5c03b7646a900853b7"),
+    ("onemkl-sycl-blas",    "2026.3.0-intel_544",        "92aa9820fbd8f163431c0f53a8a08b6d122d157005113c8c4845da2ea98f40e8"),
+    ("onemkl-sycl-lapack",  "2026.3.0-intel_544",        "f14773e044f7b9dd0de8064713c139bebf7c23dcf8998a71ac17dcc4819ae18c"),
+    ("onemkl-sycl-sparse",  "2026.3.0-intel_544",        "4fffc0d15365205e725ab6014f5a51a04fd96bc9e7bbf4f951105430ef051182"),
+    ("onemkl-sycl-dft",     "2026.3.0-intel_544",        "2abbb8c94377713e558540a111a2797bc3a93e12a72e34099136a34a2fede182"),
+]
 
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/onemkl-sycl-blas-2025.2.0-intel_628.conda",
-            "f9cbb4403dfe2131bafefae974b43824512ef80a069a54dcebf82afe85d07afb",
-            filename="onemkl-sycl-blas",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/onemkl-sycl-datafitting-2025.2.0-intel_628.conda",
-            "585495feb1cad8fe32203b253fb04c308a810fb7453bc9fe6533dfb3d7704c60",
-            filename="onemkl-sycl-datafitting",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/onemkl-sycl-dft-2025.2.0-intel_628.conda",
-            "5a38332caca76926c413228682fc8d05c0f5bb90198f6c7173911de39b04d918",
-            filename="onemkl-sycl-dft",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/onemkl-sycl-lapack-2025.2.0-intel_628.conda",
-            "41ee24eeefe481a3f4e029cbd023e606d058f30d8eca97bc6eb9ab978558de03",
-            filename="onemkl-sycl-lapack",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/onemkl-sycl-rng-2025.2.0-intel_628.conda",
-            "b3a9007dff182c3e6652836f0d9161047c5cb1e756863b6389221b1ecf41c12a",
-            filename="onemkl-sycl-rng",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/onemkl-sycl-sparse-2025.2.0-intel_628.conda",
-            "c53cc29da116f10b68494929d46acf6a407488f4fceaab99ddfbadbde086da90",
-            filename="onemkl-sycl-sparse",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/onemkl-sycl-stats-2025.2.0-intel_628.conda",
-            "2ebb028163df45e7954514d96c366495c5202694f6bd4ae0fdc395e740dae8bc",
-            filename="onemkl-sycl-stats",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/onemkl-sycl-vm-2025.2.0-intel_628.conda",
-            "12ba270cb2d16d5c3c9045f7234fbd779294a92123299d03898ac28e6ef6ff69",
-            filename="onemkl-sycl-vm",
-        ),
+conda_sources(subdir, packages) =
+    [FileSource("https://software.repos.intel.com/python/conda/$subdir/$pkg-$build.conda",
+                sha256; filename="$pkg.conda")
+     for (pkg, build, sha256) in packages]
 
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/tbb-2022.2.0-intel_507.conda",
-            "b806f156ed362a16473d1e0a93c768c4ecca2f2a6397f525c4905d34593cc68a",
-            filename="tbb",
-        ),
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/tbb-devel-2022.2.0-intel_507.conda",
-            "9dbb31455b1759fb9031e6828fd05cdd4e1893934b2e437112a16581038775ba",
-            filename="tbb-devel",
-        ),
+sources = [
+    oneapi_jl;
+    conda_sources("linux-64", conda_packages)
+]
 
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/tcm-1.4.0-intel_345.conda",
-            "27583e316ca872175860f4e2063770de95841cb5c5af49aee46a1c64f537dd1c",
-            filename="tcm",
-        ),
-
-        FileSource(
-            "https://software.repos.intel.com/python/conda/linux-64/umf-0.11.0-intel_394.conda",
-            "6db8267c1cf39012e8e09a6359fe4641217910fc22483cf07df4b9aea49aa863",
-            filename="umf",
-        ),
-    ]
-    for platform in platforms
-)
+sources_windows = [
+    oneapi_jl;
+    conda_sources("win-64", conda_packages_windows);
+    MSVC.sources()
+]
 
 script = raw"""
-for package in compiler_shared dpcpp-cpp-rt dpcpp_impl_linux-64 dpcpp_linux-64 intel-cmplr-lib-rt \
-               intel-cmplr-lib-ur intel-cmplr-lic-rt intel-opencl-rt intel-openmp intel-sycl-rt mkl \
-               mkl-devel mkl-devel-dpcpp mkl-dpcpp mkl-include onemkl-sycl-blas onemkl-sycl-datafitting \
-               onemkl-sycl-dft onemkl-sycl-lapack onemkl-sycl-rng onemkl-sycl-sparse onemkl-sycl-stats \
-               onemkl-sycl-vm tbb tbb-devel tcm umf; do
-    unzip -o ${package} -d "${WORKSPACE}/srcdir"
+cd ${WORKSPACE}/srcdir
+
+# a .conda package is a zip file holding a zstd-compressed tarball with the contents
+mkdir -p oneapi
+for package in *.conda; do
+    unzip -q -o ${package} 'pkg-*.tar.zst' -d ${package%.conda}
+    LD_LIBRARY_PATH=${host_libdir} ${host_bindir}/zstd -dc ${package%.conda}/pkg-*.tar.zst | tar -x -C oneapi
+    # the packages ship their license and third-party notices in info/licenses, which we
+    # keep apart
+    mv oneapi/info/licenses/license.txt oneapi/info/licenses/tpp.txt ${package%.conda}/
 done
 
-# Install zstd
-apk add zstd
+if [[ "${target}" == *-mingw* ]]; then
+    oneapi=${WORKSPACE}/srcdir/oneapi/Library
+    export CXXFLAGS="${CXXFLAGS} -I${oneapi}/include -I${includedir} -DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING"
+    export LDFLAGS="${LDFLAGS} /libpath:${oneapi}/lib"
 
-find "${WORKSPACE}/srcdir" -name '*.tar.zst' | while read -r archive; do
-    echo "Extracting $archive..."
-    tar --use-compress-program=unzstd -xf "$archive" -C "${WORKSPACE}/srcdir"
-done
+    cd oneAPI.jl/deps
+    cmake -B build -S . -GNinja \
+          -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX=${prefix}
+    ninja -C build -j ${nproc} install
 
-# install dependencies in the prefix
-# NOTE: these dependencies _should_ be packaged as JLLs we can depend on,
-#       but that's just a lot of work and not worth it for this single build.
-mkdir -p ${libdir} ${includedir}
-cp -r include/* ${includedir}
-for lib in sycl svml irng imf intlc ur_loader ur_adapter \
-           mkl_cdft_core mkl_core mkl_intel_ilp64 mkl_sequential mkl_sycl \
-           mkl_avx mkl_def umf tcm; do
-    install -Dvm 755 lib/lib${lib}*.so* -t ${libdir}
-done
+    # the libraries we need at run time; see the Windows products for how they're loaded.
+    # Hwloc_jll provides libhwloc-15.dll, so we don't ship Intel's copy.
+    cd ${oneapi}/bin
+    install -m 755 libmmd.dll umf.dll tcm.dll tbb12.dll \
+                   sycl9.dll ur_win_proxy_loader.dll \
+                   mkl_sycl_blas.6.dll mkl_sycl_lapack.6.dll mkl_sycl_sparse.6.dll mkl_sycl_dft.6.dll \
+                   mkl_core.3.dll mkl_sequential.3.dll mkl_tbb_thread.3.dll \
+                   mkl_def.3.dll mkl_avx2.3.dll mkl_avx512.3.dll mkl_avx10.3.dll \
+                   mkl_vml_def.3.dll mkl_vml_avx2.3.dll mkl_vml_avx512.3.dll mkl_vml_avx10.3.dll \
+                   ${bindir}
+else
+    # the libraries we need at run time, keeping their symlinks. Since 2026.3, the Level
+    # Zero adapter is part of the UR loader (on Windows, of the SYCL library).
+    mkdir -p ${libdir}
+    for lib in sycl ur_loader umf \
+               svml irng imf intlc \
+               mkl_sycl_blas mkl_sycl_lapack mkl_sycl_sparse mkl_sycl_dft \
+               mkl_core mkl_intel_ilp64 mkl_sequential mkl_def mkl_avx2 mkl_avx512 mkl_avx10; do
+        cp -av oneapi/lib/lib${lib}.so* ${libdir}
+    done
+    rm -f ${libdir}/*-gdb.py
 
-install_license "info/licenses/license.txt"
+    cd oneAPI.jl/deps
+    cmake -B build -S . -GNinja \
+          -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+          -DCMAKE_INSTALL_PREFIX=${prefix} \
+          -DCMAKE_CXX_FLAGS="-isystem ${WORKSPACE}/srcdir/oneapi/include" \
+          -DCMAKE_SHARED_LINKER_FLAGS="-L${libdir}"
+    ninja -C build -j ${nproc} install
+fi
 
-cd oneAPI.jl/deps
-
-CMAKE_FLAGS=()
-# Tell CMake we're cross-compiling
-CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN})
-CMAKE_FLAGS+=(-DCMAKE_CROSSCOMPILING:BOOL=ON)
-# Release build for best performance
-CMAKE_FLAGS+=(-DCMAKE_BUILD_TYPE=RelWithDebInfo)
-# Install things into $prefix
-CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
-# Search for libraries in the prefix
-# XXX: why is this needed?
-CMAKE_FLAGS+=(-DCMAKE_SHARED_LINKER_FLAGS="-L${libdir}")
-# BUG: intel/llvm#5932
-CMAKE_FLAGS+=(-DCMAKE_CXX_FLAGS="-I${includedir}/sycl")
-cmake -B build -S . -GNinja ${CMAKE_FLAGS[@]}
-
-ninja -C build -j ${nproc} install
-
-# remove build-time dependencies we don't need
-rm -rf ${includedir}
+# the toolkit's components are distributed under different licenses: the compiler
+# runtime and Unified Runtime packages under the EULA, oneMKL (and on Windows oneTBB and
+# TCM) under the Simplified Software License, UMF under Apache 2.0. Each of those
+# components comes with its own notices for the third-party code it contains.
+cd ${WORKSPACE}/srcdir
+cp intel-sycl-rt/license.txt Intel-EULA-Developer-Tools.txt
+cp mkl/license.txt Intel-Simplified-Software-License.txt
+cp umf/license.txt UMF-Apache-2.0.txt
+cp intel-sycl-rt/tpp.txt third-party-programs-compiler-runtime.txt
+cp mkl/tpp.txt third-party-programs-oneMKL.txt
+cp umf/tpp.txt third-party-programs-UMF.txt
+install_license oneAPI.jl/LICENSE.md Intel-EULA-Developer-Tools.txt \
+                Intel-Simplified-Software-License.txt UMF-Apache-2.0.txt \
+                third-party-programs-*.txt
+if [[ "${target}" == *-mingw* ]]; then
+    cp tbb/tpp.txt third-party-programs-oneTBB.txt
+    cp tcm/tpp.txt third-party-programs-TCM.txt
+    install_license third-party-programs-oneTBB.txt third-party-programs-TCM.txt
+fi
 """
+
+# The library only exposes a C interface, so the C++ string ABI doesn't matter. Intel's
+# libraries use the C++11 one.
+platforms = [Platform("x86_64", "linux"; libc="glibc", cxxstring_abi="cxx11")]
+platforms_windows = [Platform("x86_64", "windows")]
 
 # The products that we will ensure are always built
 products = [
     LibraryProduct(["liboneapi_support"], :liboneapi_support),
 ]
 
-# Dependencies that must be installed before this package can be built
-dependencies = [
-    BuildDependency("oneAPI_Level_Zero_Headers_jll"),
-    BuildDependency("oneAPI_Support_Headers_jll"),
-    Dependency("oneAPI_Level_Zero_Loader_jll"),
-    Dependency("OpenCL_jll"),
-    Dependency("Hwloc_jll"),
+# Intel's Windows DLLs resolve their imports only against modules that are already
+# loaded and the system directories, not the directory they are in. So every DLL that
+# the support library needs is a product, and they're listed (and loaded by the JLL)
+# with each one's dependencies before it. oneMKL's CPU-specific libraries are loaded by
+# their users, from their own directory.
+products_windows = [
+    LibraryProduct("libmmd", :libmmd),
+    LibraryProduct("umf", :libumf),
+    LibraryProduct("tcm", :libtcm),
+    LibraryProduct("tbb12", :libtbb),
+    LibraryProduct("mkl_core.3", :libmkl_core),
+    LibraryProduct("mkl_sequential.3", :libmkl_sequential),
+    LibraryProduct("mkl_tbb_thread.3", :libmkl_tbb_thread),
+    LibraryProduct("ur_win_proxy_loader", :libur_win_proxy_loader),
+    LibraryProduct("sycl9", :libsycl),
+    LibraryProduct("mkl_sycl_blas.6", :libmkl_sycl_blas),
+    LibraryProduct("mkl_sycl_lapack.6", :libmkl_sycl_lapack),
+    LibraryProduct("mkl_sycl_sparse.6", :libmkl_sycl_sparse),
+    LibraryProduct("mkl_sycl_dft.6", :libmkl_sycl_dft),
+    LibraryProduct("liboneapi_support", :liboneapi_support),
 ]
 
-non_reg_ARGS = filter(arg -> arg != "--register", ARGS)
+# Dependencies that must be installed before this package can be built
+dependencies = [
+    HostBuildDependency("Zstd_jll"),
+    BuildDependency("oneAPI_Level_Zero_Headers_jll"),
+    # included by the SYCL headers
+    BuildDependency("OpenCL_Headers_jll"),
+    # on Windows, the GPU driver installs the Level Zero loader
+    Dependency("oneAPI_Level_Zero_Loader_jll"; compat="1.32", platforms),
+    # libumf, and on Windows TCM; 2.5 is the oldest that has all the symbols they import
+    Dependency("Hwloc_jll"; compat="2.5"),
+    RuntimeDependency("MSVCRuntime_jll"; compat="14.51.36247", platforms=platforms_windows),
+]
 
-filter!(platform_sources) do (platform, sources)
-    should_build_platform(triplet(platform))
-end
+# Intel's Windows libraries expose the MSVC C++ ABI.
+builds = [
+    (; platforms, sources, script, products, kwargs=(; preferred_gcc_version=v"8")),
+    (; platforms=platforms_windows, sources=sources_windows, script=MSVC.setup * script,
+       products=products_windows, kwargs=(; preferred_llvm_version=MSVC.llvm_version)),
+]
+filter!(build -> any(should_build_platform.(triplet.(build.platforms))), builds)
 
-for (idx, (platform, sources)) in enumerate(platform_sources)
-    # Use "--register" only on the last invocation of build_tarballs
-    if idx < length(platform_sources)
-        args = non_reg_ARGS
-    else
-        args = ARGS
-    end
-    build_tarballs(args, name, version, [generic_sources; sources], script, [platform],
-                   products, dependencies; preferred_gcc_version=v"8")
+# don't let `build_tarballs` select platforms from ARGS, which would build every requested
+# platform in each call, and only pass `--register` to the last call
+non_platform_ARGS = filter(arg -> startswith(arg, "--"), ARGS)
+non_reg_ARGS = filter(arg -> !startswith(arg, "--register"), non_platform_ARGS)
+
+for (i, build) in enumerate(builds)
+    build_tarballs(i == lastindex(builds) ? non_platform_ARGS : non_reg_ARGS,
+                   name, version, build.sources, build.script, build.platforms, build.products,
+                   dependencies; julia_compat="1.10", build.kwargs...)
 end

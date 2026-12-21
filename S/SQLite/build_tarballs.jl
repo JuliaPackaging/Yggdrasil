@@ -3,12 +3,13 @@
 using BinaryBuilder, Pkg
 
 name = "SQLite"
-version = v"3.53.2"
+version = v"3.55.0"
+sqlite_version = version.major * 1_000_000 + version.minor * 10_000 + version.patch * 100
 
 # Collection of sources required to complete build
 sources = [
-    ArchiveSource("https://sqlite.org/2026/sqlite-autoconf-3530200.tar.gz",
-                  "588ad51949419a56ebe81fe56193d510c559eb94c9a57748387860b5d3069316"),
+    ArchiveSource("https://sqlite.org/2026/sqlite-autoconf-$(sqlite_version).tar.gz",
+                  "1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8"),
     FileSource("https://raw.githubusercontent.com/archlinux/svntogit-community/cf0a3337bd854104252dc1ff711e95cc8bc7ffb3/trunk/license.txt",
                "4e57d9ac979f1c9872e69799c2597eeef4c6ce7224f3ede0bf9dc8d217b1e65d";
                filename="LICENSE"),
@@ -32,6 +33,14 @@ export CPPFLAGS="-DSQLITE_ENABLE_COLUMN_METADATA=1 \
                  -DSQLITE_ENABLE_MATH_FUNCTIONS \
                  -DSQLITE_USE_URI"
 
+# Keep the library identity of the libtool builds (<= 3.48) that existing dependents link against.
+# On macOS, upstream's configure check for the version flags fails when cross-compiling.
+if [[ ${target} == *-apple-* ]]; then
+    makeflags=(LDFLAGS.libsqlite3.os-specific="-Wl,-compatibility_version,9.0.0 -Wl,-current_version,9.6.0 -Wl,-install_name,@rpath/libsqlite3.0.dylib")
+elif [[ ${target} != *-mingw* ]]; then
+    configureflags=(--soname=legacy)
+fi
+
 ./configure --prefix=${prefix} \
     --build=${MACHTYPE} \
     --host=$target \
@@ -39,9 +48,10 @@ export CPPFLAGS="-DSQLITE_ENABLE_COLUMN_METADATA=1 \
     --enable-fts3 \
     --enable-fts4 \
     --enable-fts5 \
-    --enable-rtree
-make -j${nproc}
-make install
+    --enable-rtree \
+    "${configureflags[@]}"
+make -j${nproc} "${makeflags[@]}"
+make install "${makeflags[@]}"
 install_license "${WORKSPACE}/srcdir/LICENSE"
 """
 

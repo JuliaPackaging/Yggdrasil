@@ -1,13 +1,11 @@
 using BinaryBuilder, Pkg
 
 name = "Vulkan_Headers"
-version = v"1.4.321"
-
-source = "https://github.com/KhronosGroup/Vulkan-Headers.git"
-commit = "2cd90f9d20df57eac214c148f3aed885372ddcfe"
+version = v"1.4.363"
 
 sources = [
-    GitSource(source, commit)
+    GitSource("https://github.com/KhronosGroup/Vulkan-Headers.git",
+              "6802bb4733b63ed5efd3adb308a6c885ef180ea1"; tag="v$(version)"),
 ]
 
 script = raw"""
@@ -43,4 +41,5 @@ dependencies = [
     HostBuildDependency(PackageSpec(; name="CMake_jll", version = "3.31.6")),
 ]
 
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies)
+build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
+               julia_compat="1.6")

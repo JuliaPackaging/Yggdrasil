@@ -1,0 +1,46 @@
+From 941c43dc7b480c7cbdbe331fb11b7f2d9553862f Mon Sep 17 00:00:00 2001
+From: Tim Besard <tim.besard@gmail.com>
+Date: Fri, 18 Dec 2026 12:25:40 +0100
+Subject: [PATCH 58/58] Use SLEEF's pow and pown when builtins are not
+ vectorized
+
+Without a vector math library, ENABLE_HOST_CPU_VECTORIZE_BUILTINS is off
+and the CPU kernel library takes pow and pown from libclc. Those are too
+large to be inlined into the work-item loops, so each lane makes a
+scalar call of a few hundred instructions. SLEEF's versions inline and
+vectorize instead: on a Zen 5 CPU, a kernel evaluating pow(x, 1.5f) or
+pown(x, 3) in a loop runs 17x faster with them. This affects every
+target without libmvec, SLEEF or SVML, e.g. x86-64 Windows and macOS.
+
+SLEEF's pow and pown are about as accurate as libclc's and agree with
+them on IEEE special values, so use them unless conformance is
+requested. The trigonometric functions stay with libclc, as this version
+of SLEEF has no argument reduction for large inputs.
+---
+ lib/kernel/host/CMakeLists.txt | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/lib/kernel/host/CMakeLists.txt b/lib/kernel/host/CMakeLists.txt
+index 4c62894f4..12b4e9033 100644
+--- a/lib/kernel/host/CMakeLists.txt
++++ b/lib/kernel/host/CMakeLists.txt
+@@ -349,6 +349,16 @@ if(ENABLE_HOST_CPU_VECTORIZE_BUILTINS) # implies CONFORMANCE=OFF
+     )
+ endif()  # ENABLE_HOST_CPU_VECTORIZE_BUILTINS
+ 
++# Without vectorized builtins, take pow and pown from SLEEF instead of libclc.
++# libclc's are too large to be inlined into the work-item loops, so every lane
++# makes a scalar call, while SLEEF's inline and vectorize (17x faster for a
++# loop of pow(x, 1.5f) on a Zen 5 CPU). libclc's trigonometric functions stay,
++# as this SLEEF lacks the argument reduction for large inputs.
++if(NOT ENABLE_HOST_CPU_VECTORIZE_BUILTINS AND NOT ENABLE_CONFORMANCE)
++  list(REMOVE_ITEM SOURCES_WITH_SLEEF libclc-pocl/pow.cl libclc-pocl/pown.cl)
++  list(APPEND SOURCES_WITH_SLEEF sleef-pocl/pow.cl sleef-pocl/pown.cl)
++endif()
++
+ # add conformant versions of FP16 builtins from CORE-Math library
+ if(HOST_CPU_ENABLE_CL_KHR_FP16)
+   # if VECTORIZE_BUILTINS=ON, add only those FP16 functions for which we don't have LLVM builtins
+-- 
+2.56.1
+

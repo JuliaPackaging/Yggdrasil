@@ -7,7 +7,7 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "libigc"
-version = v"2.34.4"
+version = v"2.43.9"
 
 # IGC depends on LLVM, a custom Clang, and a Khronos tool. Instead of building these pieces
 # separately, taking care to match versions and apply Intel-specific patches where needed
@@ -27,14 +27,13 @@ version = v"2.34.4"
 #       see https://github.com/intel/intel-graphics-compiler/blob/master/.github/workflows/build-IGC.yml
 #
 sources = [
-    GitSource("https://github.com/intel/intel-graphics-compiler.git", "5cebb69c84658ac2befba89f81c5ce9022f02f68" #= tag v2.34.4 =#),
-    GitSource("https://github.com/intel/opencl-clang.git", "07e7c931d8bdb38549a907cf04fd06a278f7cdce" #= branch ocl-open-160 =#),
-    # Bumped past the release to include ae16e2b4, so that we can use the LLVM SPIRV back-end
-    GitSource("https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git", "04d01b35ab3d76730c46020c6ae78a3163fc8518" #= branch llvm_release_160 =#),
-    GitSource("https://github.com/KhronosGroup/SPIRV-Tools.git", "28a883ba4c67f58a9540fb0651c647bb02883622" #= main =#),
-    GitSource("https://github.com/KhronosGroup/SPIRV-Headers.git", "9268f3057354a2cb65991ba5f38b16d81e803692"), #= main =#
-    GitSource("https://github.com/intel/vc-intrinsics.git", "27f7c4f34738f5eaf7a045b77edf8d9e034443d8" #= tag v0.25.0 =#),
-    GitSource("https://github.com/llvm/llvm-project.git", "7cbf1a2591520c2491aa35339f227775f4d3adf6" #= tag llvmorg-16.0.6 =#),
+    GitSource("https://github.com/intel/intel-graphics-compiler.git", "68759eeda7094ede9682fe61d647cf53efc3b6fd" #= tag v2.43.9 =#),
+    GitSource("https://github.com/intel/opencl-clang.git", "b953eceebb0abc6ea954a14545420e3f97540a77" #= branch ocl-open-220 =#),
+    GitSource("https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git", "67b3fc338a3ce0ebce5d249cbc437e8b36ffdeaa" #= branch llvm_release_220 =#),
+    GitSource("https://github.com/KhronosGroup/SPIRV-Tools.git", "f80351511e9c4672e284842c7b124315c511078a" #= main =#),
+    GitSource("https://github.com/KhronosGroup/SPIRV-Headers.git", "575b6512579ebde466ed3dfc04e413439d14d95d"), #= main =#
+    GitSource("https://github.com/intel/vc-intrinsics.git", "e2bb84f509f613b0e36bd131c3a90800b4fe8f88" #= tag v0.26.0 =#),
+    GitSource("https://github.com/llvm/llvm-project.git", "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1" #= tag llvmorg-22.1.8 =#),
     # patches
     DirectorySource("./bundled"),
 ]
@@ -57,11 +56,43 @@ function get_script(; debug::Bool)
         mv opencl-clang llvm-project/llvm/projects/opencl-clang
         mv SPIRV-LLVM-Translator llvm-project/llvm/projects/llvm-spirv
 
-        # Work around compilation failures
-        # https://gcc.gnu.org/bugzilla/show_bug.cgi?id=86678
-        atomic_patch -p0 patches/gcc-constexpr_assert_bug.patch
-        # Fix iterator ambiguity with C++20 and LLVM 15
+        # GCC 11 can't resolve llvm::for_each over unordered_set ranges in C++20 mode
         atomic_patch -p0 patches/fix-iterator-ambiguity.patch
+        # Don't put overflowing word/byte integer results in the accumulator
+        # https://github.com/JuliaGPU/oneAPI.jl/issues/670
+        atomic_patch -p0 patches/narrow-int-acc-dst.patch
+        # Don't erase PromoteSubByte's replacements of loop-carried i1 values
+        # https://github.com/JuliaGPU/oneAPI.jl/issues/678
+        atomic_patch -p0 patches/promote-sub-byte-visit.patch
+        # Don't leave PHIs of with.overflow results pointing at the erased intrinsic
+        # https://github.com/JuliaGPU/oneAPI.jl/issues/691
+        atomic_patch -p0 patches/legalization-overflow-phi.patch
+        # Don't merge reads of input variables that are redefined in the kernel
+        atomic_patch -p0 patches/merge-scalars-redefined-input.patch
+        # Don't let RA place a byte destination at byte 3 of a dword on Gen12LP
+        # https://github.com/intel/intel-graphics-compiler/issues/456
+        atomic_patch -p0 patches/byte-dst-root-align.patch
+        # Don't let spill offsets wrap around in HWord scratch messages on Gen12LP
+        # https://github.com/intel/intel-graphics-compiler/issues/469
+        atomic_patch -p0 patches/hword-scratch-limit.patch
+        # Don't run the post-RA spill/fill propagation on OWord spills, which it can't tell apart
+        # https://github.com/intel/intel-graphics-compiler/issues/471
+        atomic_patch -p0 patches/oword-spill-propagation.patch
+        # Address OWord spills and fills of indirect operands at the spilled variable's slot
+        # https://github.com/intel/intel-graphics-compiler/issues/472
+        atomic_patch -p0 patches/oword-spill-indirect.patch
+        # Lower 64-bit llvm.ctpop, which InstCombine creates from (x & (x - 1)) == 0
+        # https://github.com/intel/intel-graphics-compiler/issues/487
+        atomic_patch -p0 patches/ctpop-i64.patch
+        # Report kernel inputs that exceed the register file instead of asserting in vISA
+        # https://github.com/intel/intel-graphics-compiler/issues/497 (Gen12LP)
+        # https://github.com/intel/intel-graphics-compiler/issues/512 (PVC)
+        atomic_patch -p0 patches/skip-visa-after-error.patch
+        # Report kernels that compile in no SIMD size instead of leaving them out of the binary
+        atomic_patch -p0 patches/no-simd-size-error.patch
+        # Fail the build instead of asserting when kernel inputs leave no room for register allocation
+        # https://github.com/intel/intel-graphics-compiler/issues/514
+        atomic_patch -p0 patches/inputs-fill-register-file.patch
         # https://reviews.llvm.org/D64388
         sed -i '/add_subdirectory/i add_definitions(-D__STDC_FORMAT_MACROS)' intel-graphics-compiler/external/llvm/llvm.cmake
 
@@ -129,7 +160,8 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    HostBuildDependency("CMake_jll"),
+    # CMake 4 rejects the cmake_minimum_required of the bundled SPIRV-Tools
+    HostBuildDependency(PackageSpec(; name="CMake_jll", version="3.31.9")),
 ]
 
 augment_platform_block = raw"""
@@ -176,7 +208,6 @@ for platform in platforms, debug in (false, true)
     # GCC <9 triggers: https://gcc.gnu.org/bugzilla/show_bug.cgi?id=86678 (for debug)
     build_tarballs(ARGS, name, version, sources, get_script(; debug), [augmented_platform],
                    products, dependencies; preferred_gcc_version=v"11", augment_platform_block,
-                   julia_compat = "1.6", lock_microarchitecture=false)
+                   julia_compat = "1.10", lock_microarchitecture=false)
 end
 
-# bump

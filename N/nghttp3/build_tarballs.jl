@@ -1,29 +1,24 @@
-using BinaryBuilder, Pkg
-using BinaryBuilderBase: sanitize
+using BinaryBuilder2
 
 name = "nghttp3"
-version = v"1.8.0"
-llvm_version = v"13.0.1"
+version = v"1.20.0"
 
 sources = [
-    GitSource("https://github.com/ngtcp2/nghttp3.git",
-              "96ad17fd71d599b78a11e0ff635eccb7d2f6d649"),
+    # The release archive includes the git submodules and a generated configure script
+    ArchiveSource("https://github.com/ngtcp2/nghttp3/releases/download/v$(version)/nghttp3-$(version).tar.xz",
+                  "f1a1e398cf4351e9f9949165cb8e5051888762e1c69dc0b0d47deb348d1d7864"),
 ]
 
 script = raw"""
-cd ${WORKSPACE}/srcdir/nghttp3
-
-if [[ ${bb_full_target} == *-sanitize+memory* ]]; then
-    # Install msan runtime (for clang)
-    cp -rL ${libdir}/linux/* /opt/x86_64-linux-musl/lib/clang/*/lib/linux/
-fi
-
-git submodule update --init
-autoreconf -i
+cd ${WORKSPACE}/srcdir/nghttp3-*
 ./configure --prefix=${prefix} --host=${target} --build=${MACHTYPE} --enable-lib-only
-make -j${nproc} install
+make -j${nproc}
+make install
+install_license COPYING
+install -Dvm 644 lib/sfparse/COPYING ${prefix}/share/licenses/nghttp3/sfparse-COPYING
 """
 
+# BinaryBuilder2's clang comes with the msan runtime.
 platforms = supported_platforms()
 push!(platforms, Platform("x86_64", "linux"; sanitize="memory"))
 
@@ -31,12 +26,12 @@ products = [
     LibraryProduct("libnghttp3", :libnghttp3),
 ]
 
-dependencies = [
-    BuildDependency(PackageSpec(name="LLVMCompilerRT_jll",
-                                uuid="4e17d02c-6bf5-513e-be62-445f41c75a11",
-                                version=llvm_version);
-                    platforms=filter(p -> sanitize(p) == "memory", platforms))
-]
-
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat="1.6", preferred_llvm_version=llvm_version)
+build_tarballs(;
+    src_name = name,
+    src_version = version,
+    sources,
+    script,
+    platforms,
+    products,
+    julia_compat = "1.10",
+)

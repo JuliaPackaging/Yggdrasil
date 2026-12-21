@@ -3,12 +3,13 @@
 using BinaryBuilder
 
 name = "XZ"
-version = v"5.8.3"
+version = v"5.8.5"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/tukaani-project/xz",
-              "4b73f2ec19a99ef465282fbce633e8deb33691b3")
+              "4ff438ec456af147cd881dc2e168c7d555ef5b51";
+              tag="v$(version)")
 ]
 
 # Bash recipe for building across all platforms
@@ -16,10 +17,8 @@ script = raw"""
 cd $WORKSPACE/srcdir/xz*
 install_license COPYING
 
-if [[ "${target}" != "*mingw32*" ]]; then
-    # install `autopoint`
-    apk update && apk add gettext-dev po4a
-fi
+# `autogen.sh` runs `autopoint` and `po4a` on the build machine, for every target
+apk update && apk add gettext-dev po4a
 ./autogen.sh
 
 BUILD_FLAGS=(--prefix=${prefix} --build=${MACHTYPE} --host=${target} --with-pic)

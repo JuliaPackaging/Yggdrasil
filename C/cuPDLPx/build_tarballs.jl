@@ -5,13 +5,14 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 
 name = "cuPDLPx"
-version = v"0.2.9"
+version = v"0.4.1"
 
 
 sources = [
     GitSource(
         "https://github.com/MIT-Lu-Lab/cuPDLPx.git",
-        "931c94c0c3767d38b3df71514c84ccd314aa2ac7",
+        "6d8a27f8905775502e6d5f540d2ff86d1def6aa6";
+        tag = "v$(version)",
     ),
 ]
 
@@ -52,7 +53,7 @@ products = [
     # ExecutableProduct("cupdlpx", :cupdlpx),
 ]
 
-platforms = CUDA.supported_platforms(; min_version = v"12.4", max_version = v"13.1.999")
+platforms = CUDA.supported_platforms(; min_version = v"12.4")
 filter!(p -> arch(p) == "x86_64", platforms)
 
 for platform in platforms

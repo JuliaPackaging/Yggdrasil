@@ -1,12 +1,13 @@
 using BinaryBuilder, Pkg
 
 name = "liboqs"
-version = v"0.14.0"
+version = v"0.16.0"
 
 sources = [
     GitSource(
         "https://github.com/open-quantum-safe/liboqs.git",
-        "94b421ebb82405c843dba4e9aa521a56ee5a333d",
+        "5a1a854b0dc9f2141bdc771c555ee60c37950183";
+        tag = "$(version)",
     ),
 ]
 
@@ -17,7 +18,7 @@ install_license LICENSE.txt
 # The project’s helper CMake files inject -march/-mcpu/-mtune. In cross builds these
 # override the CPU/ABI chosen by the toolchain and can select unsupported ISAs or break
 # assembly. The cross toolchain should be the sole source of ISA/ABI flags, so strip them.
-LC_ALL=C sed -i.bak -E 's/-march=[^" )]+//g; s/-mcpu=[^" )]+//g; s/-mtune=[^" )]+//g' .CMake/*.cmake cmake/*.cmake 2>/dev/null || true
+LC_ALL=C sed -i -E 's/-march=[^" )]+//g; s/-mcpu=[^" )]+//g; s/-mtune=[^" )]+//g' .CMake/*.cmake
 
 EXTRA_FLAGS=()
 if [[ ${target} == *arm-linux* ]]; then
@@ -29,7 +30,7 @@ if [[ ${target} == *aarch64-apple* ]]; then
   EXTRA_FLAGS+=(-DOQS_DIST_BUILD=OFF)
 fi
 
-if [[ ${target} == *aarch64-linux* ]]; then
+if [[ ${target} == *aarch64-linux* || ${target} == aarch64-*-freebsd* ]]; then
   # Disable AES-NI optimizations to avoid target specific option mismatch
   EXTRA_FLAGS+=(-DOQS_DIST_BUILD=OFF)
   EXTRA_FLAGS+=(-DOQS_USE_AES_INSTRUCTIONS=OFF)

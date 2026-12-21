@@ -1,0 +1,86 @@
+libgcc: RISC-V: call `__udivdi3` through a local label
+
+GCC 7's `div.S` calls the global `__udivdi3` with `jal`/`j`.  Current
+binutils refuses such a call in a shared object, since the symbol could be
+preempted, so `libgcc_s.so` fails to link:
+
+  relocation R_RISCV_JAL against `__udivdi3' which may bind externally can not
+  be used when making a shared object; recompile with -fPIC
+
+Upstream fixed this in GCC 12 (Nelson Chu, libgcc ChangeLog 2021-12-06) by
+jumping to a hidden alias `__hidden___udivdi3` defined with the
+`HIDDEN_JUMPTARGET`/`HIDDEN_DEF` macros of `riscv-asm.h`, which GCC 7 does
+not have.  Jumping to a local label placed at `__udivdi3` has the same
+effect.
+
+diff --git a/libgcc/config/riscv/div.S b/libgcc/config/riscv/div.S
+--- a/libgcc/config/riscv/div.S
++++ b/libgcc/config/riscv/div.S
+@@ -39,7 +39,7 @@
+   sll    a0, a0, 32
+   sll    a1, a1, 32
+   move   t0, ra
+-  jal    __udivdi3
++  jal    .Ludivdi3
+   sext.w a0, a0
+   jr     t0
+ 
+@@ -51,7 +51,7 @@
+   srl    a0, a0, 32
+   srl    a1, a1, 32
+   move   t0, ra
+-  jal    __udivdi3
++  jal    .Ludivdi3
+   sext.w a0, a1
+   jr     t0
+ 
+@@ -73,6 +73,7 @@
+ 
+   .globl __udivdi3
+ __udivdi3:
++.Ludivdi3:
+   mv    a2, a1
+   mv    a1, a0
+   li    a0, -1
+@@ -101,7 +102,7 @@
+ __umoddi3:
+   /* Call __udivdi3(a0, a1), then return the remainder, which is in a1.  */
+   move  t0, ra
+-  jal   __udivdi3
++  jal   .Ludivdi3
+   move  a0, a1
+   jr    t0
+ 
+@@ -110,12 +111,12 @@
+   neg   a0, a0
+   bgez  a1, .L12      /* Compute __udivdi3(-a0, a1), then negate the result.  */
+   neg   a1, a1
+-  j     __udivdi3     /* Compute __udivdi3(-a0, -a1).  */
++  j     .Ludivdi3     /* Compute __udivdi3(-a0, -a1).  */
+ .L11:                 /* Compute __udivdi3(a0, -a1), then negate the result.  */
+   neg   a1, a1
+ .L12:
+   move  t0, ra
+-  jal   __udivdi3
++  jal   .Ludivdi3
+   neg   a0, a0
+   jr    t0
+ 
+@@ -125,7 +126,7 @@
+   bltz   a1, .L31
+   bltz   a0, .L32
+ .L30:
+-  jal    __udivdi3    /* The dividend is not negative.  */
++  jal    .Ludivdi3    /* The dividend is not negative.  */
+   move   a0, a1
+   jr     t0
+ .L31:
+@@ -133,7 +134,7 @@
+   bgez   a0, .L30
+ .L32:
+   neg    a0, a0
+-  jal    __udivdi3    /* The dividend is hella negative.  */
++  jal    .Ludivdi3    /* The dividend is hella negative.  */
+   neg    a0, a1
+   jr     t0
+ 

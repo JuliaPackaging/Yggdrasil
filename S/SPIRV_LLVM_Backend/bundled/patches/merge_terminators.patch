@@ -1,0 +1,144 @@
+diff --git a/lib/Target/SPIRV/SPIRVInstrInfo.td b/lib/Target/SPIRV/SPIRVInstrInfo.td
+index 66e5d2f6a626..937aea09b6d5 100644
+--- a/lib/Target/SPIRV/SPIRVInstrInfo.td
++++ b/lib/Target/SPIRV/SPIRVInstrInfo.td
+@@ -627,12 +627,15 @@ def OpFwidthCoarse: UnOp<"OpFwidthCoarse", 215>;
+ 
+ def OpPhi: Op<245, (outs ID:$res), (ins TYPE:$type, ID:$var0, ID:$block0, variable_ops),
+                   "$res = OpPhi $type $var0 $block0">;
+-def OpLoopMerge: Op<246, (outs), (ins unknown:$merge, unknown:$continue, LoopControl:$lc, variable_ops),
++// Merge instructions must immediately precede their block's branch.
++let isTerminator = 1 in {
++  def OpLoopMerge: Op<246, (outs), (ins unknown:$merge, unknown:$continue, LoopControl:$lc, variable_ops),
+                   "OpLoopMerge $merge $continue $lc">;
+-def OpLoopControlINTEL: Op<5887, (outs), (ins LoopControl:$lc, variable_ops),
++  def OpLoopControlINTEL: Op<5887, (outs), (ins LoopControl:$lc, variable_ops),
+                   "OpLoopControlINTEL $lc">;
+-def OpSelectionMerge: Op<247, (outs), (ins unknown:$merge, SelectionControl:$sc),
++  def OpSelectionMerge: Op<247, (outs), (ins unknown:$merge, SelectionControl:$sc),
+                   "OpSelectionMerge $merge $sc">;
++}
+ def OpLabel: Op<248, (outs ID:$label), (ins), "$label = OpLabel">;
+ let isBarrier = 1, isTerminator = 1, isBranch = 1 in {
+   def OpBranch: Op<249, (outs), (ins unknown:$label), "OpBranch $label">;
+diff --git a/lib/Target/SPIRV/SPIRVInstructionSelector.cpp b/lib/Target/SPIRV/SPIRVInstructionSelector.cpp
+index 8fd76c504173..0f4ec655b42d 100644
+--- a/lib/Target/SPIRV/SPIRVInstructionSelector.cpp
++++ b/lib/Target/SPIRV/SPIRVInstructionSelector.cpp
+@@ -5263,8 +5263,10 @@ bool SPIRVInstructionSelector::selectIntrinsic(Register ResVReg,
+     MIB.constrainAllUses(TII, TRI, RBI);
+     return true;
+   }
++  // Merges are terminators, so they go after any debug instructions.
+   case Intrinsic::spv_loop_merge: {
+-    auto MIB = BuildMI(BB, I, I.getDebugLoc(), TII.get(SPIRV::OpLoopMerge));
++    auto MIB = BuildMI(BB, BB.getFirstTerminator(), I.getDebugLoc(),
++                       TII.get(SPIRV::OpLoopMerge));
+     for (unsigned i = 1; i < I.getNumExplicitOperands(); ++i) {
+       if (I.getOperand(i).isMBB())
+         MIB.addMBB(I.getOperand(i).getMBB());
+@@ -5275,16 +5277,16 @@ bool SPIRVInstructionSelector::selectIntrinsic(Register ResVReg,
+     return true;
+   }
+   case Intrinsic::spv_loop_control_intel: {
+-    auto MIB =
+-        BuildMI(BB, I, I.getDebugLoc(), TII.get(SPIRV::OpLoopControlINTEL));
++    auto MIB = BuildMI(BB, BB.getFirstTerminator(), I.getDebugLoc(),
++                       TII.get(SPIRV::OpLoopControlINTEL));
+     for (unsigned J = 1; J < I.getNumExplicitOperands(); ++J)
+       MIB.addImm(foldImm(I.getOperand(J), MRI));
+     MIB.constrainAllUses(TII, TRI, RBI);
+     return true;
+   }
+   case Intrinsic::spv_selection_merge: {
+-    auto MIB =
+-        BuildMI(BB, I, I.getDebugLoc(), TII.get(SPIRV::OpSelectionMerge));
++    auto MIB = BuildMI(BB, BB.getFirstTerminator(), I.getDebugLoc(),
++                       TII.get(SPIRV::OpSelectionMerge));
+     assert(I.getOperand(1).isMBB() &&
+            "operand 1 to spv_selection_merge must be a basic block");
+     MIB.addMBB(I.getOperand(1).getMBB());
+diff --git a/test/CodeGen/SPIRV/loop-merge-machine-cse.ll b/test/CodeGen/SPIRV/loop-merge-machine-cse.ll
+new file mode 100644
+index 000000000000..f829f7dae401
+--- /dev/null
++++ b/test/CodeGen/SPIRV/loop-merge-machine-cse.ll
+@@ -0,0 +1,32 @@
++; RUN: llc -verify-machineinstrs -O2 -mtriple=spirv64-unknown-unknown %s -o - | FileCheck %s
++; RUN: %if spirv-tools %{ llc -O2 -mtriple=spirv64-unknown-unknown %s -o - -filetype=obj | spirv-val %}
++
++; MachineCSE hoists the `or` into the loop header, but not past the OpLoopMerge.
++
++; CHECK:      OpPhi
++; CHECK-NOT:  OpLabel
++; CHECK:      OpBitwiseOr
++; CHECK-NOT:  OpLabel
++; CHECK:      OpLoopMerge %[[#]] %[[#]] DontUnroll
++; CHECK-NEXT: OpBranchConditional
++
++define spir_kernel void @k(i1 %c, ptr addrspace(1) %out) {
++entry:
++  br label %header
++
++exit:
++  %r = or i64 %i, 1
++  store i64 %r, ptr addrspace(1) %out
++  ret void
++
++header:
++  %i = phi i64 [ %i.next, %latch ], [ 0, %entry ]
++  br i1 %c, label %latch, label %exit
++
++latch:
++  %i.next = or i64 %i, 1
++  br label %header, !llvm.loop !0
++}
++
++!0 = distinct !{!0, !1}
++!1 = !{!"llvm.loop.unroll.disable"}
+diff --git a/test/CodeGen/SPIRV/structurizer/selection-merge-machine-cse.ll b/test/CodeGen/SPIRV/structurizer/selection-merge-machine-cse.ll
+new file mode 100644
+index 000000000000..00b80a16f413
+--- /dev/null
++++ b/test/CodeGen/SPIRV/structurizer/selection-merge-machine-cse.ll
+@@ -0,0 +1,40 @@
++; RUN: llc -verify-machineinstrs -O2 -mtriple=spirv-unknown-vulkan1.3-compute %s -o - | FileCheck %s
++; RUN: %if spirv-tools %{ llc -O2 -mtriple=spirv-unknown-vulkan1.3-compute %s -o - -filetype=obj | spirv-val --target-env vulkan1.3 %}
++
++; MachineCSE hoists the `add` into the entry, but not past the OpSelectionMerge.
++
++; CHECK:      OpFunction
++; CHECK-NEXT: OpLabel
++; CHECK-NOT:  OpLabel
++; CHECK:      OpIAdd
++; CHECK-NOT:  OpLabel
++; CHECK:      OpSelectionMerge %[[#]] None
++; CHECK-NEXT: OpBranchConditional
++
++@gs = internal addrspace(3) global i32 poison, align 4
++
++define void @main() #0 {
++entry:
++  %i = load volatile i32, ptr addrspace(3) @gs
++  %c = icmp ne i32 %i, 1
++  br i1 %c, label %first, label %middle
++
++first:
++  %a = add i32 %i, 4
++  store volatile i32 %a, ptr addrspace(3) @gs
++  br label %middle
++
++middle:
++  store volatile i32 %i, ptr addrspace(3) @gs
++  br i1 %c, label %second, label %end
++
++second:
++  %b = add i32 %i, 4
++  store volatile i32 %b, ptr addrspace(3) @gs
++  br label %end
++
++end:
++  ret void
++}
++
++attributes #0 = { "hlsl.numthreads"="1,1,1" "hlsl.shader"="compute" }

@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Erwei Wang <erweiw@xilinx.com>
+Date: Sat, 12 Dec 2026 04:40:35 +0000
+Subject: [PATCH] [AIEVec] Floor vector shrsi; keep mixed-width subf operand
+ order (#4182)
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4182 (merged after v1.5.0)
+
+ .../Transforms/VectorToAIEVecConversions.cpp  | 139 +++++++++---------
+ .../VectorToAIEVec/test-shrsi-floor.mlir      |  90 ++++++++++++
+ .../VectorToAIEVec/test-sub-aie2p.mlir        |  16 ++
+ 3 files changed, 178 insertions(+), 67 deletions(-)
+ create mode 100644 test/Conversion/VectorToAIEVec/test-shrsi-floor.mlir
+
+diff --git a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+index 52cb9a3..d2028c7 100644
+--- a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
++++ b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+@@ -2389,9 +2389,15 @@ struct LowerVectorAddOrSubOpToAIEVecAddElemOrSubElemOp
+                                             /*isResAcc*/ true);
+           }
+ 
+-          auto elemOp = DstOpTy::create(
+-              rewriter, srcOp.getLoc(), upsOp->getResult(0).getType(),
+-              upsOp->getResult(0), castOp->getResult(0));
++          // A subtraction is not symmetric: keep its operands in order.
++          Value elemLhs = upsOp->getResult(0);
++          Value elemRhs = castOp->getResult(0);
++          if constexpr (std::is_same_v<SrcOpTy, arith::SubFOp>)
++            if (!lhsExt)
++              std::swap(elemLhs, elemRhs);
++          auto elemOp =
++              DstOpTy::create(rewriter, srcOp.getLoc(),
++                              upsOp->getResult(0).getType(), elemLhs, elemRhs);
+ 
+           rewriter.replaceOpWithNewOp<aievec::CastOp>(
+               srcOp, srcOp.getType(), elemOp.getResult(), /*isResAcc*/ false);
+@@ -4753,9 +4759,55 @@ using ComputeBorOpPattern =
+ using ComputeBandOpPattern =
+     ComputeBandAndBorOpPattern<arith::AndIOp, aievec::BandOp>;
+ 
++// The shift of a vector shift as the i32 the SRS takes: a constant splat, or
++// the lane or scalar an aievec broadcast repeats.
++static std::optional<Value> getShiftValue(Value rhs, OpBuilder &rewriter,
++                                          Location loc) {
++  Type i32 = rewriter.getI32Type();
++  DenseIntElementsAttr splat;
++  if (matchPattern(rhs, m_Constant(&splat)) && splat.isSplat())
++    return arith::ConstantOp::create(
++               rewriter, loc,
++               rewriter.getI32IntegerAttr(
++                   splat.getSplatValue<APInt>().getSExtValue()))
++        .getResult();
++  Value shift;
++  if (auto bcastOp = rhs.getDefiningOp<aievec::BroadcastOp>()) {
++    auto idx = arith::ConstantOp::create(
++        rewriter, loc, rewriter.getI32IntegerAttr(bcastOp.getIdx()));
++    shift = aievec::ExtElemOp::create(
++        rewriter, loc, getElementTypeOrSelf(bcastOp.getType()), bcastOp, idx);
++  } else if (auto bcastOp = rhs.getDefiningOp<aievec::BroadcastScalarOp>()) {
++    shift = bcastOp.getSource();
++  } else {
++    return std::nullopt;
++  }
++  if (shift.getType() != i32)
++    shift = arith::ExtSIOp::create(rewriter, loc, i32, shift);
++  return shift;
++}
++
++// SRS rounds by the core's rounding mode. With the bits a right shift drops
++// cleared it has nothing to round, so it gives the floor shrsi defines.
++static Value clearShiftedOutBits(OpBuilder &rewriter, Location loc, Value vec,
++                                 Value shift) {
++  auto vecType = cast<VectorType>(vec.getType());
++  Type elType = vecType.getElementType();
++  Value keep = arith::ShLIOp::create(
++      rewriter, loc,
++      arith::ConstantOp::create(rewriter, loc,
++                                rewriter.getIntegerAttr(shift.getType(), -1)),
++      shift);
++  if (keep.getType() != elType)
++    keep = arith::TruncIOp::create(rewriter, loc, elType, keep);
++  auto keepBcast =
++      aievec::BroadcastScalarOp::create(rewriter, loc, vecType, keep);
++  return arith::AndIOp::create(rewriter, loc, vec, keepBcast);
++}
++
+ // Convert arith.shrsi to a combination of aievec.ups and aievec.srs to compute
+-// arithmetic right shift for integer types. Currently, only support the shift
+-// value with a broadcast vector.
++// arithmetic right shift for integer types. The shift is a broadcast lane or
++// scalar, or a constant splat.
+ struct ComputeSignedIntRightShiftOpPattern
+     : OpConversionPattern<arith::ShRSIOp> {
+   using OpConversionPattern::OpConversionPattern;
+@@ -4773,47 +4825,36 @@ struct ComputeSignedIntRightShiftOpPattern
+     if (laneSize * elWidth != 512)
+       return failure();
+ 
+-    auto bcastOp =
+-        dyn_cast<aievec::BroadcastOp>(adaptor.getRhs().getDefiningOp());
+-    if (!bcastOp)
+-      return failure();
+-
+-    auto constOp =
+-        arith::ConstantOp::create(rewriter, bcastOp.getLoc(),
+-                                  rewriter.getI32IntegerAttr(bcastOp.getIdx()));
+-    auto extElemOp = aievec::ExtElemOp::create(
+-        rewriter, bcastOp.getLoc(), scalarType, bcastOp, constOp.getResult());
+     Location loc = rsOp.getLoc();
++    std::optional<Value> shift = getShiftValue(adaptor.getRhs(), rewriter, loc);
++    if (!shift)
++      return failure();
++    Value lhs = clearShiftedOutBits(rewriter, loc, adaptor.getLhs(), *shift);
+ 
+     // The vector with v64int8 type can be divided into two v32int8 vectors and
+     // be processed individually and be concatenated at the end.
+     if (elWidth == 8) {
+       VectorType halfSrcType = createVectorType(laneSize / 2, scalarType);
+-      auto rsOpLow = aievec::ExtOp::create(rewriter, loc, halfSrcType,
+-                                           adaptor.getLhs(), 0);
+-      auto rsOpHigh = aievec::ExtOp::create(rewriter, loc, halfSrcType,
+-                                            adaptor.getLhs(), 1);
++      auto rsOpLow = aievec::ExtOp::create(rewriter, loc, halfSrcType, lhs, 0);
++      auto rsOpHigh = aievec::ExtOp::create(rewriter, loc, halfSrcType, lhs, 1);
+       Type accType = getVectorOpDestType(halfSrcType, /*AIE2 =*/true);
+       auto upsOpLow =
+           aievec::UPSOp::create(rewriter, loc, accType, rsOpLow.getResult());
+-      auto srsOpLow =
+-          aievec::SRSOp::create(rewriter, loc, halfSrcType,
+-                                upsOpLow.getResult(), extElemOp.getResult());
++      auto srsOpLow = aievec::SRSOp::create(rewriter, loc, halfSrcType,
++                                            upsOpLow.getResult(), *shift);
+       auto upsOpHigh =
+           aievec::UPSOp::create(rewriter, loc, accType, rsOpHigh.getResult());
+-      auto srsOpHigh =
+-          aievec::SRSOp::create(rewriter, loc, halfSrcType,
+-                                upsOpHigh.getResult(), extElemOp.getResult());
++      auto srsOpHigh = aievec::SRSOp::create(rewriter, loc, halfSrcType,
++                                             upsOpHigh.getResult(), *shift);
+       SmallVector<Value> inputSources = {srsOpLow.getResult(),
+                                          srsOpHigh.getResult()};
+       rewriter.replaceOpWithNewOp<aievec::ConcatOp>(rsOp, srcType,
+                                                     inputSources);
+     } else {
+       Type accType = getVectorOpDestType(srcType, /*AIE2 =*/true);
+-      auto upsOp =
+-          aievec::UPSOp::create(rewriter, loc, accType, adaptor.getLhs());
+-      rewriter.replaceOpWithNewOp<aievec::SRSOp>(
+-          rsOp, srcType, upsOp.getResult(), extElemOp.getResult());
++      auto upsOp = aievec::UPSOp::create(rewriter, loc, accType, lhs);
++      rewriter.replaceOpWithNewOp<aievec::SRSOp>(rsOp, srcType,
++                                                 upsOp.getResult(), *shift);
+     }
+ 
+     return success();
+@@ -4940,34 +4981,6 @@ struct ShiftClampTruncToSRSPattern : OpConversionPattern<arith::TruncIOp> {
+                                        PatternBenefit benefit = 2)
+       : OpConversionPattern(context, benefit) {}
+ 
+-  // Try to extract the shift amount from the right operand of shrsi.
+-  // Accepts either a constant splat vector or an aievec.broadcast of a
+-  // constant.
+-  static std::optional<Value>
+-  getShiftValue(Value rhs, ConversionPatternRewriter &rewriter, Location loc) {
+-    // Case 1: constant splat vector
+-    if (auto constOp = rhs.getDefiningOp<arith::ConstantOp>()) {
+-      auto denseAttr = dyn_cast<DenseIntElementsAttr>(constOp.getValue());
+-      if (denseAttr && denseAttr.isSplat()) {
+-        int64_t shiftVal = denseAttr.getSplatValue<APInt>().getSExtValue();
+-        return arith::ConstantOp::create(rewriter, loc,
+-                                         rewriter.getI32IntegerAttr(shiftVal))
+-            .getResult();
+-      }
+-    }
+-    // Case 2: aievec.broadcast
+-    if (auto bcastOp = dyn_cast<aievec::BroadcastOp>(rhs.getDefiningOp())) {
+-      auto constOp = arith::ConstantOp::create(
+-          rewriter, bcastOp.getLoc(),
+-          rewriter.getI32IntegerAttr(bcastOp.getIdx()));
+-      return aievec::ExtElemOp::create(rewriter, bcastOp.getLoc(),
+-                                       rewriter.getI32Type(), bcastOp,
+-                                       constOp.getResult())
+-          .getResult();
+-    }
+-    return std::nullopt;
+-  }
+-
+   LogicalResult
+   matchAndRewrite(arith::TruncIOp truncOp, OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const override {
+@@ -5210,16 +5223,8 @@ struct LowerScalarShRSIToAIEVecUPSSRS : OpConversionPattern<arith::ShRSIOp> {
+     auto lhsBcast = aievec::BroadcastScalarOp::create(rewriter, loc, vecType,
+                                                       adaptor.getLhs());
+ 
+-    // SRS rounds by the core's rounding mode; with the shifted-out bits
+-    // cleared it has nothing to round, so the result is the floor shrsi
+-    // defines.
+-    auto allOnes = arith::ConstantOp::create(
+-        rewriter, loc, rewriter.getIntegerAttr(intType, -1));
+-    auto keep = arith::ShLIOp::create(rewriter, loc, allOnes, adaptor.getRhs());
+-    auto keepBcast =
+-        aievec::BroadcastScalarOp::create(rewriter, loc, vecType, keep);
+-    auto cleared =
+-        arith::AndIOp::create(rewriter, loc, lhsBcast.getResult(), keepBcast);
++    Value cleared = clearShiftedOutBits(rewriter, loc, lhsBcast.getResult(),
++                                        adaptor.getRhs());
+ 
+     // UPS: vector<16xi32> -> accumulator type (vector<16xi64>)
+     Type accType = getVectorOpDestType(vecType, /*AIE2=*/true);
+diff --git a/test/Conversion/VectorToAIEVec/test-shrsi-floor.mlir b/test/Conversion/VectorToAIEVec/test-shrsi-floor.mlir
+new file mode 100644
+index 0000000..627cdec
+--- /dev/null
++++ b/test/Conversion/VectorToAIEVec/test-shrsi-floor.mlir
+@@ -0,0 +1,90 @@
++//===- test-shrsi-floor.mlir -----------------------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2p" -split-input-file | FileCheck %s
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2" -split-input-file | FileCheck %s
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2p" --convert-aievec-to-llvm="aie-target=aie2p" -split-input-file | FileCheck %s --check-prefix=LLVM
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2" --convert-aievec-to-llvm="aie-target=aie2" -split-input-file | FileCheck %s --check-prefix=LLVM
++
++// A vector arith.shrsi is an SRS of the upshifted input. SRS rounds by the
++// core's rounding mode, so the bits the shift drops are cleared first and the
++// result is the floor shrsi defines whatever that mode is.
++
++// A constant splat shift.
++// CHECK-LABEL: func.func @splat_i32
++// CHECK-SAME: (%[[A:.*]]: vector<16xi32>)
++// CHECK-DAG: %[[S:.*]] = arith.constant 3 : i32
++// CHECK-DAG: %[[K:.*]] = arith.constant -8 : i32
++// CHECK: %[[M:.*]] = aievec.broadcast_scalar %[[K]] : i32, vector<16xi32>
++// CHECK: %[[C:.*]] = arith.andi %[[A]], %[[M]] : vector<16xi32>
++// CHECK: %[[U:.*]] = aievec.ups %[[C]] {{.*}} : vector<16xi32>, vector<16xi64>
++// CHECK: %[[R:.*]] = aievec.srs %[[U]], %[[S]] : vector<16xi64>, i32, vector<16xi32>
++// CHECK: return %[[R]]
++// CHECK-NOT: arith.shrsi
++func.func @splat_i32(%a: vector<16xi32>) -> vector<16xi32> {
++  %c = arith.constant dense<3> : vector<16xi32>
++  %0 = arith.shrsi %a, %c : vector<16xi32>
++  return %0 : vector<16xi32>
++}
++
++// -----
++
++// A shift known only at run time, broadcast from a scalar.
++// CHECK-LABEL: func.func @scalar_i32
++// CHECK-SAME: (%[[A:.*]]: vector<16xi32>, %[[S:.*]]: i32)
++// CHECK: %[[ONES:.*]] = arith.constant -1 : i32
++// CHECK: %[[K:.*]] = arith.shli %[[ONES]], %[[S]] : i32
++// CHECK: %[[M:.*]] = aievec.broadcast_scalar %[[K]] : i32, vector<16xi32>
++// CHECK: %[[C:.*]] = arith.andi %[[A]], %[[M]] : vector<16xi32>
++// CHECK: %[[U:.*]] = aievec.ups %[[C]] {{.*}} : vector<16xi32>, vector<16xi64>
++// CHECK: aievec.srs %[[U]], %[[S]] : vector<16xi64>, i32, vector<16xi32>
++// CHECK-NOT: arith.shrsi
++func.func @scalar_i32(%a: vector<16xi32>, %s: i32) -> vector<16xi32> {
++  %b = vector.broadcast %s : i32 to vector<16xi32>
++  %0 = arith.shrsi %a, %b : vector<16xi32>
++  return %0 : vector<16xi32>
++}
++
++// -----
++
++// The SRS shift is i32 whatever the element width.
++// CHECK-LABEL: func.func @splat_i16
++// CHECK-SAME: (%[[A:.*]]: vector<32xi16>)
++// CHECK-DAG: %[[S:.*]] = arith.constant 2 : i32
++// CHECK: %[[C:.*]] = arith.andi %[[A]], %{{.*}} : vector<32xi16>
++// CHECK: %[[U:.*]] = aievec.ups %[[C]] {{.*}} : vector<32xi16>, vector<32xi32>
++// CHECK: aievec.srs %[[U]], %[[S]] : vector<32xi32>, i32, vector<32xi16>
++// LLVM-LABEL: func.func @splat_i16
++// LLVM-NOT: llvm.bitcast %{{.*}} : i16 to i32
++// LLVM: "xllvm.intr.{{.*}}.v32.acc32.srs"(%{{.*}}, %{{.*}}, %{{.*}}) : (vector<{{.*}}>, i32, i32) -> vector<32xi16>
++// CHECK-NOT: arith.shrsi
++func.func @splat_i16(%a: vector<32xi16>) -> vector<32xi16> {
++  %c = arith.constant dense<2> : vector<32xi16>
++  %0 = arith.shrsi %a, %c : vector<32xi16>
++  return %0 : vector<32xi16>
++}
++
++// -----
++
++// 64 lanes of i8 shift as two halves of 32; the mask covers all 64.
++// CHECK-LABEL: func.func @splat_i8
++// CHECK-SAME: (%[[A:.*]]: vector<64xi8>)
++// CHECK-DAG: %[[S:.*]] = arith.constant 1 : i32
++// CHECK: %[[C:.*]] = arith.andi %[[A]], %{{.*}} : vector<64xi8>
++// CHECK: aievec.ext %[[C]] {index = 0 : i8}
++// CHECK: aievec.ext %[[C]] {index = 1 : i8}
++// CHECK-COUNT-2: aievec.srs %{{.*}}, %[[S]] : vector<{{.*}}>, i32, vector<32xi8>
++// CHECK: aievec.concat
++// CHECK-NOT: arith.shrsi
++// LLVM-LABEL: func.func @splat_i8
++// LLVM-NOT: llvm.bitcast %{{.*}} : i8 to i32
++// LLVM-COUNT-2: "xllvm.intr.{{.*}}.v32.acc32.srs"(%{{.*}}, %{{.*}}, %{{.*}}) : (vector<{{.*}}>, i32, i32) -> vector<32xi8>
++func.func @splat_i8(%a: vector<64xi8>) -> vector<64xi8> {
++  %c = arith.constant dense<1> : vector<64xi8>
++  %0 = arith.shrsi %a, %c : vector<64xi8>
++  return %0 : vector<64xi8>
++}
+diff --git a/test/Conversion/VectorToAIEVec/test-sub-aie2p.mlir b/test/Conversion/VectorToAIEVec/test-sub-aie2p.mlir
+index 5e824e8..8e0ee39 100644
+--- a/test/Conversion/VectorToAIEVec/test-sub-aie2p.mlir
++++ b/test/Conversion/VectorToAIEVec/test-sub-aie2p.mlir
+@@ -63,6 +63,22 @@ func.func @vecsubf_bf16_f32_mixed(%arg0: vector<16xbf16>, %arg1: vector<16xf32>)
+   return %2 : vector<16xf32>
+ }
+ 
++// The same with the extension on the subtrahend: the operands keep their
++// order.
++// CHECK-LABEL: func @vecsubf_f32_bf16_mixed(
++// CHECK-SAME: %[[LHS:.*]]: vector<16xf32>,
++// CHECK-SAME: %[[RHS:.*]]: vector<16xbf16>)
++func.func @vecsubf_f32_bf16_mixed(%arg0: vector<16xf32>, %arg1: vector<16xbf16>) -> vector<16xf32> {
++  // CHECK:  %[[RUPS:.*]] = aievec.ups %[[RHS]] {shift = 0 : i8} : vector<16xbf16>, vector<16xf32>
++  // CHECK:  %[[LCAST:.*]] = aievec.cast %[[LHS]] {isResAcc = true} : vector<16xf32>, vector<16xf32>
++  // CHECK:  %[[SUB:.*]] = aievec.sub_elem %[[LCAST]], %[[RUPS]] : vector<16xf32>
++  // CHECK:  %[[CAST:.*]] = aievec.cast %[[SUB]] {isResAcc = false} : vector<16xf32>, vector<16xf32>
++  // CHECK:  return %[[CAST]] : vector<16xf32>
++  %1 = arith.extf %arg1 : vector<16xbf16> to vector<16xf32>
++  %2 = arith.subf %arg0, %1 : vector<16xf32>
++  return %2 : vector<16xf32>
++}
++
+ // 8-wide bf16 sub is below the AIE2P native lane widths (16, 32). Each
+ // operand is repeated to v16bf16, the standard UPS+SubElem+SRS bf16 path
+ // runs, and the lower 8 lanes are extracted.

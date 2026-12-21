@@ -1,42 +1,42 @@
 using BinaryBuilder
 
 name = "pixi"
-version = v"0.63.2"
-gitsha = "7a53925d6fa0bdc1019d17648f6e6aaa3ee02c9b"
+version = v"0.84.2"
+gitsha = "98cc736a9ba6e7e15f19abd59ff45ba805f712bd"
 
 # Collection of sources required to build pixi
 sources = [
     # the tarballs do not include the license, so we get the repo too
-    GitSource("https://github.com/prefix-dev/pixi.git", gitsha, unpack_target="repo"),
+    GitSource("https://github.com/prefix-dev/pixi.git", gitsha; tag="v$(version)", unpack_target="repo"),
     # pre-build tarballs, which only contain the executable
     FileSource(
         "https://github.com/prefix-dev/pixi/releases/download/v$version/pixi-aarch64-apple-darwin.tar.gz",
-        "28fca5e7335b5f6b5b05acb9f83b61fa65e27e5dd69fe7a1750aa884ea4163cb",
+        "039d4b48c7e17bc62a36faa2af1b13d0d187f5dd6e8fea17e0587302438df6e6",
         filename="pixi-aarch64-apple-darwin20.tar.gz",
     ),
     FileSource(
         "https://github.com/prefix-dev/pixi/releases/download/v$version/pixi-x86_64-apple-darwin.tar.gz",
-        "85ea41d0310acd8e13edf4923b65c101fc3fc5f8d2ee48d85d64f2bcd9781830",
+        "a633a4f8276955b73248397c17ce77380eb7133dc96c54bc271239b7dc9b8837",
         filename="pixi-x86_64-apple-darwin14.tar.gz",
     ),
     FileSource(
         "https://github.com/prefix-dev/pixi/releases/download/v$version/pixi-aarch64-pc-windows-msvc.zip",
-        "7df325a6ca158676a75710e16b20d3b621234852cdc9e733ee9c523b37abc3a9",
+        "2c8d16e4f1a3600e587c0157ddb25f9a046b41da275e2125f0384e94841a45e6",
         filename="pixi-aarch64-w64-mingw32.zip",
     ),
     FileSource(
         "https://github.com/prefix-dev/pixi/releases/download/v$version/pixi-x86_64-pc-windows-msvc.zip",
-        "8a2e31c293ce0a308c2dcf3fae599465bdc97dbd8eefbd320e8ae6cf22de9262",
+        "aa4f02efac31566176d639007e65a36740aa7b56c22673c44ecfd2611e7a6b2c",
         filename="pixi-x86_64-w64-mingw32.zip",
     ),
     FileSource(
         "https://github.com/prefix-dev/pixi/releases/download/v$version/pixi-aarch64-unknown-linux-musl.tar.gz",
-        "dbde6dbc2806602171e17305ce005e1aed519f2f2461a7cafd0093e92b7e7681",
+        "0957b6352d077bb3ffcce913f90b1e6cfbc6b98888a45d59ee2910e8c4811110",
         filename="pixi-aarch64-linux-gnu.tar.gz",
     ),
     FileSource(
         "https://github.com/prefix-dev/pixi/releases/download/v$version/pixi-x86_64-unknown-linux-musl.tar.gz",
-        "b2a9e26bb6c80fe00618a02e7198dec222e1fbcec61e04c11b6e6538089ab100",
+        "6d2a576bde0a7b26533a068fec0aea6e4ee21c36668efc1dc73fce90110906ae",
         filename="pixi-x86_64-linux-gnu.tar.gz",
     ),
 ]

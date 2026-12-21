@@ -1,5 +1,5 @@
-version = v"1.29.0"
-api_version = v"1.16.0"
+version = v"1.34.0"
+api_version = v"1.19.0"
 
 # Collection of sources required to build this package
 #
@@ -7,5 +7,5 @@ api_version = v"1.16.0"
 # which are versioned independently.
 sources = BinaryBuilder.AbstractSource[
     GitSource("https://github.com/oneapi-src/level-zero.git",
-              "b77ced661af97104f5cda03d49596274392f6aa4"), # tag v1.29.0
+              "934714b278f850d164627eeaaa043eee02785a9e"), # tag v1.34.0
 ]

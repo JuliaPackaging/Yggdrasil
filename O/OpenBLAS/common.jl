@@ -4,6 +4,10 @@ using BinaryBuilderBase: sanitize
 # Collection of sources required to build OpenBLAS
 function openblas_sources(version::VersionNumber; kwargs...)
     openblas_version_sources = Dict(
+        v"0.3.34" => [
+            ArchiveSource("https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34.tar.gz",
+                          "cd7e129868320cc2d033afa920e31202dfe0b8066a5b66661900ccc0f197dfed")
+        ],
         v"0.3.33" => [
             ArchiveSource("https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.33/OpenBLAS-0.3.33.tar.gz",
                           "6761af1d9f5d353ab4f0b7497be2643313b36c8f31caec0144bfef198e71e6ab")
@@ -213,8 +217,10 @@ function openblas_script(;num_64bit_threads::Integer=32, openblas32::Bool=false,
         # Old GCC versions, with libgfortran3, can't build for newer
         # microarchitectures, let's just use the generic one
         flags+=(TARGET=ARMV8)
-    elif [[ ${target} == arm-* ]]; then
+    elif [[ ${bb_full_target} == armv7l-* ]]; then
         flags+=(TARGET=ARMV7)
+    elif [[ ${bb_full_target} == armv6l-* ]]; then
+        flags+=(TARGET=ARMV6)
     elif [[ ${target} == powerpc64le-* ]]; then
         flags+=(TARGET=POWER8 DYNAMIC_ARCH=1)
     elif [[ ${target} == riscv64-* ]]; then

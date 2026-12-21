@@ -1,10 +1,11 @@
 using BinaryBuilder, Pkg
 
 name = "Notcurses"
-version = v"3.0.17"
+version = v"3.0.18"
 sources = [
     GitSource("https://github.com/dankamongmen/notcurses",
-              "77672788db0765ab868abafebbaadd8cfe133781"),
+              "9a508f418cd4f45327acb8e2a5fdc4708476f24b";
+              tag="v$(version)"),
     DirectorySource("bundled"),
 ]
 
@@ -89,7 +90,7 @@ products = [
 # Dependencies that must be installed before this package can be built.
 llvm_version = v"13.0.1+1"
 dependencies = [
-    Dependency("FFMPEG_jll"; compat="8.0.1"),
+    Dependency("FFMPEG_jll"; compat="9.1.0"),
     Dependency("Ncurses_jll"; compat="6.6"),
     Dependency("libdeflate_jll"; compat="1.25"),
     Dependency("libunistring_jll"; compat="1.4.1"),
@@ -99,5 +100,7 @@ dependencies = [
                     platforms=[Platform("aarch64", "macos")]),
 ]
 
+# GCC 12 to match FFMPEG_jll and x265_jll: linking against libx265 needs the
+# newer libstdc++ (GLIBCXX_3.4.29).
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               julia_compat="1.6", preferred_gcc_version=v"7", preferred_llvm_version=llvm_version)
+               julia_compat="1.10", preferred_gcc_version=v"12", preferred_llvm_version=llvm_version)

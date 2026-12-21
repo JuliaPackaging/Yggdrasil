@@ -1,32 +1,58 @@
-using BinaryBuilder
+using BinaryBuilder2
 
 name = "UserNSSandbox"
-version = v"2025.01.28"
+version = v"2026.12.4"
 
-# Collection of sources required to complete build
+# Sandbox.jl's user namespace launcher from `deps/`, and what the macOS helper
+# (SandboxVM_jll) runs in its Linux VM: the VM's init, and a static mke2fs that formats
+# the persist image
 sources = [
-    GitSource("https://github.com/staticfloat/Sandbox.jl.git",
-              "9cca34dfcfb94be677938259e4c12b06630ce910"),
+    GitSource("https://github.com/JuliaContainerization/Sandbox.jl.git",
+              "1867ee88fe927cae1c82e84c258b2998344428bf"),
+    # v1.47.3
+    GitSource("https://github.com/tytso/e2fsprogs.git",
+              "da631e117dcf8797bfda0f48bdaa05ac0fbcf7af"),
+    DirectorySource("./bundled"),
 ]
 
-# Bash recipe for building across all platforms
 script = raw"""
 cd ${WORKSPACE}/srcdir/Sandbox.jl/deps
-mkdir -p ${bindir}
-make -j$(nproc)
+make -j${nproc}
 install -Dvm 755 userns_sandbox ${bindir}/sandbox
-install -Dvm 755 userns_overlay_probe ${bindir}/overlay_probe
-install_license /usr/share/licenses/MIT
+install -Dvm 755 sandbox_init ${bindir}/sandbox_init
+install_license ${WORKSPACE}/srcdir/Sandbox.jl/LICENSE.md
+
+cd ${WORKSPACE}/srcdir/e2fsprogs
+# upstream e186308220, after 1.47.4: libblkid doesn't build against musl on 32-bit targets
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/e2fsprogs-musl-syscall.patch
+# its build tools run on the build machine
+export BUILD_CC=${HOSTCC}
+./configure --prefix=${prefix} --build=${MACHTYPE} --host=${target} --disable-nls \
+    --disable-fsck --disable-uuidd --disable-debugfs --disable-imager --disable-resizer \
+    --disable-defrag --disable-tdb --disable-backtrace --disable-fuse2fs \
+    --without-libarchive LDFLAGS=-static
+make -j${nproc} libs
+make -j${nproc} -C misc mke2fs
+install -Dvm 755 misc/mke2fs ${bindir}/mke2fs
+install_license NOTICE
 """
 
-# We only build for Linux
-platforms = filter(p -> Sys.islinux(p), supported_platforms())
+# User namespaces and overlayfs are Linux-only
+platforms = filter(Sys.islinux, supported_platforms())
 
-# The products that we will ensure are always built
+# Sandbox.jl looks the binaries up by these names
 products = [
     ExecutableProduct("sandbox", :sandbox),
-    ExecutableProduct("overlay_probe", :overlay_probe),
+    ExecutableProduct("sandbox_init", :sandbox_init),
+    ExecutableProduct("mke2fs", :mke2fs),
 ]
 
-# Dependencies that must be installed before this package can be built
-build_tarballs(ARGS, name, version, sources, script, platforms, products, Dependency[]; julia_compat="1.6")
+build_tarballs(;
+    src_name = name,
+    src_version = version,
+    sources,
+    script,
+    platforms,
+    products,
+    julia_compat = "1.6",
+)

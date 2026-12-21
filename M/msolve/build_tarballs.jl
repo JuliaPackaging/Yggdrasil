@@ -3,16 +3,16 @@
 using BinaryBuilder, Pkg
 
 name = "msolve"
-upstream_version = v"0.10.0"
+upstream_version = v"0.11.0"
 
-version_offset = v"0.0.1"
+version_offset = v"0.0.0"
 version = VersionNumber(upstream_version.major*100+version_offset.major,
                         upstream_version.minor*100+version_offset.minor,
                         upstream_version.patch*100+version_offset.patch)
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/algebraic-solving/msolve.git", "0441849e0655a901dcbbae7aa78b714bd7cafbe6")
+    GitSource("https://github.com/algebraic-solving/msolve.git", "cc044551f8e202d00691990fd3fd0b1226a88ea2"; tag="v$(upstream_version)")
 ]
 
 # Bash recipe for building across all platforms
@@ -20,8 +20,14 @@ script = raw"""
 cd $WORKSPACE/srcdir/msolve/
 ./autogen.sh
 
-ac_cv_func_malloc_0_nonnull=yes ac_cv_func_realloc_0_nonnull=yes ./configure --with-gnu-ld --prefix=${prefix} --build=${MACHTYPE} --host=${target}
-make -j${nprocs}
+ac_cv_func_malloc_0_nonnull=yes \
+ac_cv_func_realloc_0_nonnull=yes \
+./configure \
+    --with-gnu-ld \
+    --prefix=${prefix} \
+    --build=${MACHTYPE} \
+    --host=${target}
+make -j${nproc}
 make install
 """
 

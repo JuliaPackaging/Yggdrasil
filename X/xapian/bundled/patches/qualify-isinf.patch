@@ -1,0 +1,14 @@
+Qualify isinf to avoid ambiguity between glibc and libstdc++ on GCC 5.
+The unqualified call was introduced in https://github.com/xapian/xapian/commit/f7457f5aaa8042c711a8913dd4f95ec27ff7e3c4.
+
+--- a/common/serialise-double.cc
++++ b/common/serialise-double.cc
+@@ -69,7 +69,7 @@ static int base256ify_double(double &v) {
+     if (rare(!isfinite(v))) {
+ 	// frexp() returns an unspecified exponent for infinities and NaN so
+ 	// we need to special case these.
+-	if (isinf(v)) {
++	if (std::isinf(v)) {
+ 	    // Map infinities to maximum representable finite value with the
+ 	    // same sign.
+ 	    v = v > 0 ? DBL_MAX : -DBL_MAX;

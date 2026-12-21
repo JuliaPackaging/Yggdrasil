@@ -1,32 +1,37 @@
-# Note that this script can accept some limited command-line arguments, run
-# `julia build_tarballs.jl --help` to see a usage message.
-using BinaryBuilder, Pkg
+using BinaryBuilder2
 
 name = "Deno"
-version = v"2.8.3"
+version = v"2.9.9"
 
 release_url = "https://github.com/denoland/deno/releases/download/v$version"
 
-# Collection of sources required to complete build
+# Upstream's prebuilt binaries, each unpacked into a directory named after Deno's triplet
 sources = [
-    ArchiveSource("$release_url/deno-x86_64-unknown-linux-gnu.zip", "30455b845ffa6082209c3590269c910ad3b7efdf28c9879afd4006c47ae54197"; unpack_target="x86_64-linux-gnu"),
-    ArchiveSource("$release_url/deno-aarch64-unknown-linux-gnu.zip", "d4589cc1ffcbf1995c92a0127d932aaf832ac70cfdcc6d5b7bf38043cf303575"; unpack_target="aarch64-linux-gnu"),
-    ArchiveSource("$release_url/deno-x86_64-apple-darwin.zip", "4254ec12123cfcf88b87703d7acf092a1ea024bdf9be8dd3cd9d4474761cb74e"; unpack_target="x86_64-apple-darwin14"),
-    ArchiveSource("$release_url/deno-aarch64-apple-darwin.zip", "88b350be928fdba0e5d8142ff7c101a17133426371e3cf5ed0e0f74e62476f6c"; unpack_target="aarch64-apple-darwin20"),
-    ArchiveSource("$release_url/deno-x86_64-pc-windows-msvc.zip", "7fdd1f42e6b0855421ecf27bb406e2492ade1087c85e30ebf0deab6280ea743c"; unpack_target="x86_64-w64-mingw32"),
-    ArchiveSource("$release_url/deno_src.tar.gz", "f5aad48de4230de51a3c4125e325c798d49bc1543a7cd1ad9662eff39dc510e5"),
+    ArchiveSource("$release_url/deno-x86_64-unknown-linux-gnu.zip", "96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909"; target="x86_64-unknown-linux-gnu"),
+    ArchiveSource("$release_url/deno-aarch64-unknown-linux-gnu.zip", "038787cef2029b4c8260abfea17bbfd7b7af2d62e023d4d629d0006848c36df1"; target="aarch64-unknown-linux-gnu"),
+    ArchiveSource("$release_url/deno-x86_64-apple-darwin.zip", "a9b39ef1fb1839eb3a5c37573f3967ce43be4ea0cc0592cacec7a924b2f9e6cb"; target="x86_64-apple-darwin"),
+    ArchiveSource("$release_url/deno-aarch64-apple-darwin.zip", "09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f"; target="aarch64-apple-darwin"),
+    ArchiveSource("$release_url/deno-x86_64-pc-windows-msvc.zip", "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade"; target="x86_64-pc-windows-msvc"),
+    # Only for the license
+    ArchiveSource("$release_url/deno_src.tar.gz", "c48174b9df60e734a2748b8c3b12d2302b26ab83675b2d1a7f1d79ac1b9edf01"),
 ]
 
-# Bash recipe for building across all platforms
 script = raw"""
 cd ${WORKSPACE}/srcdir/
 install_license deno/LICENSE.md
-mkdir "${bindir}"
-install -m 755 "${target}/deno${exeext}" "${bindir}"
+
+# Without a C toolchain `${exeext}` is not set
+case "${target}" in
+    aarch64-apple-darwin*) deno_dir=aarch64-apple-darwin;      deno_exe=deno ;;
+    aarch64-linux-gnu*)    deno_dir=aarch64-unknown-linux-gnu; deno_exe=deno ;;
+    x86_64-apple-darwin*)  deno_dir=x86_64-apple-darwin;       deno_exe=deno ;;
+    x86_64-linux-gnu*)     deno_dir=x86_64-unknown-linux-gnu;  deno_exe=deno ;;
+    x86_64-w64-mingw32*)   deno_dir=x86_64-pc-windows-msvc;    deno_exe=deno.exe ;;
+    *) echo "Unsupported target ${target}" >&2; exit 1 ;;
+esac
+install -Dvm 755 "${deno_dir}/${deno_exe}" "${bindir}/${deno_exe}"
 """
 
-# These are the platforms we will build for by default, unless further
-# platforms are passed in on the command line
 platforms = [
     Platform("x86_64", "linux"; libc="glibc"),
     Platform("aarch64", "linux"; libc="glibc"),
@@ -35,14 +40,26 @@ platforms = [
     Platform("x86_64", "windows"),
 ]
 
-# The products that we will ensure are always built
 products = [
-    ExecutableProduct("deno", :deno)
+    ExecutableProduct("deno", :deno),
 ]
 
-# Dependencies that must be installed before this package can be built
-dependencies = Dependency[
-]
-
-# Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.6")
+build_tarballs(;
+    src_name = name,
+    src_version = version,
+    sources,
+    script,
+    platforms,
+    products,
+    # Nothing is compiled, we only repackage upstream's binaries
+    host_toolchains = [HostToolsToolchain()],
+    target_toolchains = [],
+    audit_config = platform -> AuditConfig(;
+        # Upstream's binaries need glibc 2.27 on Linux and macOS 12 on macOS, newer than
+        # BinaryBuilder2's glibc floor and its macOS 11.1 SDK allow
+        check_runtime_requirements = Sys.iswindows(platform),
+        # Upstream's macOS binaries link against the system's /usr/lib/libiconv.2.dylib
+        extra_system_libraries = Sys.isapple(platform) ? ["libiconv.2.dylib"] : String[],
+    ),
+    julia_compat = "1.10",
+)

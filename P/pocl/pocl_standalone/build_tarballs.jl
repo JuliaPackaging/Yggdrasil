@@ -17,21 +17,24 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 # Like `pocl_next` this is a JIT build, so it needs no run-time clang/lld/llvm-spirv tooling.
 
 name = "pocl_standalone"
-version = v"7.2.0"
-llvm_version = v"20.1.2"
+# upstream's 7.2 maintenance branch plus our patch series; bumped past 7.2 when the series
+# changes API (7.2.1 added cl_pocl_cpu_compute_units, 7.2.2 removed it again, 7.2.3 adds
+# cl_pocl_host_kernel)
+version = v"7.2.3"
+llvm_version = v"22.1.1"
+macos_sdk_version = "11.0"
 
 # Build
 
 # Collection of sources required to complete build
 sources = [
     DirectorySource("./bundled"),
-    GitSource("https://github.com/JuliaGPU/pocl",
-              "33dde9515606b5965cc4aa1280d189497bfaa17a"),
+    GitSource("https://github.com/pocl/pocl",
+              "0a8861d1b989a926dcdf506aeed69d0de2394274"), # release_next (v7.2 + backports)
     # vendored SPIR-V translator, built as a static library against our LLVM (see
-    # common.jl); this commit is the LLVM-20.1-compatible revision (matches
-    # LLVM_full_jll 20.1.2).
+    # common.jl); this is the latest LLVM-22.1 maintenance revision.
     GitSource("https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git",
-              "dee371987a59ed8654083c09c5f1d5c54f5db318"),
+              "0e67244861402a51b071414d7cb231a052b1ce03"),
 ]
 
 #=
@@ -61,12 +64,9 @@ filter!(p -> !(arch(p) == "i686" && os(p) == "windows"), platforms)
 
 include("../common.jl")
 
-# LLVM 20 was built against the macOS 10.14 SDK, so ship it. We only use the
-# helper for the (centralized) SDK source; the install itself is done
-# non-destructively in common.jl, which extracts the SDK to a scratch dir and
-# redirects the toolchain at it, rather than overwriting the read-only sys-root
-# (whose `System` tree can no longer be `rm`'d on the current rootfs).
-sources = vcat(sources, get_macos_sdk_sources("10.14"))
+# LLVM 22 requires macOS 11.0. The shared helper installs the SDK and redirects
+# the toolchain without modifying the read-only rootfs.
+sources, macos_sdk_script = require_macos_sdk(macos_sdk_version, sources, "")
 
 # The products that we will ensure are always built
 products = [
@@ -87,7 +87,17 @@ dependencies = [
     HostBuildDependency(PackageSpec(name="LLVM_full_jll", version=string(llvm_version))),
     BuildDependency(PackageSpec(name="LLVM_full_jll", version=string(llvm_version))),
     Dependency("Hwloc_jll"),
-    Dependency("Zstd_jll"), # our LLVM 20 build has LLVM_ENABLE_ZSTD=ON
+    xml2_build_dependency(platforms), # see common.jl
+    Dependency("Zstd_jll"), # our LLVM 22 build has LLVM_ENABLE_ZSTD=ON
+    # Vectorize OpenCL math builtins via SLEEF's libmvec-ABI library (libsleefgnuabi), which
+    # the in-process JIT dlopens at run time (see common.jl for the matching CMake flags). Only
+    # on x86_64/aarch64 Linux and FreeBSD, the ELF targets where LLVM maps a veclib *and*
+    # SLEEF_jll ships libsleefgnuabi (macOS has no GNUABI variant, Windows has no SLEEF_jll).
+    # This has to be declared here, not per platform in the loop below: the JLL's Project.toml
+    # comes from the last (registering) `build_tarballs` call, which isn't one of these.
+    Dependency("SLEEF_jll"; platforms=filter(platforms) do p
+        (Sys.islinux(p) || Sys.isfreebsd(p)) && arch(p) in ["x86_64", "aarch64"]
+    end),
 ]
 
 builds = []
@@ -95,18 +105,10 @@ for platform in platforms
     should_build_platform(triplet(platform)) || continue
 
     platform_sources = deepcopy(sources)
-    platform_dependencies = deepcopy(dependencies)
-
-    # Vectorize OpenCL math builtins via SLEEF's libmvec-ABI / SLEEF compat library
-    # (libsleefgnuabi), which the in-process JIT dlopens at run time (see common.jl for the
-    # matching CMake flags). Gated to x86_64/aarch64 on the ELF OSes where LLVM maps a veclib
-    # *and* SLEEF_jll ships libsleefgnuabi: Linux and FreeBSD (not macOS -- no GNUABI on
-    # Mach-O -- and not Windows -- no SLEEF_jll). Even though this is the "standalone"
-    # (JLL-dependency-free in spirit) build, a dynamic SLEEF_jll dep is the natural fit: the
-    # JIT resolves _ZGV* symbols by dlopen, not by static linking.
-    if (Sys.islinux(platform) || Sys.isfreebsd(platform)) && arch(platform) in ["x86_64", "aarch64"]
-        push!(platform_dependencies, Dependency("SLEEF_jll"))
+    if needs_aarch64_isel_fix(platform)
+        push!(platform_sources, aarch64_isel_fix_source)
     end
+    platform_dependencies = deepcopy(dependencies)
 
     # On Windows we now link PoCL with the Clang/lld toolchain, but still build against this
     # GCC's MinGW sysroot and libstdc++, so its version must stay compatible with the
@@ -139,9 +141,13 @@ end
 
 for (i,build) in enumerate(builds)
     build_tarballs(i == lastindex(builds) ? non_platform_ARGS : non_reg_ARGS,
-                   name, version, build.sources, build_script(true),
+                   name, version, build.sources, macos_sdk_script * build_script(true),
                    [build.platform], products, build.dependencies;
                    build.preferred_gcc_version,
                    preferred_llvm_version=Base.thismajor(llvm_version),
-                   julia_compat="1.6", init_block=init_block(true))
+                   # libpocl needs the libgcc_s of GCC 12 (for its FP16 helpers), which Julia
+                   # bundles since 1.8; 1.10 is the oldest version the users of these JLLs support
+                   julia_compat="1.10", init_block=init_block(true))
 end
+
+# Build trigger: 27

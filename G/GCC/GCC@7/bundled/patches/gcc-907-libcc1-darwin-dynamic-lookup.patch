@@ -1,0 +1,108 @@
+From: Iain Sandoe <iain@sandoe.co.uk>
+Date: Wed, 18 Nov 2020 10:06:03 +0000
+Subject: [PATCH] libcc1: link the plugins with -undefined dynamic_lookup on Darwin
+
+libcc1plugin and libcp1plugin are loaded into cc1/cc1plus and use their
+symbols (fancy_abort, ...), which on Darwin must be allowed to stay undefined
+when linking the bundle. Without this the darwin-hosted GCC fails to build:
+
+  Undefined symbols for architecture x86_64:
+    "fancy_abort(char const*, int, char const*)", referenced from: ...
+  make[2]: *** [Makefile:468: libcc1plugin.la] Error 1
+
+Backport of the libcc1 part of upstream GCC commit 3d29d0d630c
+("Darwin : Update libtool and dependencies for Darwin20 [PR97865]", GCC 11,
+also in GCC 9.4/10.3), with the generated files edited by hand.
+
+diff --git a/libcc1/configure b/libcc1/configure
+--- a/libcc1/configure
++++ b/libcc1/configure
+@@ -604,6 +604,8 @@
+ LIBOBJS
+ ENABLE_PLUGIN_FALSE
+ ENABLE_PLUGIN_TRUE
++DARWIN_DYNAMIC_LOOKUP_FALSE
++DARWIN_DYNAMIC_LOOKUP_TRUE
+ libsuffix
+ GMPINC
+ WERROR
+@@ -14540,6 +14542,19 @@
+ $as_echo "$libcc1_cv_lib_sockets" >&6; }
+ LIBS="$LIBS $libcc1_cv_lib_sockets"
+ 
++case "$host" in
++  *-*-darwin*) darwin_dynamic_lookup=yes ;;
++  *) darwin_dynamic_lookup=no ;;
++esac
++ if test $darwin_dynamic_lookup = yes; then
++  DARWIN_DYNAMIC_LOOKUP_TRUE=
++  DARWIN_DYNAMIC_LOOKUP_FALSE='#'
++else
++  DARWIN_DYNAMIC_LOOKUP_TRUE='#'
++  DARWIN_DYNAMIC_LOOKUP_FALSE=
++fi
++
++
+ # If any of these functions are missing, simply don't bother building
+ # this plugin.
+ # Check for plugin support
+@@ -14875,6 +14890,10 @@
+   as_fn_error "conditional \"am__fastdepCXX\" was never defined.
+ Usually this means the macro was only invoked conditionally." "$LINENO" 5
+ fi
++if test -z "${DARWIN_DYNAMIC_LOOKUP_TRUE}" && test -z "${DARWIN_DYNAMIC_LOOKUP_FALSE}"; then
++  as_fn_error "conditional \"DARWIN_DYNAMIC_LOOKUP\" was never defined.
++Usually this means the macro was only invoked conditionally." "$LINENO" 5
++fi
+ if test -z "${ENABLE_PLUGIN_TRUE}" && test -z "${ENABLE_PLUGIN_FALSE}"; then
+   as_fn_error "conditional \"ENABLE_PLUGIN\" was never defined.
+ Usually this means the macro was only invoked conditionally." "$LINENO" 5
+diff --git a/libcc1/configure.ac b/libcc1/configure.ac
+--- a/libcc1/configure.ac
++++ b/libcc1/configure.ac
+@@ -102,6 +102,12 @@
+ ])
+ LIBS="$LIBS $libcc1_cv_lib_sockets"
+ 
++case "$host" in
++  *-*-darwin*) darwin_dynamic_lookup=yes ;;
++  *) darwin_dynamic_lookup=no ;;
++esac
++AM_CONDITIONAL(DARWIN_DYNAMIC_LOOKUP, test $darwin_dynamic_lookup = yes)
++
+ # If any of these functions are missing, simply don't bother building
+ # this plugin.
+ GCC_ENABLE_PLUGINS
+diff --git a/libcc1/Makefile.am b/libcc1/Makefile.am
+--- a/libcc1/Makefile.am
++++ b/libcc1/Makefile.am
+@@ -25,6 +25,9 @@
+ CPPFLAGS_FOR_C = $(CPPFLAGS_FOR_C_FAMILY) -I $(srcdir)/../gcc/c
+ CPPFLAGS_FOR_CXX = $(CPPFLAGS_FOR_C_FAMILY) -I $(srcdir)/../gcc/cp
+ AM_CXXFLAGS = $(WARN_FLAGS) $(WERROR) $(visibility)
++if DARWIN_DYNAMIC_LOOKUP
++AM_CXXFLAGS += -Wl,-undefined,dynamic_lookup
++endif
+ override CXXFLAGS := $(filter-out -fsanitize=address,$(CXXFLAGS))
+ override LDFLAGS := $(filter-out -fsanitize=address,$(LDFLAGS))
+ # Can be simplified when libiberty becomes a normal convenience library.
+diff --git a/libcc1/Makefile.in b/libcc1/Makefile.in
+--- a/libcc1/Makefile.in
++++ b/libcc1/Makefile.in
+@@ -52,6 +52,7 @@
+ build_triplet = @build@
+ host_triplet = @host@
+ target_triplet = @target@
++@DARWIN_DYNAMIC_LOOKUP_TRUE@am__append_1 = -Wl,-undefined,dynamic_lookup
+ subdir = .
+ DIST_COMMON = ChangeLog $(srcdir)/Makefile.in $(srcdir)/Makefile.am \
+ 	$(top_srcdir)/configure $(am__configure_deps) \
+@@ -292,7 +293,7 @@
+ 
+ CPPFLAGS_FOR_C = $(CPPFLAGS_FOR_C_FAMILY) -I $(srcdir)/../gcc/c
+ CPPFLAGS_FOR_CXX = $(CPPFLAGS_FOR_C_FAMILY) -I $(srcdir)/../gcc/cp
+-AM_CXXFLAGS = $(WARN_FLAGS) $(WERROR) $(visibility)
++AM_CXXFLAGS = $(WARN_FLAGS) $(WERROR) $(visibility) $(am__append_1)
+ # Can be simplified when libiberty becomes a normal convenience library.
+ libiberty_normal = ../libiberty/libiberty.a
+ libiberty_noasan = ../libiberty/noasan/libiberty.a

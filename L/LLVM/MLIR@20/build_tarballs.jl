@@ -1,6 +1,6 @@
 name = "MLIR"
-llvm_full_version = v"20.1.8+0"
-libllvm_version = v"20.1.8+0"
+llvm_full_version = v"20.1.8+2"
+libllvm_version = v"20.1.8+1"
 
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
@@ -33,7 +33,7 @@ non_reg_ARGS = filter(arg -> arg != "--register", non_platform_ARGS)
 for (i, build) in enumerate(builds)
     build_tarballs(i == lastindex(builds) ? non_platform_ARGS : non_reg_ARGS,
                    build...;
-                   skip_audit=true, julia_compat="1.12",
+                   skip_audit=true, julia_compat="1.12 - 1.13",
                    augment_platform_block)
 end
 #!

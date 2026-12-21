@@ -1,0 +1,15 @@
+Include <sys/uio.h> for struct iovec; <bits/types/struct_iovec.h> needs glibc 2.26
+
+diff --git a/prov/lpp/include/linux/klpp/klpp_shared.h b/prov/lpp/include/linux/klpp/klpp_shared.h
+index 2a18e25..e533208 100644
+--- a/prov/lpp/include/linux/klpp/klpp_shared.h
++++ b/prov/lpp/include/linux/klpp/klpp_shared.h
+@@ -11,7 +11,7 @@
+ #include <stddef.h>
+ #include <unistd.h>
+ #include <linux/types.h>
+-#include <bits/types/struct_iovec.h>
++#include <sys/uio.h>
+ #include "klpp_shared_ringbuf.h"
+ 
+ static inline uint32_t jhash(const void *key, uint32_t length, uint32_t initval);

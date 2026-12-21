@@ -1,10 +1,11 @@
 using BinaryBuilder, Pkg
 
 name = "blockSQP2"
-version = v"0.1.2"
+version = v"0.2.2"
 sources = [
-    GitSource("https://github.com/ReWittmann/blockSQP2.git", "fa8dd689fb2e180e956bea35a5104c4f7cfd5aeb"),
+    GitSource("https://github.com/ReWittmann/blockSQP2.git", "686c461fe89a468c51b2ed8989933c04750dfdaa"),
 ]
+
 
 const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
@@ -45,6 +46,7 @@ mkdir ${prefix}/share/licenses/qpOASES
 cp ${WORKSPACE}/srcdir/blockSQP2/blockSQP2/dep/modified_qpOASES/LICENSE ${prefix}/share/licenses/qpOASES/LICENSE
 """
 
+
 sources, script = require_macos_sdk("26.1", sources, script)
 #Macos sdk 15.0+ is too large to fit in the 1G space available, so mount more.
 mount_command = raw"""
@@ -71,7 +73,7 @@ products = [
 dependencies = [
     Dependency(PackageSpec(name="MUMPS_seq_jll",
                 uuid="d7ed1dd3-d0ae-5e8e-bfb4-87a502085b8d"),
-                compat="500.800.200"),
+                compat="500.900.100"),
     # Already pulled in by MUMPS_seq_jll:
     # Dependency(PackageSpec(name="libblastrampoline_jll", 
     #             uuid="8e850b90-86db-534c-a0d3-1478176c7d93"), 
@@ -80,12 +82,12 @@ dependencies = [
     #              but link libblastrampoline.
     Dependency(PackageSpec(name="OpenBLAS32_jll",
                 uuid="656ef2d0-ae68-5445-9ca0-591084a874a2"),
-                compat="0.3.30"),
+                compat="0.3.34"),
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll",
                 uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")),
     HostBuildDependency(PackageSpec(; name="CMake_jll"))
     ]
 
-
+# OpenBLAS32 is built with GCC 13 on powerpc64le.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-        julia_compat="1.9", preferred_gcc_version=v"11")
+        julia_compat="1.11", preferred_gcc_version=v"13")

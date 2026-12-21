@@ -1,0 +1,44 @@
+libcpp, libdecnumber, intl: take `ar` from the environment
+
+These Makefiles hardcode `AR = ar`, so the build and host copies of these
+libraries are archived with whatever `ar` is on `PATH`, if any, rather than
+the build or host `ar` the top-level Makefile exports as `AR`.  Our build
+environment has only prefixed tools (`x86_64-linux-gnu-ar`, ...), so
+cross compilers fail with `ar: command not found`.  Use `?=` so the exported
+`AR` wins.  Upstream fixed libcpp and libdecnumber in GCC 11 (2020-05-23,
+"Makefile.in (AR): Substitute @AR@") with `AC_CHECK_TOOL(AR, ar)` in their
+`configure.ac`.
+
+--- a/intl/Makefile.in
++++ b/intl/Makefile.in
+@@ -36,7 +36,7 @@
+ localedir = $(datadir)/locale
+ aliaspath = $(localedir)
+ 
+-AR = ar
++AR ?= ar
+ ACLOCAL = @ACLOCAL@
+ AUTOCONF = @AUTOCONF@
+ AUTOHEADER = @AUTOHEADER@
+--- a/libcpp/Makefile.in
++++ b/libcpp/Makefile.in
+@@ -25,7 +25,7 @@
+ top_builddir = .
+ VPATH = @srcdir@
+ INSTALL = @INSTALL@
+-AR = ar
++AR ?= ar
+ ARFLAGS = cru
+ ACLOCAL = @ACLOCAL@
+ AUTOCONF = @AUTOCONF@
+--- a/libdecnumber/Makefile.in
++++ b/libdecnumber/Makefile.in
+@@ -25,7 +25,7 @@
+ top_builddir = .
+ VPATH = @srcdir@
+ INSTALL = @INSTALL@
+-AR = ar
++AR ?= ar
+ ARFLAGS = cru
+ ACLOCAL = @ACLOCAL@
+ AUTOCONF = @AUTOCONF@

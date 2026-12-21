@@ -1,0 +1,52 @@
+Send datagrams for a socket that the guest connected from its peer, the host at the
+socket's own port: the guest kernel drops anything else (`vsock_check_source`), so a
+connected UDP socket, as glibc uses for DNS, never saw a reply.
+https://github.com/libkrun/libkrunfw/issues/157
+
+--- a/src/devices/src/virtio/vsock/tsi_dgram.rs
++++ b/src/devices/src/virtio/vsock/tsi_dgram.rs
+@@ -37,6 +37,7 @@
+     pub status: ProxyStatus,
+     sendto_addr: Option<SockaddrStorage>,
+     listening: bool,
++    connected: bool,
+     family: AddressFamily,
+     mem: GuestMemoryMmap,
+     queue: Arc<Mutex<VirtQueue>>,
+@@ -105,6 +106,7 @@
+             status: ProxyStatus::Idle,
+             sendto_addr: None,
+             listening: false,
++            connected: false,
+             family,
+             mem,
+             queue,
+@@ -121,11 +123,18 @@
+             "init_pkt: id={}, src_port={}, dst_port={}",
+             self.id, self.local_port, self.peer_port
+         );
++        // The guest kernel only gives a connected socket datagrams from its peer, the
++        // host at the socket's own port.
++        let (src_cid, src_port) = if self.connected {
++            (uapi::VSOCK_HOST_CID, self.peer_port)
++        } else {
++            (self.cid, 0)
++        };
+         pkt.set_op(uapi::VSOCK_OP_RW)
+-            .set_src_cid(self.cid)
++            .set_src_cid(src_cid)
+             .set_dst_cid(uapi::VSOCK_HOST_CID)
+             .set_dst_port(self.peer_port)
+-            .set_src_port(0)
++            .set_src_port(src_port)
+             .set_type(uapi::VSOCK_TYPE_DGRAM)
+             .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
+             .set_fwd_cnt(self.tx_cnt.0);
+@@ -249,6 +258,7 @@
+             Ok(()) => {
+                 debug!("connect: Connected");
+                 self.status = ProxyStatus::Connected;
++                self.connected = true;
+                 0
+             }
+             Err(e) => {

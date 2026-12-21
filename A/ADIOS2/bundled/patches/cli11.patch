@@ -1,0 +1,11 @@
+--- a/thirdparty/CLI11/CLI11_wrapper/include/CLI/CLI.hpp
++++ b/thirdparty/CLI11/CLI11_wrapper/include/CLI/CLI.hpp
+@@ -10027,7 +10027,7 @@
+ 
+     for(const Option_p &opt : options_) {
+         if(opt->get_callback_priority() == priority) {
+-            if((*opt) && !opt->get_callback_run()) {
++            if((!opt->empty() || opt->get_force_callback()) && !opt->get_callback_run()) {
+                 opt->run_callback();
+             }
+         }

@@ -1,5 +1,6 @@
 # Ignore intermediate and final build products
 build/
+archive/
 */**/build
 */**/products
 
@@ -7,7 +8,16 @@ build/
 *.swp
 
 # Ignore meta.json files
-meta.json
+*.meta.json
+*.platform.list
+*.platforms.list
+*.reuse.json
+*.julia_compat
+
+# Ignore what the load check packages
+/jll-depot.tar.gz
+/jll-artifacts/
 
 .DS_Store
 
+.agents/mcp-bb-sandbox/Manifest.toml

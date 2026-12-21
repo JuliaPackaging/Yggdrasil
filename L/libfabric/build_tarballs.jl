@@ -1,28 +1,31 @@
 using BinaryBuilder, Pkg
 
 name = "libfabric"
-version = v"1.22.0"
-# Note: Version 2.0.0 seems to require glibc 2.26, which is newer than our default dependency.
-# We shouldn't switch just yet.
-# version = v"2.0.0"
+version = v"2.7.0"
 
 sources = [
-    GitSource("https://github.com/ofiwg/libfabric", "159219639b7fd69d140892120121bbb4d694e295"), # 1.22.0
-    # GitSource("https://github.com/ofiwg/libfabric", "2ee68f6051e90a59d7550d94a331fdf5e038db90"), # 2.0.0
+    GitSource("https://github.com/ofiwg/libfabric", "9011331bb34bb90b38a7aad53857df4430c5db45"; tag="v$(version)"),
+    DirectorySource("./bundled"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/libfabric
+
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/lpp-struct-iovec.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/o-tmpfile.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/musl-headers.patch
 
 args=(--with-dlopen)
 if [[ ${target} == *freebsd* ]]; then
     # verbs on FreeBSD requires the Linux kernel header files
     # (Maybe a cross-compiling bug?)
     args+=(--enable-verbs=no)
+    # The lpp provider and the monitor hook need Linux kernel headers and
+    # filesystem magic numbers, which configure does not check for
+    args+=(--enable-lpp=no --enable-monitor=no)
 fi
 
 ./autogen.sh
-# export CPPFLAGS=-I${prefix}/usr/include
 ./configure --build=${MACHTYPE} --host=${target} --prefix=${prefix} ${args[@]}
 make -j${nproc}
 make install
@@ -36,12 +39,7 @@ products = [
     LibraryProduct("libfabric", :libfabric),
 ]
 
-# # Platforms where we need a newer glibc
-# glibc_platforms = filter(p -> Sys.islinux(p) && arch(p) == "x86_64", platforms)
-
 dependencies = [
-    # # We need the header file `bits/types/struct_iovec.h` that was added in glibc 2.26
-    # BuildDependency(PackageSpec(name="Glibc_jll", version="2.34")),#; platforms=glibc_platforms),
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll", uuid="e66e0078-7015-5450-92f7-15fbd957f2ae")),
 ]
 

@@ -3,14 +3,14 @@
 using BinaryBuilder
 
 name = "Libglvnd"
-version = v"1.7.0"
+version = v"1.7.1"
 # We bumped the version number to build for riscv64
-ygg_version = v"1.7.1"
+ygg_version = v"1.7.2"
 
 # Collection of sources required to build Libglvnd
 sources = [
     ArchiveSource("https://gitlab.freedesktop.org/glvnd/libglvnd/-/archive/v$(version)/libglvnd-v$(version).tar.gz",
-                  "2b6e15b06aafb4c0b6e2348124808cbd9b291c647299eaaba2e3202f51ff2f3d"),
+                  "35e2829c5ade9191a27b11eb152c61ea7886fbb7b6ea76e46a88dd9dcc32b34a"),
 ]
 
 # Bash recipe for building across all platforms
@@ -65,4 +65,4 @@ dependencies = [
 
 # Build the tarballs.
 build_tarballs(ARGS, name, ygg_version, sources, script, platforms, products, dependencies;
-               julia_compat="1.6")
+               julia_compat="1.10")

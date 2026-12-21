@@ -1,15 +1,13 @@
 using BinaryBuilder
 
-const YGGDRASIL_DIR = "../.."
-include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
-
 name = "Glib"
-version = v"2.86.3"
+# Odd minor versions are development versions; skip them
+version = v"2.90.3"
 
 # Collection of sources required to build Glib
 sources = [
     ArchiveSource("https://ftp.gnome.org/pub/gnome/sources/glib/$(version.major).$(version.minor)/glib-$(version).tar.xz",
-                  "b3211d8d34b9df5dca05787ef0ad5d7ca75dec998b970e1aab0001d229977c65"),
+                  "03210c169b2e5f122fd7e12070c7423f4fbf9139cecdeb9c6a11ef4d46773574"),
     DirectorySource("bundled"),
 ]
 
@@ -21,6 +19,11 @@ install_license COPYING
 # meson shouldn't be so opinionated (mesonbuild/meson#4542 is incomplete)
 sed -i '/Werror=unused-command-line-argument/d' /usr/lib/python3.9/site-packages/mesonbuild/compilers/mixins/clang.py
 
+# tell meson about the target system
+if [[ "${target}" == *-darwin* ]]; then
+    sed -i "/^\[host_machine\]/a subsystem = 'macos'" "$MESON_TARGET_TOOLCHAIN"
+fi
+
 if [[ "${target}" == *-freebsd* ]]; then
     # Adapt patch relative to `xattr` from
     # http://cvsweb.netbsd.org/bsdweb.cgi/pkgsrc/devel/glib2/patches/patch-meson.build?rev=1.2&content-type=text/x-cvsweb-markup.
@@ -28,6 +31,15 @@ if [[ "${target}" == *-freebsd* ]]; then
     #     Don't fail if getxattr is not available. The code is already ready
     #     for this case with some small configure changes.
     atomic_patch -p1 ../patches/freebsd-have_xattr.patch
+fi
+
+if [[ "${target}" == *-mingw32* ]]; then
+    # gwin32packageparser.c needs windows.applicationmodel.core.h (WinRT/UWP
+    # headers), which this mingw-w64 toolchain shard lacks. It's only used for
+    # UWP package-identity enumeration (gwin32appinfo.c's uwp_package_cb call),
+    # not core GLib functionality, so stub it out when the header is missing
+    # rather than failing the whole build.
+    cp ../files/gwin32packageparser.c gio/gwin32packageparser.c
 fi
 
 mkdir build_glib && cd build_glib
@@ -61,8 +73,6 @@ ninja -j${nproc} --verbose
 ninja install
 """
 
-sources, script = require_macos_sdk("10.13", sources, script)
-
 # These are the platforms we will build for by default, unless further
 # platforms are passed in on the command line
 platforms = supported_platforms()
@@ -91,4 +101,4 @@ dependencies = [
 
 # Build the tarballs, and possibly a `build.jl` as well.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               clang_use_lld=false, julia_compat="1.6", preferred_gcc_version=v"6")
+               clang_use_lld=false, julia_compat="1.10", preferred_gcc_version=v"6")

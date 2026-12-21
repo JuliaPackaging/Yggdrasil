@@ -7,12 +7,12 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "NEO"
-version = v"26.18.38308"#.1
+version = v"26.44.40734"#.8
 
 # Collection of sources required to build this package.
 sources = [
     GitSource("https://github.com/intel/compute-runtime.git",
-              "82aab87fc932edc0558a0302d545a5bcc22edf41"),
+              "77d21ec752a6abd7f1b34c85decbff25766b64aa"), # tag 26.44.40734.8
     # patches
     DirectorySource("./bundled"),
 ]
@@ -22,6 +22,10 @@ function get_script(; debug::Bool)
     raw"""
         # Fix OpenCL ICD installation to use prefix instead of /etc
         atomic_patch -p0 ./patches/install_to_prefix.patch
+        # Make SIGSEGV handler chaining thread-safe (intel/compute-runtime#1009)
+        atomic_patch -p0 ./patches/page_fault_handler_thread_local.patch
+        # Forget freed shared USM that was made resident (intel/compute-runtime@1390935)
+        atomic_patch -p0 ./patches/drop_freed_shared_make_resident.patch
         mkdir -p tmpdir
         export TMPDIR=$(pwd)/tmpdir
         export CCACHE_TEMPDIR=$(pwd)/tmpdir
@@ -42,6 +46,9 @@ function get_script(; debug::Bool)
         # Need C++20
         CMAKE_FLAGS+=(-DCMAKE_CXX_STANDARD=20)
 
+        # glibc 2.17's headers predate MAP_FIXED_NOREPLACE (Linux 4.17)
+        CMAKE_FLAGS+=(-DCMAKE_CXX_FLAGS=-DMAP_FIXED_NOREPLACE=0x100000)
+
         # Release build for best performance
         CMAKE_FLAGS+=(-DCMAKE_BUILD_TYPE=""" * (debug ? "Debug" : "Release") * raw""")
 
@@ -61,7 +68,7 @@ function get_script(; debug::Bool)
         CMAKE_FLAGS+=(-DDISABLE_LIBVA:Bool=true)
 
         # additional hardware support
-        CMAKE_FLAGS+=(-DNEO_ENABLE_i915_PRELIM_DETECTION=TRUE)
+        CMAKE_FLAGS+=(-DNEO_ENABLE_I915_PRELIM_DETECTION=TRUE)
 
         # libigc installs libraries and pkgconfig rules in lib64, so look for them there.
         # FIXME: shouldn't BinaryBuilder do this?
@@ -70,7 +77,7 @@ function get_script(; debug::Bool)
         cmake -B build -S . -GNinja ${CMAKE_FLAGS[@]}
         ninja -C build -j ${nproc} install
         # Create unversioned symlinks
-        ln -s ocloc-26.18.1 ${bindir}/ocloc
+        ln -s ocloc-26.44.1 ${bindir}/ocloc
 
 """
 end
@@ -84,11 +91,14 @@ platforms = [
 ]
 platforms = expand_cxxstring_abis(platforms)
 
-# The products that we will ensure are always built
+# The products that we will ensure are always built. The drivers aren't loaded with the JLL,
+# because NEO reads its settings from the environment when it is loaded: users (oneAPI.jl,
+# or the Level Zero and OpenCL loaders) load them once those have been set.
 products = [
     ExecutableProduct("ocloc", :ocloc),
-    LibraryProduct("libigdrcl", :libigdrcl, ["lib/intel-opencl", "lib64/intel-opencl"]),
-    LibraryProduct("libze_intel_gpu", :libze_intel_gpu),
+    LibraryProduct("libigdrcl", :libigdrcl, ["lib/intel-opencl", "lib64/intel-opencl"];
+                   dont_dlopen=true),
+    LibraryProduct("libze_intel_gpu", :libze_intel_gpu; dont_dlopen=true),
 ]
 
 # Dependencies that must be installed before this package can be built
@@ -97,9 +107,9 @@ products = [
 #       when using a non-public release, refer to the compiled manifest
 #       https://github.com/intel/compute-runtime/blob/master/manifests/manifest.yml.
 dependencies = [
-    Dependency("gmmlib_jll"; compat="=22.10.0"),
-    Dependency("libigc_jll"; compat="=2.34.4"),
-    Dependency("oneAPI_Level_Zero_Headers_jll"; compat="=1.16"),
+    Dependency("gmmlib_jll"; compat="=22.10.2"),
+    Dependency("libigc_jll"; compat="=2.43.9"),
+    Dependency("oneAPI_Level_Zero_Headers_jll"; compat="=1.19"),
 ]
 
 augment_platform_block = raw"""
@@ -147,7 +157,7 @@ for platform in platforms, debug in (false, true)
     # Needs at least GCC 10 for C++20 support of 'concepts'
     # Needs GCC 11 for std::make_unique_for_overwrite
     build_tarballs(ARGS, name, version, sources, get_script(; debug), [augmented_platform],
-                   products, dependencies; preferred_gcc_version=v"11", julia_compat = "1.6",
+                   products, dependencies; preferred_gcc_version=v"11", julia_compat = "1.10",
                    augment_platform_block)
 end
 # bump
