@@ -19,16 +19,22 @@ cd ${WORKSPACE}/srcdir/framehopunwind
 # shared library and a static library. Cargo.lock is committed and the crate
 # emphasises reproducible builds, so build with --locked. Frame pointers are
 # forced on via the crate's own .cargo/config.toml.
-cargo build --release --locked -j${nproc} --target=${rust_target}
+RUSTC_ARGS=()
+if [[ "${target}" == *-w64-mingw32* ]]; then
+    # cargo names the DLL framehopunwind.dll; make the linker record the name
+    # it is installed under.
+    echo "LIBRARY libframehopunwind.dll" > dllname.def
+    RUSTC_ARGS+=(-C link-arg=${PWD}/dllname.def)
+fi
+cargo rustc --release --locked --lib -j${nproc} --target=${rust_target} -- "${RUSTC_ARGS[@]}"
 
 RELDIR="target/${rust_target}/release"
 
-# Shared library (cdylib). On Windows the DLL has no "lib" prefix, so rename it
-# on install to keep a single library name across platforms.
+install -Dvm 0755 "${RELDIR}"/*framehopunwind.${dlext} "${libdir}/libframehopunwind.${dlext}"
+
+# Import library, so that -lframehopunwind links against the DLL.
 if [[ "${target}" == *-w64-mingw32* ]]; then
-    install -Dvm 0755 "${RELDIR}/framehopunwind.${dlext}" "${libdir}/libframehopunwind.${dlext}"
-else
-    install -Dvm 0755 "${RELDIR}/libframehopunwind.${dlext}" "${libdir}/libframehopunwind.${dlext}"
+    install -Dvm 0644 "${RELDIR}/libframehopunwind.dll.a" -t "${prefix}/lib"
 fi
 
 # Static library (staticlib) — shipped so downstream can link either flavour.

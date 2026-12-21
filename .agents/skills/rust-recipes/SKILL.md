@@ -26,7 +26,7 @@ build_tarballs(...; compilers=[:c, :rust])
 
 ## Shared libraries
 
-- **Crate type**: when the crate does not declare `crate-type = ["cdylib"]`, build one with `cargo rustc --release --lib --crate-type=cdylib`. Install it with `install -Dvm 755 target/${rust_target}/release/*foo.${dlext} -t ${libdir}`, which matches `libfoo.so`, `libfoo.dylib` and `foo.dll`.
+- **Crate type**: when the crate does not declare `crate-type = ["cdylib"]`, build one with `cargo rustc --release --lib --crate-type=cdylib`. Cargo writes `libfoo.so`, `libfoo.dylib` or `foo.dll` to `target/${rust_target}/release`.
 - **musl**: Rust's musl targets link the C runtime statically, which rules out a cdylib (`cannot produce cdylib … as the target … does not support these crate types`). Link it dynamically there:
 
     ```bash
@@ -35,4 +35,17 @@ build_tarballs(...; compilers=[:c, :rust])
     fi
     ```
 
-- **Windows name**: Rust names the DLL `foo.dll`, without the `lib` prefix it uses elsewhere. Install the file under its own name and list both spellings: `LibraryProduct(["libfoo", "foo"], :libfoo)`.
+- **Windows name**: Rust names the DLL `foo.dll`, without the `lib` prefix it uses elsewhere, and the linker records that name in the DLL and in its import library. Ship it as `libfoo.dll`, like other JLLs. Renaming the file is not enough: what links against the DLL would still ask for `foo.dll` when it loads. Give the linker a `.def` file with the name, and install the import library so that `-lfoo` works:
+
+    ```bash
+    RUSTC_ARGS=()
+    if [[ "${target}" == *-mingw* ]]; then
+        echo "LIBRARY libfoo.dll" > dllname.def
+        RUSTC_ARGS+=(-C link-arg=${PWD}/dllname.def)
+    fi
+    cargo rustc --release --locked --lib -- "${RUSTC_ARGS[@]}"
+    install -Dvm 755 target/${rust_target}/release/*foo.${dlext} "${libdir}/libfoo.${dlext}"
+    if [[ "${target}" == *-mingw* ]]; then
+        install -Dvm 644 target/${rust_target}/release/libfoo.dll.a -t "${prefix}/lib"
+    fi
+    ```
