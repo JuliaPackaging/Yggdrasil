@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "LibArchive"
-version = v"3.8.11"
+version = v"3.8.12"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://www.libarchive.org/downloads/libarchive-$(version).tar.xz",
-                  "a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2"),
+                  "eee4c0cd98fd69ca77fa1d8aaca8fc5ecbb93551f3f577ab4fa81cee86faa950"),
 ]
 
 # Bash recipe for building across all platforms
@@ -43,11 +43,11 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("acl_jll"; platforms=filter(Sys.islinux, platforms)),
-    Dependency("Attr_jll"; platforms=filter(Sys.islinux, platforms)),
+    Dependency("acl_jll"; compat="2.3.3", platforms=filter(Sys.islinux, platforms)),
+    Dependency("Attr_jll"; compat="2.5.3", platforms=filter(Sys.islinux, platforms)),
     Dependency("Bzip2_jll"; compat="1.0.9"),
     Dependency("Expat_jll"; compat="2.6.5"),
-    Dependency("Libiconv_jll"),
+    Dependency("Libiconv_jll"; compat="1.18.0"),
     Dependency("Lz4_jll"; compat="1.10.1"),
     Dependency("OpenSSL_jll"; compat="3.0.16"),
     Dependency("XZ_jll"; compat="5.8.4"),
