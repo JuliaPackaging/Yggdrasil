@@ -1,0 +1,924 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Mon, 21 Dec 2026 22:29:22 +0000
+Subject: [PATCH] [AIE] Lower scalar three-way compares
+
+`G_SCMP` and `G_UCMP` (`llvm.scmp`, `llvm.ucmp`) had no legalization
+rule on any AIE target, so llc stopped with "unable to legalize
+instruction". `opt -O2` creates them from an ordinary
+`a < b ? -1 : b < a ? 1 : 0`, so plain C code hits this too.
+
+Lower scalars with the generic `lowerThreewayCompare`: two compares and
+the difference of their 0/1 results. Narrow and 64-bit operands then
+take the existing rules of `G_ICMP` and `G_SUB`. Vectors are left
+without a rule: their lowering selects with a vector condition, which
+does not legalize yet.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/{{pr:aie-legalize-three-way-compare}}
+ .../lib/Target/AIE/aie1/AIE1LegalizerInfo.cpp |   5 +
+ .../lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp |   4 +
+ .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |   4 +
+ .../Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp |   4 +
+ .../lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp |   4 +
+ .../CodeGen/AIE/GlobalISel/legalize-scmp.mir  | 146 +++++
+ .../CodeGen/AIE/GlobalISel/legalize-ucmp.mir  | 148 +++++
+ llvm/test/CodeGen/AIE/three-way-compare.ll    | 504 ++++++++++++++++++
+ 8 files changed, 819 insertions(+)
+ create mode 100644 llvm/test/CodeGen/AIE/GlobalISel/legalize-scmp.mir
+ create mode 100644 llvm/test/CodeGen/AIE/GlobalISel/legalize-ucmp.mir
+ create mode 100644 llvm/test/CodeGen/AIE/three-way-compare.ll
+
+diff --git a/llvm/lib/Target/AIE/aie1/AIE1LegalizerInfo.cpp b/llvm/lib/Target/AIE/aie1/AIE1LegalizerInfo.cpp
+index e9cbbcc2e8e5..dd9d8de5f6d1 100644
+--- a/llvm/lib/Target/AIE/aie1/AIE1LegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie1/AIE1LegalizerInfo.cpp
+@@ -187,6 +187,11 @@ AIE1LegalizerInfo::AIE1LegalizerInfo(const AIEBaseSubtarget &ST)
+       .widenScalarToNextPow2(0, 32)
+       .lower();
+ 
++  // llvm.scmp / llvm.ucmp: two compares and the difference of their results.
++  // Vectors are left out: their lowering selects with a vector condition.
++  getActionDefinitionsBuilder({G_SCMP, G_UCMP})
++      .lowerIf(LegalityPredicates::isScalar(0));
++
+   getActionDefinitionsBuilder({G_FRAME_INDEX, G_GLOBAL_VALUE}).legalFor({P0});
+ 
+   getActionDefinitionsBuilder(G_INTTOPTR)
+diff --git a/llvm/lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp
+index 02e857079fc3..95c50171c523 100644
+--- a/llvm/lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2/AIE2LegalizerInfo.cpp
+@@ -356,6 +356,10 @@ AIE2LegalizerInfo::AIE2LegalizerInfo(const AIE2Subtarget &ST) : AIEHelper(ST) {
+       .widenScalarToNextPow2(0, 32)
+       .lower();
+ 
++  // llvm.scmp / llvm.ucmp: two compares and the difference of their results.
++  // Vectors are left out: their lowering selects with a vector condition.
++  getActionDefinitionsBuilder({G_SCMP, G_UCMP}).lowerIf(isScalar(0));
++
+   getActionDefinitionsBuilder({G_FRAME_INDEX, G_GLOBAL_VALUE}).legalFor({P0});
+ 
+   getActionDefinitionsBuilder(G_INTTOPTR)
+diff --git a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+index 82027a125584..77a86dc9cc6a 100644
+--- a/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2p/AIE2PLegalizerInfo.cpp
+@@ -536,6 +536,10 @@ AIE2PLegalizerInfo::AIE2PLegalizerInfo(const AIE2PSubtarget &ST)
+       .widenScalarToNextPow2(0, 32)
+       .lower();
+ 
++  // llvm.scmp / llvm.ucmp: two compares and the difference of their results.
++  // Vectors are left out: their lowering selects with a vector condition.
++  getActionDefinitionsBuilder({G_SCMP, G_UCMP}).lowerIf(isScalar(0));
++
+   getActionDefinitionsBuilder({G_FRAME_INDEX, G_GLOBAL_VALUE}).legalFor({P0});
+ 
+   getActionDefinitionsBuilder(G_INTTOPTR)
+diff --git a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+index 66fd18e612b1..4dad168caf6b 100644
+--- a/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp
+@@ -532,6 +532,10 @@ AIE2PSLegalizerInfo::AIE2PSLegalizerInfo(const AIE2PSSubtarget &ST)
+       .widenScalarToNextPow2(0, 32)
+       .clampScalar(0, S32, S32);
+ 
++  // llvm.scmp / llvm.ucmp: two compares and the difference of their results.
++  // Vectors are left out: their lowering selects with a vector condition.
++  getActionDefinitionsBuilder({G_SCMP, G_UCMP}).lowerIf(isScalar(0));
++
+   getActionDefinitionsBuilder({G_FRAME_INDEX, G_GLOBAL_VALUE}).legalFor({P0});
+ 
+   getActionDefinitionsBuilder(G_INTTOPTR)
+diff --git a/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp b/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
+index d61a2c2f836b..4b06848478a3 100644
+--- a/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
++++ b/llvm/lib/Target/AIE/aie4/AIE4LegalizerInfo.cpp
+@@ -548,6 +548,10 @@ AIE4LegalizerInfo::AIE4LegalizerInfo(const AIE4Subtarget &ST) : AIEHelper(ST) {
+       .widenScalarToNextPow2(0, 32)
+       .clampScalar(0, S32, S32);
+ 
++  // llvm.scmp / llvm.ucmp: two compares and the difference of their results.
++  // Vectors are left out: their lowering selects with a vector condition.
++  getActionDefinitionsBuilder({G_SCMP, G_UCMP}).lowerIf(isScalar(0));
++
+   getActionDefinitionsBuilder({G_FRAME_INDEX, G_GLOBAL_VALUE}).legalFor({P0});
+ 
+   getActionDefinitionsBuilder(G_INTTOPTR)
+diff --git a/llvm/test/CodeGen/AIE/GlobalISel/legalize-scmp.mir b/llvm/test/CodeGen/AIE/GlobalISel/legalize-scmp.mir
+new file mode 100644
+index 000000000000..af54bce6e4e0
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/GlobalISel/legalize-scmp.mir
+@@ -0,0 +1,146 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py
++#
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++# RUN: llc -mtriple aie -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple aie2 -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple aie2p -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple aie2ps -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple aie4 -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++
++---
++name: scmp_s32
++body: |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: scmp_s32
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(sgt), [[COPY]](s32), [[COPY1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(slt), [[COPY]](s32), [[COPY1]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[ICMP]], [[ICMP1]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s32) = G_SCMP %0, %1
++    $r0 = COPY %2
++...
++
++---
++name: scmp_s8_result_s8
++body: |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: scmp_s8_result_s8
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[SEXT_INREG:%[0-9]+]]:_(s32) = G_SEXT_INREG [[COPY]], 8
++    ; CHECK-NEXT: [[SEXT_INREG1:%[0-9]+]]:_(s32) = G_SEXT_INREG [[COPY1]], 8
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(sgt), [[SEXT_INREG]](s32), [[SEXT_INREG1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(slt), [[SEXT_INREG]](s32), [[SEXT_INREG1]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[ICMP]], [[ICMP1]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s8) = G_TRUNC %0
++    %3:_(s8) = G_TRUNC %1
++    %4:_(s8) = G_SCMP %2, %3
++    %5:_(s32) = G_SEXT %4
++    $r0 = COPY %5
++...
++
++---
++name: scmp_s16
++body: |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: scmp_s16
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[SEXT_INREG:%[0-9]+]]:_(s32) = G_SEXT_INREG [[COPY]], 16
++    ; CHECK-NEXT: [[SEXT_INREG1:%[0-9]+]]:_(s32) = G_SEXT_INREG [[COPY1]], 16
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(sgt), [[SEXT_INREG]](s32), [[SEXT_INREG1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(slt), [[SEXT_INREG]](s32), [[SEXT_INREG1]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[ICMP]], [[ICMP1]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s16) = G_TRUNC %0
++    %3:_(s16) = G_TRUNC %1
++    %4:_(s32) = G_SCMP %2, %3
++    $r0 = COPY %4
++...
++
++---
++name: scmp_s64
++body: |
++  bb.0:
++    liveins: $r0, $r1, $r2, $r3
++    ; CHECK-LABEL: name: scmp_s64
++    ; CHECK: liveins: $r0, $r1, $r2, $r3
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(s32) = COPY $r2
++    ; CHECK-NEXT: [[COPY3:%[0-9]+]]:_(s32) = COPY $r3
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[COPY]](s32), [[COPY2]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(sgt), [[COPY1]](s32), [[COPY3]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[COPY1]](s32), [[COPY3]]
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP2]](s32), [[ICMP]], [[ICMP1]]
++    ; CHECK-NEXT: [[ICMP3:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[COPY]](s32), [[COPY2]]
++    ; CHECK-NEXT: [[ICMP4:%[0-9]+]]:_(s32) = G_ICMP intpred(slt), [[COPY1]](s32), [[COPY3]]
++    ; CHECK-NEXT: [[ICMP5:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[COPY1]](s32), [[COPY3]]
++    ; CHECK-NEXT: [[SELECT1:%[0-9]+]]:_(s32) = G_SELECT [[ICMP5]](s32), [[ICMP3]], [[ICMP4]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[SELECT]], [[SELECT1]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s32) = COPY $r2
++    %3:_(s32) = COPY $r3
++    %4:_(s64) = G_MERGE_VALUES %0, %1
++    %5:_(s64) = G_MERGE_VALUES %2, %3
++    %6:_(s32) = G_SCMP %4, %5
++    $r0 = COPY %6
++...
++
++---
++name: scmp_s32_result_s64
++body: |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: scmp_s32_result_s64
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(sgt), [[COPY]](s32), [[COPY1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(slt), [[COPY]](s32), [[COPY1]]
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(s32) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ICMP]], [[C]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[DEF]], [[C1]]
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[ICMP1]], [[C]]
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[DEF]], [[C1]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[AND]], [[AND2]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[AND]](s32), [[AND2]]
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(s32) = G_SUB [[AND1]], [[AND3]]
++    ; CHECK-NEXT: [[SUB2:%[0-9]+]]:_(s32) = G_SUB [[SUB1]], [[ICMP2]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    ; CHECK-NEXT: $r1 = COPY [[SUB2]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s64) = G_SCMP %0, %1
++    %3:_(s32), %4:_(s32) = G_UNMERGE_VALUES %2
++    $r0 = COPY %3
++    $r1 = COPY %4
++...
+diff --git a/llvm/test/CodeGen/AIE/GlobalISel/legalize-ucmp.mir b/llvm/test/CodeGen/AIE/GlobalISel/legalize-ucmp.mir
+new file mode 100644
+index 000000000000..6d44b71746af
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/GlobalISel/legalize-ucmp.mir
+@@ -0,0 +1,148 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py
++#
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++# RUN: llc -mtriple aie -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple aie2 -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple aie2p -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple aie2ps -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple aie4 -run-pass=legalizer %s -verify-machineinstrs -o - | FileCheck %s
++
++---
++name: ucmp_s32
++body: |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: ucmp_s32
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[COPY]](s32), [[COPY1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[COPY]](s32), [[COPY1]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[ICMP]], [[ICMP1]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s32) = G_UCMP %0, %1
++    $r0 = COPY %2
++...
++
++---
++name: ucmp_s8_result_s8
++body: |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: ucmp_s8_result_s8
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 255
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[COPY]], [[C]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[COPY1]], [[C]]
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND]](s32), [[AND1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[AND]](s32), [[AND1]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[ICMP]], [[ICMP1]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s8) = G_TRUNC %0
++    %3:_(s8) = G_TRUNC %1
++    %4:_(s8) = G_UCMP %2, %3
++    %5:_(s32) = G_SEXT %4
++    $r0 = COPY %5
++...
++
++---
++name: ucmp_s16
++body: |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: ucmp_s16
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 65535
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[COPY]], [[C]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[COPY1]], [[C]]
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[AND]](s32), [[AND1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[AND]](s32), [[AND1]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[ICMP]], [[ICMP1]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s16) = G_TRUNC %0
++    %3:_(s16) = G_TRUNC %1
++    %4:_(s32) = G_UCMP %2, %3
++    $r0 = COPY %4
++...
++
++---
++name: ucmp_s64
++body: |
++  bb.0:
++    liveins: $r0, $r1, $r2, $r3
++    ; CHECK-LABEL: name: ucmp_s64
++    ; CHECK: liveins: $r0, $r1, $r2, $r3
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(s32) = COPY $r2
++    ; CHECK-NEXT: [[COPY3:%[0-9]+]]:_(s32) = COPY $r3
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[COPY]](s32), [[COPY2]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[COPY1]](s32), [[COPY3]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[COPY1]](s32), [[COPY3]]
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP2]](s32), [[ICMP]], [[ICMP1]]
++    ; CHECK-NEXT: [[ICMP3:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[COPY]](s32), [[COPY2]]
++    ; CHECK-NEXT: [[ICMP4:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[COPY1]](s32), [[COPY3]]
++    ; CHECK-NEXT: [[ICMP5:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[COPY1]](s32), [[COPY3]]
++    ; CHECK-NEXT: [[SELECT1:%[0-9]+]]:_(s32) = G_SELECT [[ICMP5]](s32), [[ICMP3]], [[ICMP4]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[SELECT]], [[SELECT1]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s32) = COPY $r2
++    %3:_(s32) = COPY $r3
++    %4:_(s64) = G_MERGE_VALUES %0, %1
++    %5:_(s64) = G_MERGE_VALUES %2, %3
++    %6:_(s32) = G_UCMP %4, %5
++    $r0 = COPY %6
++...
++
++---
++name: ucmp_s32_result_s64
++body: |
++  bb.0:
++    liveins: $r0, $r1
++    ; CHECK-LABEL: name: ucmp_s32_result_s64
++    ; CHECK: liveins: $r0, $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(ugt), [[COPY]](s32), [[COPY1]]
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[COPY]](s32), [[COPY1]]
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(s32) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ICMP]], [[C]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[DEF]], [[C1]]
++    ; CHECK-NEXT: [[AND2:%[0-9]+]]:_(s32) = G_AND [[ICMP1]], [[C]]
++    ; CHECK-NEXT: [[AND3:%[0-9]+]]:_(s32) = G_AND [[DEF]], [[C1]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[AND]], [[AND2]]
++    ; CHECK-NEXT: [[ICMP2:%[0-9]+]]:_(s32) = G_ICMP intpred(ult), [[AND]](s32), [[AND2]]
++    ; CHECK-NEXT: [[SUB1:%[0-9]+]]:_(s32) = G_SUB [[AND1]], [[AND3]]
++    ; CHECK-NEXT: [[SUB2:%[0-9]+]]:_(s32) = G_SUB [[SUB1]], [[ICMP2]]
++    ; CHECK-NEXT: $r0 = COPY [[SUB]](s32)
++    ; CHECK-NEXT: $r1 = COPY [[SUB2]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = COPY $r1
++    %2:_(s64) = G_UCMP %0, %1
++    %3:_(s32), %4:_(s32) = G_UNMERGE_VALUES %2
++    $r0 = COPY %3
++    $r1 = COPY %4
++...
+diff --git a/llvm/test/CodeGen/AIE/three-way-compare.ll b/llvm/test/CodeGen/AIE/three-way-compare.ll
+new file mode 100644
+index 000000000000..b909656a4529
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/three-way-compare.ll
+@@ -0,0 +1,504 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++;
++; RUN: llc -O2 -mtriple=aie -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE1
++; RUN: llc -O2 -mtriple=aie2 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE2
++; RUN: llc -O2 -mtriple=aie2p -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE2P
++; RUN: llc -O2 -mtriple=aie2ps -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE2PS
++; RUN: llc -O2 -mtriple=aie4 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE4
++
++; llvm.scmp / llvm.ucmp: -1, 0 or 1 for less, equal or greater. opt also makes
++; them from `a < b ? -1 : b < a ? 1 : 0`.
++
++define i32 @scmp_i32(i32 %a, i32 %b) {
++; AIE1-LABEL: scmp_i32:
++; AIE1:         .p2align 4
++; AIE1-NEXT:  // %bb.0:
++; AIE1-NEXT:    lt r12, r6, r7
++; AIE1-NEXT:    lt r13, r7, r6
++; AIE1-NEXT:    sub r0, r13, r12
++; AIE1-NEXT:    ret lr
++; AIE1-NEXT:    nop // Delay Slot 5
++; AIE1-NEXT:    nop // Delay Slot 4
++; AIE1-NEXT:    nop // Delay Slot 3
++; AIE1-NEXT:    nop // Delay Slot 2
++; AIE1-NEXT:    nop // Delay Slot 1
++;
++; AIE2-LABEL: scmp_i32:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; ret lr ; nopm ; nopv
++; AIE2-NEXT:    nop // Delay Slot 5
++; AIE2-NEXT:    nop // Delay Slot 4
++; AIE2-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2-NEXT:    lt r1, r1, r2 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: scmp_i32:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2P-NEXT:    lt r1, r1, r2 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: scmp_i32:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2PS-NEXT:    lt r2, r1, r2 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE4-LABEL: scmp_i32:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nopa ; ret lr; nopm ; nopb ; nops
++; AIE4-NEXT:    nop // Delay Slot 5
++; AIE4-NEXT:    lt r0, r2, r1 // Delay Slot 4
++; AIE4-NEXT:    lt r2, r1, r2 // Delay Slot 3
++; AIE4-NEXT:    sub r0, r0, r2 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = call i32 @llvm.scmp.i32.i32(i32 %a, i32 %b)
++  ret i32 %r
++}
++
++define i32 @ucmp_i32(i32 %a, i32 %b) {
++; AIE1-LABEL: ucmp_i32:
++; AIE1:         .p2align 4
++; AIE1-NEXT:  // %bb.0:
++; AIE1-NEXT:    ltu r12, r6, r7
++; AIE1-NEXT:    ltu r13, r7, r6
++; AIE1-NEXT:    sub r0, r13, r12
++; AIE1-NEXT:    ret lr
++; AIE1-NEXT:    nop // Delay Slot 5
++; AIE1-NEXT:    nop // Delay Slot 4
++; AIE1-NEXT:    nop // Delay Slot 3
++; AIE1-NEXT:    nop // Delay Slot 2
++; AIE1-NEXT:    nop // Delay Slot 1
++;
++; AIE2-LABEL: ucmp_i32:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; ret lr ; nopm ; nopv
++; AIE2-NEXT:    nop // Delay Slot 5
++; AIE2-NEXT:    nop // Delay Slot 4
++; AIE2-NEXT:    ltu r0, r2, r1 // Delay Slot 3
++; AIE2-NEXT:    ltu r1, r1, r2 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: ucmp_i32:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    ltu r0, r2, r1 // Delay Slot 3
++; AIE2P-NEXT:    ltu r1, r1, r2 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: ucmp_i32:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    ltu r0, r2, r1 // Delay Slot 3
++; AIE2PS-NEXT:    ltu r2, r1, r2 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE4-LABEL: ucmp_i32:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nopa ; ret lr; nopm ; nopb ; nops
++; AIE4-NEXT:    nop // Delay Slot 5
++; AIE4-NEXT:    ltu r0, r2, r1 // Delay Slot 4
++; AIE4-NEXT:    ltu r2, r1, r2 // Delay Slot 3
++; AIE4-NEXT:    sub r0, r0, r2 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = call i32 @llvm.ucmp.i32.i32(i32 %a, i32 %b)
++  ret i32 %r
++}
++
++define signext i8 @scmp_i8(i8 signext %a, i8 signext %b) {
++; AIE1-LABEL: scmp_i8:
++; AIE1:         .p2align 4
++; AIE1-NEXT:  // %bb.0:
++; AIE1-NEXT:    lt r12, r6, r7
++; AIE1-NEXT:    lt r13, r7, r6
++; AIE1-NEXT:    sub r0, r13, r12
++; AIE1-NEXT:    ret lr
++; AIE1-NEXT:    nop // Delay Slot 5
++; AIE1-NEXT:    nop // Delay Slot 4
++; AIE1-NEXT:    nop // Delay Slot 3
++; AIE1-NEXT:    nop // Delay Slot 2
++; AIE1-NEXT:    nop // Delay Slot 1
++;
++; AIE2-LABEL: scmp_i8:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; ret lr ; nopm ; nopv
++; AIE2-NEXT:    nop // Delay Slot 5
++; AIE2-NEXT:    nop // Delay Slot 4
++; AIE2-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2-NEXT:    lt r1, r1, r2 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: scmp_i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2P-NEXT:    lt r1, r1, r2 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: scmp_i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2PS-NEXT:    lt r2, r1, r2 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE4-LABEL: scmp_i8:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nopa ; ret lr; nopm ; nopb ; nops
++; AIE4-NEXT:    nop // Delay Slot 5
++; AIE4-NEXT:    lt r0, r2, r1 // Delay Slot 4
++; AIE4-NEXT:    lt r2, r1, r2 // Delay Slot 3
++; AIE4-NEXT:    sub r0, r0, r2 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = call i8 @llvm.scmp.i8.i8(i8 %a, i8 %b)
++  ret i8 %r
++}
++
++define signext i8 @ucmp_i8(i8 zeroext %a, i8 zeroext %b) {
++; AIE1-LABEL: ucmp_i8:
++; AIE1:         .p2align 4
++; AIE1-NEXT:  // %bb.0:
++; AIE1-NEXT:    ltu r12, r6, r7
++; AIE1-NEXT:    ltu r13, r7, r6
++; AIE1-NEXT:    sub r0, r13, r12
++; AIE1-NEXT:    ret lr
++; AIE1-NEXT:    nop // Delay Slot 5
++; AIE1-NEXT:    nop // Delay Slot 4
++; AIE1-NEXT:    nop // Delay Slot 3
++; AIE1-NEXT:    nop // Delay Slot 2
++; AIE1-NEXT:    nop // Delay Slot 1
++;
++; AIE2-LABEL: ucmp_i8:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; ret lr ; nopm ; nopv
++; AIE2-NEXT:    nop // Delay Slot 5
++; AIE2-NEXT:    nop // Delay Slot 4
++; AIE2-NEXT:    ltu r0, r2, r1 // Delay Slot 3
++; AIE2-NEXT:    ltu r1, r1, r2 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: ucmp_i8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    ltu r0, r2, r1 // Delay Slot 3
++; AIE2P-NEXT:    ltu r1, r1, r2 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: ucmp_i8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    ltu r0, r2, r1 // Delay Slot 3
++; AIE2PS-NEXT:    ltu r2, r1, r2 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE4-LABEL: ucmp_i8:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nopa ; ret lr; nopm ; nopb ; nops
++; AIE4-NEXT:    nop // Delay Slot 5
++; AIE4-NEXT:    ltu r0, r2, r1 // Delay Slot 4
++; AIE4-NEXT:    ltu r2, r1, r2 // Delay Slot 3
++; AIE4-NEXT:    sub r0, r0, r2 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = call i8 @llvm.ucmp.i8.i8(i8 %a, i8 %b)
++  ret i8 %r
++}
++
++define signext i16 @scmp_i16(i16 signext %a, i16 signext %b) {
++; AIE1-LABEL: scmp_i16:
++; AIE1:         .p2align 4
++; AIE1-NEXT:  // %bb.0:
++; AIE1-NEXT:    lt r12, r6, r7
++; AIE1-NEXT:    lt r13, r7, r6
++; AIE1-NEXT:    sub r0, r13, r12
++; AIE1-NEXT:    ret lr
++; AIE1-NEXT:    nop // Delay Slot 5
++; AIE1-NEXT:    nop // Delay Slot 4
++; AIE1-NEXT:    nop // Delay Slot 3
++; AIE1-NEXT:    nop // Delay Slot 2
++; AIE1-NEXT:    nop // Delay Slot 1
++;
++; AIE2-LABEL: scmp_i16:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; ret lr ; nopm ; nopv
++; AIE2-NEXT:    nop // Delay Slot 5
++; AIE2-NEXT:    nop // Delay Slot 4
++; AIE2-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2-NEXT:    lt r1, r1, r2 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: scmp_i16:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2P-NEXT:    lt r1, r1, r2 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: scmp_i16:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    lt r0, r2, r1 // Delay Slot 3
++; AIE2PS-NEXT:    lt r2, r1, r2 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE4-LABEL: scmp_i16:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nopa ; ret lr; nopm ; nopb ; nops
++; AIE4-NEXT:    nop // Delay Slot 5
++; AIE4-NEXT:    lt r0, r2, r1 // Delay Slot 4
++; AIE4-NEXT:    lt r2, r1, r2 // Delay Slot 3
++; AIE4-NEXT:    sub r0, r0, r2 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = call i16 @llvm.scmp.i16.i16(i16 %a, i16 %b)
++  ret i16 %r
++}
++
++define i32 @scmp_i64(i64 %a, i64 %b) {
++; AIE1-LABEL: scmp_i64:
++; AIE1:         .p2align 4
++; AIE1-NEXT:  // %bb.0:
++; AIE1-NEXT:    eq r0, r7, r9
++; AIE1-NEXT:    lt r12, r7, r9
++; AIE1-NEXT:    ltu r13, r6, r8
++; AIE1-NEXT:    ite_nez r12, r13, r12, r0
++; AIE1-NEXT:    lt r13, r9, r7
++; AIE1-NEXT:    ltu r14, r8, r6
++; AIE1-NEXT:    ite_nez r13, r14, r13, r0
++; AIE1-NEXT:    sub r0, r13, r12
++; AIE1-NEXT:    ret lr
++; AIE1-NEXT:    nop // Delay Slot 5
++; AIE1-NEXT:    nop // Delay Slot 4
++; AIE1-NEXT:    nop // Delay Slot 3
++; AIE1-NEXT:    nop // Delay Slot 2
++; AIE1-NEXT:    nop // Delay Slot 1
++;
++; AIE2-LABEL: scmp_i64:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; ltu r0, r3, r1; nopm ; nopv
++; AIE2-NEXT:    lt r5, r4, r2
++; AIE2-NEXT:    eq r27, r2, r4
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    ltu r1, r1, r3 // Delay Slot 5
++; AIE2-NEXT:    lt r2, r2, r4 // Delay Slot 4
++; AIE2-NEXT:    sel.nez r0, r0, r5, r27 // Delay Slot 3
++; AIE2-NEXT:    sel.nez r1, r1, r2, r27 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: scmp_i64:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ltu r0, r3, r1; nopm ; nopv
++; AIE2P-NEXT:    lt r5, r4, r2
++; AIE2P-NEXT:    eq r27, r2, r4
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    ltu r1, r1, r3 // Delay Slot 5
++; AIE2P-NEXT:    lt r2, r2, r4 // Delay Slot 4
++; AIE2P-NEXT:    sel.nez r0, r0, r5, r27 // Delay Slot 3
++; AIE2P-NEXT:    sel.nez r1, r1, r2, r27 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: scmp_i64:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ltu r0, r3, r1; nopm ; nopv
++; AIE2PS-NEXT:    lt r6, r4, r2
++; AIE2PS-NEXT:    eq r27, r2, r4
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    lt r2, r2, r4 // Delay Slot 5
++; AIE2PS-NEXT:    sel.nez r0, r0, r6, r27 // Delay Slot 4
++; AIE2PS-NEXT:    ltu r6, r1, r3 // Delay Slot 3
++; AIE2PS-NEXT:    sel.nez r2, r6, r2, r27 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE4-LABEL: scmp_i64:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nop ; nopa ; nopb ; nops ; ltu r0, r3, r1; nopm ; nopv ; nopv2
++; AIE4-NEXT:    nop ; nopa ; nopb ; nops ; lt r6, r4, r2; nopm ; nopv ; nopv2
++; AIE4-NEXT:    nopb ; eq r27, r2, r4
++; AIE4-NEXT:    lt r2, r2, r4
++; AIE4-NEXT:    ret lr
++; AIE4-NEXT:    sel.nez r0, r0, r6, r27 // Delay Slot 5
++; AIE4-NEXT:    ltu r6, r1, r3 // Delay Slot 4
++; AIE4-NEXT:    sel.nez r2, r6, r2, r27 // Delay Slot 3
++; AIE4-NEXT:    sub r0, r0, r2 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = call i32 @llvm.scmp.i32.i64(i64 %a, i64 %b)
++  ret i32 %r
++}
++
++define i32 @ucmp_i64(i64 %a, i64 %b) {
++; AIE1-LABEL: ucmp_i64:
++; AIE1:         .p2align 4
++; AIE1-NEXT:  // %bb.0:
++; AIE1-NEXT:    eq r0, r7, r9
++; AIE1-NEXT:    ltu r12, r7, r9
++; AIE1-NEXT:    ltu r13, r6, r8
++; AIE1-NEXT:    ite_nez r12, r13, r12, r0
++; AIE1-NEXT:    ltu r13, r9, r7
++; AIE1-NEXT:    ltu r14, r8, r6
++; AIE1-NEXT:    ite_nez r13, r14, r13, r0
++; AIE1-NEXT:    sub r0, r13, r12
++; AIE1-NEXT:    ret lr
++; AIE1-NEXT:    nop // Delay Slot 5
++; AIE1-NEXT:    nop // Delay Slot 4
++; AIE1-NEXT:    nop // Delay Slot 3
++; AIE1-NEXT:    nop // Delay Slot 2
++; AIE1-NEXT:    nop // Delay Slot 1
++;
++; AIE2-LABEL: ucmp_i64:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; ltu r0, r3, r1; nopm ; nopv
++; AIE2-NEXT:    ltu r5, r4, r2
++; AIE2-NEXT:    eq r27, r2, r4
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    ltu r1, r1, r3 // Delay Slot 5
++; AIE2-NEXT:    ltu r2, r2, r4 // Delay Slot 4
++; AIE2-NEXT:    sel.nez r0, r0, r5, r27 // Delay Slot 3
++; AIE2-NEXT:    sel.nez r1, r1, r2, r27 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: ucmp_i64:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ltu r0, r3, r1; nopm ; nopv
++; AIE2P-NEXT:    ltu r5, r4, r2
++; AIE2P-NEXT:    eq r27, r2, r4
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    ltu r1, r1, r3 // Delay Slot 5
++; AIE2P-NEXT:    ltu r2, r2, r4 // Delay Slot 4
++; AIE2P-NEXT:    sel.nez r0, r0, r5, r27 // Delay Slot 3
++; AIE2P-NEXT:    sel.nez r1, r1, r2, r27 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r0, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: ucmp_i64:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ltu r0, r3, r1; nopm ; nopv
++; AIE2PS-NEXT:    ltu r6, r4, r2
++; AIE2PS-NEXT:    eq r27, r2, r4
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    ltu r2, r2, r4 // Delay Slot 5
++; AIE2PS-NEXT:    sel.nez r0, r0, r6, r27 // Delay Slot 4
++; AIE2PS-NEXT:    ltu r6, r1, r3 // Delay Slot 3
++; AIE2PS-NEXT:    sel.nez r2, r6, r2, r27 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE4-LABEL: ucmp_i64:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nop ; nopa ; nopb ; nops ; ltu r0, r3, r1; nopm ; nopv ; nopv2
++; AIE4-NEXT:    nop ; nopa ; nopb ; nops ; ltu r6, r4, r2; nopm ; nopv ; nopv2
++; AIE4-NEXT:    nopb ; eq r27, r2, r4
++; AIE4-NEXT:    ltu r2, r2, r4
++; AIE4-NEXT:    ret lr
++; AIE4-NEXT:    sel.nez r0, r0, r6, r27 // Delay Slot 5
++; AIE4-NEXT:    ltu r6, r1, r3 // Delay Slot 4
++; AIE4-NEXT:    sel.nez r2, r6, r2, r27 // Delay Slot 3
++; AIE4-NEXT:    sub r0, r0, r2 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = call i32 @llvm.ucmp.i32.i64(i64 %a, i64 %b)
++  ret i32 %r
++}
++
++define i64 @scmp_i64_result_i64(i64 %a, i64 %b) {
++; AIE1-LABEL: scmp_i64_result_i64:
++; AIE1:         .p2align 4
++; AIE1-NEXT:  // %bb.0:
++; AIE1-NEXT:    eq r0, r7, r9
++; AIE1-NEXT:    lt r12, r7, r9
++; AIE1-NEXT:    ltu r13, r6, r8
++; AIE1-NEXT:    ite_nez r12, r13, r12, r0
++; AIE1-NEXT:    lt r13, r9, r7
++; AIE1-NEXT:    ltu r14, r8, r6
++; AIE1-NEXT:    ite_nez r13, r14, r13, r0
++; AIE1-NEXT:    sub r0, r13, r12; mov.u20 r12, #31
++; AIE1-NEXT:    mov.u20 r13, #0
++; AIE1-NEXT:    sub r12, r13, r12
++; AIE1-NEXT:    ashl r1, r0, r12
++; AIE1-NEXT:    ret lr
++; AIE1-NEXT:    nop // Delay Slot 5
++; AIE1-NEXT:    nop // Delay Slot 4
++; AIE1-NEXT:    nop // Delay Slot 3
++; AIE1-NEXT:    nop // Delay Slot 2
++; AIE1-NEXT:    nop // Delay Slot 1
++;
++; AIE2-LABEL: scmp_i64_result_i64:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopa ; ltu r0, r4, r2
++; AIE2-NEXT:    lt r1, r5, r3
++; AIE2-NEXT:    eq r27, r3, r5
++; AIE2-NEXT:    sel.nez r1, r0, r1, r27
++; AIE2-NEXT:    ltu r0, r2, r4
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    lt r2, r3, r5 // Delay Slot 5
++; AIE2-NEXT:    sel.nez r2, r0, r2, r27 // Delay Slot 4
++; AIE2-NEXT:    sub r0, r1, r2 // Delay Slot 3
++; AIE2-NEXT:    mova r3, #0; ltu r1, r1, r2 // Delay Slot 2
++; AIE2-NEXT:    sub r1, r3, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: scmp_i64_result_i64:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; ltu r0, r4, r2
++; AIE2P-NEXT:    lt r1, r5, r3
++; AIE2P-NEXT:    eq r27, r3, r5
++; AIE2P-NEXT:    sel.nez r1, r0, r1, r27
++; AIE2P-NEXT:    ltu r0, r2, r4
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    lt r2, r3, r5 // Delay Slot 5
++; AIE2P-NEXT:    sel.nez r2, r0, r2, r27 // Delay Slot 4
++; AIE2P-NEXT:    sub r0, r1, r2 // Delay Slot 3
++; AIE2P-NEXT:    mova r3, #0; ltu r1, r1, r2 // Delay Slot 2
++; AIE2P-NEXT:    sub r1, r3, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: scmp_i64_result_i64:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; ltu r0, r4, r2
++; AIE2PS-NEXT:    lt r6, r5, r3
++; AIE2PS-NEXT:    eq r27, r3, r5
++; AIE2PS-NEXT:    sel.nez r6, r0, r6, r27
++; AIE2PS-NEXT:    ltu r0, r2, r4
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    lt r2, r3, r5 // Delay Slot 5
++; AIE2PS-NEXT:    sel.nez r2, r0, r2, r27 // Delay Slot 4
++; AIE2PS-NEXT:    sub r0, r6, r2 // Delay Slot 3
++; AIE2PS-NEXT:    mova r4, #0; ltu r2, r6, r2 // Delay Slot 2
++; AIE2PS-NEXT:    sub r1, r4, r2 // Delay Slot 1
++;
++; AIE4-LABEL: scmp_i64_result_i64:
++; AIE4:       // %bb.0:
++; AIE4-NEXT:    nopa ; ltu r0, r4, r2; nopm ; nops ; nopb ; nopv
++; AIE4-NEXT:    lt r6, r5, r3
++; AIE4-NEXT:    eq r27, r3, r5
++; AIE4-NEXT:    sel.nez r6, r0, r6, r27
++; AIE4-NEXT:    ltu r0, r2, r4
++; AIE4-NEXT:    lt r2, r3, r5
++; AIE4-NEXT:    ret lr
++; AIE4-NEXT:    sel.nez r2, r0, r2, r27 // Delay Slot 5
++; AIE4-NEXT:    sub r0, r6, r2 // Delay Slot 4
++; AIE4-NEXT:    mova r4, #0; ltu r2, r6, r2 // Delay Slot 3
++; AIE4-NEXT:    sub r1, r4, r2 // Delay Slot 2
++; AIE4-NEXT:    nop // Delay Slot 1
++  %r = call i64 @llvm.scmp.i64.i64(i64 %a, i64 %b)
++  ret i64 %r
++}
