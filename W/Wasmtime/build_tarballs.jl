@@ -1,10 +1,10 @@
 using BinaryBuilder
 
 name = "Wasmtime"
-version = v"46.0.1"
+version = v"48.0.11"
 
 sources = [GitSource("https://github.com/bytecodealliance/wasmtime.git",
-                     "823d1b8f251494a06288194d0df746191f535ff7")]
+                     "4a166e807614dfd4fd21a7deff9b53983e1b7651")]
 
 # Based on `wasmtime/ci/build-release-artifacts.sh
 script = raw"""
