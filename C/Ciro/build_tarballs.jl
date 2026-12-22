@@ -9,6 +9,7 @@ sources = [
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/Ciro.jl/lib
+# Link liburing-ffi (the library Liburing_jll loads) so the runtime dependency resolves.
 make install prefix=${prefix} DLEXT=${dlext} CC=${CC} \
     URING_CFLAGS="-I${includedir}" URING_LIBS="-L${libdir} -luring-ffi"
 """
