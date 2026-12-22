@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simeon David Schaub <simeon@schaub.rocks>
 Date: Sun, 13 Dec 2026 15:25:39 +0000
-Subject: [PATCH] [AIEVecToLLVM] Lower AIE2P aievec.ups of 16 x i8 with the i8
- ups
+Subject: [PATCH 1/2] [AIEVecToLLVM] Lower AIE2P aievec.ups of 16 x i8 with the
+ i8 ups
 
 UPSOpAIE2pConversion took every 512-bit integer result with a 32-bit
 element for a ups from 16 x i16, whatever the source's element type. For
@@ -18,7 +18,7 @@ element type, so other sources fail to legalize instead.
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/mlir-aie/pull/4195
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4195 (merged after v1.5.0)
 
  lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp  | 46 +++++++++++++++++--
  .../AIEVecToLLVM/test-ups-aie2p.mlir          | 20 ++++++++
@@ -132,3 +132,77 @@ index 87ae0e5..a97638a 100644
 +// CHECK-SAME: (vector<32xi8>, i32, i32) -> vector<32xi32>
 +// CHECK-NEXT: %[[RES:.*]] = vector.shuffle %[[UPS]], %[[UPS]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi32>, vector<32xi32>
 +// CHECK-NEXT: return %[[RES]] : vector<16xi32>
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Mon, 14 Dec 2026 23:57:32 +0000
+Subject: [PATCH 2/2] [AIEVecToLLVM] Use the AIE2 i8 ups for 16 x i8 on AIE2
+
+`UPSOpAIE2Conversion` lowered an `aievec.ups` from `vector<16xi8>` to
+`vector<16xi32>` with the AIE2P intrinsic (`aie2p.acc32.v32.I256.ups`),
+which llc cannot select for AIE2. Use `aie2.acc32.v32.I256.ups`, whose
+result is packed into 16 x i64, and bitcast it to 32 x i32 before keeping
+the low 16 lanes.
+
+Assisted-by: Claude Fable 5.2
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4195 (merged after v1.5.0)
+
+ lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp |  8 +++++--
+ test/Conversion/AIEVecToLLVM/test-ups.mlir   | 24 ++++++++++++++++++++
+ 2 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+index c7c1e02..d7f872f 100644
+--- a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
++++ b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+@@ -1753,12 +1753,16 @@ public:
+           std::iota(lowMask.begin(), lowMask.end(), 0);
+           Value padded = vector::ShuffleOp::create(rewriter, loc, opSrcVal,
+                                                    opSrcVal, padMask);
+-          Value wide = xllvm::Acc32V32I256UpsAIE2pIntrOp::create(
+-              rewriter, loc, VectorType::get({32}, rewriter.getI32Type()),
++          Value wide = xllvm::Acc32V32I256UpsAIE2IntrOp::create(
++              rewriter, loc, VectorType::get({16}, rewriter.getI64Type()),
+               forceCastOperandsToSignature(
+                   rewriter, loc, {padded, shiftCst, signCst},
+                   {VectorType::get({32}, rewriter.getI8Type()),
+                    rewriter.getI32Type(), rewriter.getI32Type()}));
++          // AIE2 packs the 32 accumulator lanes into 16 x i64.
++          wide = LLVM::BitcastOp::create(
++              rewriter, loc, VectorType::get({32}, rewriter.getI32Type()),
++              wide);
+           upsIntrOp =
+               vector::ShuffleOp::create(rewriter, loc, wide, wide, lowMask);
+         } else if (resultBitWidth == 32 && srcBitWidth == 16) {
+diff --git a/test/Conversion/AIEVecToLLVM/test-ups.mlir b/test/Conversion/AIEVecToLLVM/test-ups.mlir
+index 10efec7..7fc58ae 100644
+--- a/test/Conversion/AIEVecToLLVM/test-ups.mlir
++++ b/test/Conversion/AIEVecToLLVM/test-ups.mlir
+@@ -245,3 +245,27 @@ func.func @multidim_ups_i8_to_i32(%arg0 : vector<4x8xi8>) -> vector<4x8xi32> {
+   %0 = aievec.ups %arg0 {shift = 0 : i8} : vector<4x8xi8>, vector<4x8xi32>
+   return %0 : vector<4x8xi32>
+ }
++
++// -----
++
++// The i8 ups takes 32 lanes: 16 lanes of i8 are padded with poison, and the
++// low 16 lanes of the result are kept. AIE2 packs the result into 16 x i64.
++func.func @v16i32_ups_v16i8(%arg0 : vector<16xi8>) -> vector<16xi32> {
++  %0 = aievec.ups %arg0 {shift = 0 : i8} : vector<16xi8>, vector<16xi32>
++  return %0 : vector<16xi32>
++}
++
++// CHECK-LABEL: @v16i32_ups_v16i8
++// CHECK-SAME: %[[ARG0:.*]]: vector<16xi8>
++// CHECK-NEXT: %[[SIGN:.*]] = llvm.mlir.constant(1 : i32) : i32
++// CHECK-NEXT: %[[SHIFT:.*]] = llvm.mlir.constant(0 : i32) : i32
++// CHECK-NEXT: %[[PAD:.*]] = vector.shuffle %[[ARG0]], %[[ARG0]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1] : vector<16xi8>, vector<16xi8>
++// CHECK-NEXT: %[[UPS:.*]] = "xllvm.intr.aie2.acc32.v32.I256.ups"(
++// CHECK-SAME: %[[PAD]], %[[SHIFT]], %[[SIGN]]) :
++// CHECK-SAME: (vector<32xi8>, i32, i32) -> vector<16xi64>
++// CHECK-NEXT: %[[CAST:.*]] = llvm.bitcast %[[UPS]] : vector<16xi64> to vector<32xi32>
++// CHECK-NEXT: %[[RES:.*]] = vector.shuffle %[[CAST]], %[[CAST]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi32>, vector<32xi32>
++// CHECK-NEXT: return %[[RES]] : vector<16xi32>
++
++// AIE2P-LABEL: @v16i32_ups_v16i8
++// AIE2P: xllvm.intr.aie2p.acc32.v32.I256.ups

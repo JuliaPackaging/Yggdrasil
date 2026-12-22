@@ -17,7 +17,7 @@ had no lowering for them:
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/mlir-aie/pull/4198
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4198 (merged after v1.5.0)
 
  lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp  | 54 ++++++++++++++++++-
  .../test-add-sub-elem-narrow-int-aie2p.mlir   | 47 ++++++++++++++++

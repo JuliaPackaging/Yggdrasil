@@ -20,7 +20,7 @@ splits; it dropped `sign` and `roundingmode` as well.
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/mlir-aie/pull/4197
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4197 (merged after v1.5.0)
 
  include/aie/Dialect/AIEVec/IR/AIEVecOps.td    | 10 +++-
  .../AIE/Transforms/AIECoreToStandard.cpp      | 20 ++++----
