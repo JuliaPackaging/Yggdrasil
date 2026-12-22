@@ -54,6 +54,8 @@ dependencies = [
                platforms=filter(!Sys.isbsd, platforms)),
 ]
 
+# GCC 7 fails under upstream's -Werror (unused structured-binding variables and
+# the unrecognized -Wno-dangling-reference flag); GCC 8 is the oldest GCC that builds.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
                julia_compat="1.10",
                preferred_gcc_version=v"8")
