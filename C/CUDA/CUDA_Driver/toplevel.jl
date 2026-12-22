@@ -12,6 +12,15 @@ global libcuda = Sys.iswindows() ? "nvcuda" : "libcuda.so.1"
 Base.record_compiletime_preference(Base.UUID("4ee394cb-3365-5eb0-8335-949819d2adfc"),
                                    "compat")
 
+# An explicit compat=false preference is a compile-time decision (recorded above):
+# __init__ then returns before driver inspection, so juliac --trim can drop that code.
+# Otherwise __init__ decides at run time, also honoring JULIA_CUDA_USE_COMPAT.
+# Keep the detection of false consistent with parse_preference.
+const SYSTEM_DRIVER_ONLY = let value = get(Base.get_preferences(
+        Base.UUID("4ee394cb-3365-5eb0-8335-949819d2adfc")), "compat", nothing)
+    value === false || (value isa String && tryparse(Bool, value) === false)
+end
+
 # inspect_driver(driver, deps=String[]; inspect_devices=false)
 #
 # Private helper for `__init__`: invoke the `cuda_inspect_driver` helper in a subprocess
