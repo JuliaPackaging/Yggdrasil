@@ -1,0 +1,10 @@
+Skip linking the uninstalled example executables in the default build: their x86_64 Linux link requires glibc symbols from the dependencies that the cross toolchain does not provide.
+https://gitlab.gnome.org/GNOME/libsoup/-/blob/3.7.3/examples/meson.build
+
+--- a/examples/meson.build
++++ b/examples/meson.build
+@@ -18,3 +18,3 @@
+ foreach example: examples
+-  executable(example, example + '.c', dependencies: deps)
++  executable(example, example + '.c', dependencies: deps, build_by_default: false)
+ endforeach
