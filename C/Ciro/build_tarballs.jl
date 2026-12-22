@@ -1,0 +1,31 @@
+using BinaryBuilder, Pkg
+
+name = "Ciro"
+version = v"0.1.0"
+
+sources = [
+    GitSource("https://github.com/AbrJA/Ciro.jl.git", "a59bcfb86dd099fe782b29821190c74da86b2529"; tag="v$(version)"),
+]
+
+script = raw"""
+cd ${WORKSPACE}/srcdir/Ciro.jl/lib
+make install prefix=${prefix} DLEXT=${dlext} CC=${CC} \
+    URING_CFLAGS="-I${includedir}" URING_LIBS="-L${libdir} -luring"
+"""
+
+platforms = supported_platforms()
+# io_uring is Linux-only; Windows/macOS use the pure-Julia Sockets backend in Ciro.jl.
+filter!(p -> Sys.islinux(p), platforms)
+
+products = [
+    LibraryProduct("libciro", :libciro),
+]
+
+dependencies = [
+    # 2.8 is the oldest Liburing_jll release with artifacts for all Linux platforms.
+    Dependency("Liburing_jll"; compat="2.8"),
+]
+
+# liburing headers require C11 <stdatomic.h>, missing in the default GCC 4.8.5.
+build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
+               julia_compat="1.10", preferred_gcc_version=v"5")
