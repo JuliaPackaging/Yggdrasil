@@ -12,10 +12,11 @@ cd ${WORKSPACE}/srcdir/Ciro.jl/lib
 # Link liburing-ffi (the library Liburing_jll loads) so the runtime dependency resolves.
 make install prefix=${prefix} DLEXT=${dlext} CC=${CC} \
     URING_CFLAGS="-I${includedir}" URING_LIBS="-L${libdir} -luring-ffi"
+install_license ${WORKSPACE}/srcdir/Ciro.jl/LICENSE
 """
 
 platforms = supported_platforms()
-# io_uring is Linux-only; Windows/macOS use the pure-Julia Sockets backend in Ciro.jl.
+# io_uring is Linux-only; other platforms use the pure-Julia Sockets backend in Ciro.jl.
 filter!(p -> Sys.islinux(p), platforms)
 
 products = [
