@@ -6,12 +6,12 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "VTK"
-version = v"9.7.2"
+version = v"9.7.3"
 
 # No sources, we're just building the testsuite
 sources = [
     ArchiveSource("https://vtk.org/files/release/$(version.major).$(version.minor)/VTK-$(version).tar.gz",
-                  "fecef55df5caec6298ce190024060a90ce3bb515033c0f18968b9ab5c12bf796"),
+                  "2077156a0464382b36e88cf105e8ac82117ac65ea7dc317c05e70480a28df27d"),
     DirectorySource("bundled"),
 ]
 
@@ -427,4 +427,4 @@ ENV["MPITRAMPOLINE_DELAY_INIT"] = "1"
 # VTK requires GCC 8
 # We would need GCC 13 on Windows for the new `[[...]]`` attribute syntax.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               augment_platform_block, julia_compat="1.10", preferred_gcc_version=v"8")
+               augment_platform_block, julia_compat="1.10", preferred_gcc_version=v"11")
