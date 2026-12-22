@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "GStreamer"
-version = v"1.20.3"
+version = v"1.28.5"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://gstreamer.freedesktop.org/src/gstreamer/gstreamer-$(version).tar.xz",
-                  "607daf64bbbd5fb18af9d17e21c0d22c4d702fffe83b23cb22d1b1af2ca23a2a"),
+                  "a5a9f783809b17a8eb774f4a7695b2cb8cba6b15520129906f87eaf30e7f8469"),
     DirectorySource("./bundled"),
 ]
 
@@ -17,6 +17,10 @@ script = raw"""
 cd $WORKSPACE/srcdir/gstreamer-*
 mkdir build
 cd build
+if [[ "${target}" == *-darwin* ]]; then
+    # GStreamer's Meson build distinguishes macOS from other Darwin targets.
+    sed -i "/^\[host_machine\]/a subsystem = 'macos'" "${MESON_TARGET_TOOLCHAIN}"
+fi
 if [[ "${target}" == *-mingw* ]]; then
     # Need to tell we're targeting at least Windows 7 so that `FILE_STANDARD_INFO` is defined
     sed -ri "s/^c_args = \[(.*)\]/c_args = [\1, '-DWINVER=_WIN32_WINNT_WIN7', '-D_WIN32_WINNT=_WIN32_WINNT_WIN7']/" ${MESON_TARGET_TOOLCHAIN}
@@ -57,7 +61,8 @@ products = [
 dependencies = [
     # Need a host gettext for msgfmt
     HostBuildDependency("Gettext_jll")
-    Dependency(PackageSpec(name="Glib_jll", uuid="7746bdde-850d-59dc-9ae8-88ece973131d"); compat="2.68.1")
+    # This release has RISC-V and AArch64 FreeBSD artifacts and uses GettextRuntime_jll for libintl.
+    Dependency(PackageSpec(name="Glib_jll", uuid="7746bdde-850d-59dc-9ae8-88ece973131d"); compat="2.84.3")
     Dependency(PackageSpec(name="LibUnwind_jll", uuid="745a5e78-f969-53e9-954f-d19f2f74f4e3"); platforms=filter(p -> Sys.islinux(p) || Sys.isfreebsd(p), platforms))
     Dependency(PackageSpec(name="Elfutils_jll", uuid="ab5a07f8-06af-567f-a878-e8bb879eba5a"); platforms=filter(Sys.islinux, platforms))
     Dependency(PackageSpec(name="GMP_jll", uuid="781609d7-10c4-51f6-84f2-b8444358ff6d"); compat="6.2.0")
@@ -66,4 +71,7 @@ dependencies = [
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.6")
+# GStreamer needs C11 atomics, and the GCC 4.8 x86_64 sysroot lacks glibc 2.17 symbols used by its dependencies.
+# GLib requires PCRE2 10.42, available in Julia 1.9 and later.
+build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
+               julia_compat="1.9", preferred_gcc_version=v"6")
