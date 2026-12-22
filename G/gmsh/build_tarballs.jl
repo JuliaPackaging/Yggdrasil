@@ -76,7 +76,7 @@ dependencies = [
     Dependency("FreeType2_jll"; compat="2.13.4"),
     Dependency("LLVMOpenMP_jll"; compat="19.1.7 - 23", platforms=filter(Sys.isbsd, platforms)),
     Dependency("MMG_jll"; compat="5.8.0"),
-    Dependency("OCCT_jll"; compat="~7.9.2"),
+    Dependency("OCCT_jll"; compat="~8.0.2"),
     Dependency("Zlib_jll")
 ]
 
