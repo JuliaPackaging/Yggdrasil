@@ -7,6 +7,7 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "gmsh"
 version = v"5.0.0"
+ygg_version = v"5.0.1" # Different from the upstream version because the OCCT_jll compat bound changed
 
 # Collection of sources required to build Gmsh
 sources = [
@@ -81,4 +82,4 @@ dependencies = [
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.10", preferred_gcc_version=v"9")
+build_tarballs(ARGS, name, ygg_version, sources, script, platforms, products, dependencies; julia_compat="1.10", preferred_gcc_version=v"9")
