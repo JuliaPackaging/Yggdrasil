@@ -4,7 +4,7 @@ name = "Ciro"
 version = v"0.1.0"
 
 sources = [
-    GitSource("https://github.com/AbrJA/Ciro.jl.git", "e5757582048270ba45089877569820ac3a5774f9"),
+    GitSource("https://github.com/AbrJA/Ciro.jl.git", "d0e553fb7f41c1298f4e03a05e8a900a20304773"),
 ]
 
 script = raw"""
