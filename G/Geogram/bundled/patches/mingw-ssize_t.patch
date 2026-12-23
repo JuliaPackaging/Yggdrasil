@@ -1,0 +1,14 @@
+Use MinGW's own ssize_t: Geogram's 64-bit typedef clashes with MinGW's 32-bit one on i686.
+
+diff -ru a/src/lib/geogram/basic/geofile.cpp b/src/lib/geogram/basic/geofile.cpp
+--- a/src/lib/geogram/basic/geofile.cpp
++++ b/src/lib/geogram/basic/geofile.cpp
+@@ -103,7 +103,7 @@
+ 
+ #ifdef Z_LARGE64
+ 
+-#if defined(GEO_OS_WINDOWS)
++#if defined(GEO_OS_WINDOWS) && !defined(__MINGW32__)
+     typedef GEO::Numeric::int64 ssize_t;
+ #endif
+ 
