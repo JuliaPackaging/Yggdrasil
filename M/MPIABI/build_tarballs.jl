@@ -7,7 +7,7 @@ name = "MPIABI"
 # We use semver for this package. Since this represents and ABI, and
 # not a package, it doesn't make sense to follow e.g. MPI's or
 # OpenMPI's released versions.
-version = v"1.0.1"
+version = v"1.0.2"
 
 # The MPI ABI does not provide Fortran bindings. Packages using this
 # ABI should use a different package, e.g.
@@ -21,8 +21,8 @@ sources = [
     GitSource("https://github.com/mpi-forum/mpi-abi-stubs", "e3a9e9b16f86099723d287b6ab477626ab4956b8"),
 
     # MPICH source, implementing the C bindings.
-    ArchiveSource("https://www.mpich.org/static/downloads/5.0.2/mpich-5.0.2.tar.gz",
-                  "928c2f18d350a91443fe8024ad01ce2c6009e9c551e0a73e797fc567f119137d"),
+    ArchiveSource("https://www.mpich.org/static/downloads/5.0.3/mpich-5.0.3.tar.gz",
+                  "918238f0f68360f4b101138fe83f458a2b10851403de45f330b384acdfc6630d"),
 
     # Patches
     DirectorySource("bundled"),

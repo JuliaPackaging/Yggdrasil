@@ -32,11 +32,11 @@ products = [
     ExecutableProduct("xmllint", :xmllint),
 ]
 
-# The first versions built by BinaryBuilder2, whose audit can't resolve the
-# libraries of JLLs built by BinaryBuilder 1
+# Versions built by BinaryBuilder2 (its audit can't resolve the libraries of JLLs
+# built by BinaryBuilder 1), the first with x86_64-apple-darwin14 artifacts
 target_dependencies = [
-    JLLSource("Zlib_jll"; version=v"1.4.1"),
-    JLLSource("Libiconv_jll"; version=v"1.18.1"),
+    JLLSource("Zlib_jll"; version=v"1.4.3"),
+    JLLSource("Libiconv_jll"; version=v"1.18.2"),
 ]
 
 build_tarballs(;

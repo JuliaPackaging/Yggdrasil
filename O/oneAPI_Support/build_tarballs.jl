@@ -5,13 +5,13 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "msvc.jl"))
 
 name = "oneAPI_Support"
-version = v"0.12.1"
+version = v"0.13.0"
 
 oneapi_jl = GitSource("https://github.com/JuliaGPU/oneAPI.jl",
-                      "161590ec60652e76414df004b2d38f28b5c16c52")
+                      "b623e466b97091d4fd95fd32f0366cf371af9941")
 
 # The oneAPI toolkit components, from Intel's conda channel. These are the packages that
-# `dpcpp_linux-64=2026.2 mkl-devel-dpcpp=2026.2.2` resolve to, without the compiler itself
+# `dpcpp_linux-64=2026.3 mkl-devel-dpcpp=2026.3.0` resolve to, without the compiler itself
 # (the library is built with our own toolchain) and without the oneMKL domains that the
 # wrappers don't use. To update, keep the versions in sync with oneAPI_Support_Headers_jll,
 # and find the new builds and hashes with
@@ -22,18 +22,18 @@ oneapi_jl = GitSource("https://github.com/JuliaGPU/oneAPI.jl",
 conda_packages = [
     # SYCL headers and runtime, Unified Runtime with its Level Zero adapters, and the
     # Intel compiler runtime libraries these depend on
-    ("intel-sycl-rt",       "2026.2.1-intel_990", "2adad39e2c186ff3c52fee0db971364a6c725c65f454bdc4fda64d2c4fd7ade5"),
-    ("intel-cmplr-lib-ur",  "2026.2.1-intel_990", "dd26c5e04711bb2741a00b9abb0313424ca997529ae0923b7abfaea3af6170ce"),
-    ("intel-cmplr-lib-rt",  "2026.2.1-intel_990", "e29e1526193fea698ea3c9122b79450deae0ddb398e6430df22455f28aa32e4e"),
-    ("umf",                 "1.2.0-intel_116",    "c03620790e30221f2087fbc843c7a40c2bbe38c1c3ffb6b48b997b8607d1807b"),
+    ("intel-sycl-rt",       "2026.3.0-intel_625", "b273a8a681f2583eaf0d8464f9e62669a8bd2f30301d7543dbe3265abcf531bf"),
+    ("intel-cmplr-lib-ur",  "2026.3.0-intel_625", "bf7b7c75cdf79d11616b218875bc377162ba7b5c866f0939cb8decade31a5525"),
+    ("intel-cmplr-lib-rt",  "2026.3.0-intel_625", "74eb368ecb09a69a7889a46cdc75229b8865404042efeeae1d5aafd4328ea77c"),
+    ("umf",                 "1.3.0-intel_129",    "e339d9106bf5771aef8d9d9ed945dd1e3dc885d86c7f6ebd00814bb747f73ea1"),
     # oneMKL: headers, host libraries, and the SYCL domains that are wrapped
-    ("mkl",                 "2026.2.2-intel_7",   "3334fae14991807a47e09dc2184004b9b22cd44d46b12aa6fa2b3a3d3b797122"),
-    ("mkl-include",         "2026.2.2-intel_7",   "ceb93cd0c455cdc9ac7b58a3a77a3170eefd47710db38af8857cfe52a367656e"),
-    ("onemkl-sycl-include", "2026.2.2-intel_7",   "73f31056f9a228906d0f7ada4172e77181c5f6fd8df32b73767bc97f7be24351"),
-    ("onemkl-sycl-blas",    "2026.2.2-intel_7",   "765e9254bbde3fcf06f75f428c04591d84fcd9cceb7031b0a3af8ad7f6a0e8b8"),
-    ("onemkl-sycl-lapack",  "2026.2.2-intel_7",   "4c02171d5435c70bf186cbd61ad85e85f8d946faaf1b0952a5a0c4635f6274db"),
-    ("onemkl-sycl-sparse",  "2026.2.2-intel_7",   "d5a8f9bc4694852941d84d113b3e38243d250579af114e7ec21c9e41d9f24c1a"),
-    ("onemkl-sycl-dft",     "2026.2.2-intel_7",   "6690fce4b30a5fa1d4d0eaae0f26a9cdf509d4817fca76126e3747b06d2a40e1"),
+    ("mkl",                 "2026.3.0-intel_543",   "f68d11053d5e986752d55f2b72f9e9eb0e7566883f8ef18a3fb42225e1d83ae6"),
+    ("mkl-include",         "2026.3.0-intel_543",   "97d961fc88e6409aea2d7d3056753356aacc3d0bbee7ad2acc0320e5fe2026da"),
+    ("onemkl-sycl-include", "2026.3.0-intel_543",   "1233b37d94abbc83e87e40dea7d3bf36a06a4077242888ad61ee395b02237c55"),
+    ("onemkl-sycl-blas",    "2026.3.0-intel_543",   "bfb811f8378a56104c27b3e78a1addffc04ced66ffc92d7146f6a7d06351c8ea"),
+    ("onemkl-sycl-lapack",  "2026.3.0-intel_543",   "0a61de94ab7cce85da47fe2ce3960bb4902493d3db1fbe8f4a527c85b28ce357"),
+    ("onemkl-sycl-sparse",  "2026.3.0-intel_543",   "951b72a010d12d617552792df0bea7a649fae1d96b63480214c644f7778ecdd2"),
+    ("onemkl-sycl-dft",     "2026.3.0-intel_543",   "e77d613407957aa07b529bd6db3687ee6ae306526dca996d15ce42d1ebc407c7"),
 ]
 
 # The same versions for Windows (with other build numbers), plus the import libraries
@@ -41,21 +41,21 @@ conda_packages = [
 # oneMKL's Windows libraries import. Find them with `conda create` as above, with
 # `--platform win-64` and `dpcpp_win-64=X.Y`.
 conda_packages_windows = [
-    ("intel-sycl-rt",       "2026.2.1-intel_991",      "4a6871b079710527bd07a6058eb1128a976c9b2648422e606ed6f7c81eeac8ea"),
-    ("intel-cmplr-lib-ur",  "2026.2.1-intel_991",      "b6615892c4e5270225468fa5244523673aac552817efcd78d4e351572c084746"),
-    ("intel-cmplr-lib-rt",  "2026.2.1-intel_991",      "f9ec4836078884e0dd156cee11576456056b9646f7acda8226a0271a88c52ba4"),
-    ("umf",                 "1.2.0-intel_117",         "1c0b92114cc85ac834b232fa4b4276614965beb5ee53e0c0370c486b3674043d"),
+    ("intel-sycl-rt",       "2026.3.0-intel_626",      "4ee1ae9bcf2a75ce3e9547139b5b1a81d14f71a8c20ba8cf567a3de486421635"),
+    ("intel-cmplr-lib-ur",  "2026.3.0-intel_626",      "d36b8f870f5009dd99cfa4a07e509d8f345263ff91d3159bd1cd625c3b368ecf"),
+    ("intel-cmplr-lib-rt",  "2026.3.0-intel_626",      "95353bacd625ddaf08a4ca25fd5c1cd04ee17447101ee83218d3504286ebd9cc"),
+    ("umf",                 "1.3.0-intel_130",         "ca1671b02cfc533cdac0a209e95f1e428bc0143efdfa6c40dd6e6940a3ab9d20"),
     ("tcm",                 "1.6.0-intel_179",         "13615cd15684db06d3589ce8e56e058cf134ab0f07b4c3e2f1e54ef6f501db88"),
     ("tbb",                 "2023.3.0-vc14_intel_380", "7ef3fa70a589b249a6fdb1767714a7b8176e7e982263c87f1a2936e8266a3bae"),
-    ("mkl",                 "2026.2.2-intel_6",        "9affed38f2164994093d2f14c39e8f4e1c9898d6a2705de931855ed76fb13828"),
-    ("mkl-include",         "2026.2.2-intel_6",        "da9d5f6a1486fe33e76430e091cc3fabca3589ea1672a38b9dec67d1a806dee6"),
-    ("mkl-devel",           "2026.2.2-intel_6",        "bb50cabeab561867c2eba78110524e4548d73bbfce0c02e81d673627b2d17e6c"),
-    ("mkl-devel-dpcpp",     "2026.2.2-intel_6",        "cbbb6ae79fe4d9d0e8e2bd2f08cf8cf32c7adfd49fd9bc1cdd1f321258aea961"),
-    ("onemkl-sycl-include", "2026.2.2-intel_6",        "6421a4c0fde4159f83c0b0fefdb9086aeb90b892f9f06319d0aae8b0a84a771a"),
-    ("onemkl-sycl-blas",    "2026.2.2-intel_6",        "b51121e4d7d3dc56b00719f7edef5a6002a430f0d173982e8cc565326f392d4c"),
-    ("onemkl-sycl-lapack",  "2026.2.2-intel_6",        "9b01053083c771ee813c4df90d6d5cda491db4e9323cb012c217de6325132ad5"),
-    ("onemkl-sycl-sparse",  "2026.2.2-intel_6",        "fe254ed8eee46f893df009e0749381c0d173052418a7b19e6a09006ef82b0f51"),
-    ("onemkl-sycl-dft",     "2026.2.2-intel_6",        "8cc0c37fc9368e7dc3947d0783a074bcfeb05305435bc2dee4291325483c2686"),
+    ("mkl",                 "2026.3.0-intel_544",        "1d1674b2f88159ee4cb8b8112dd61e29113493beb36c6fe121273c155b59a00f"),
+    ("mkl-include",         "2026.3.0-intel_544",        "503545fb131ceabd78bd66b60471d1223a25ad4430c570ef8a12002582a9784e"),
+    ("mkl-devel",           "2026.3.0-intel_544",        "61424bbae2dc01d0bb4edec06a2da710413b126016df847b66db488280be7aec"),
+    ("mkl-devel-dpcpp",     "2026.3.0-intel_544",        "57cb1481d1707e61105e3132151b0b2f635422bf36630100ed5f6ffc53f5624b"),
+    ("onemkl-sycl-include", "2026.3.0-intel_544",        "c469364bc725c442f35639d7f0f81c83f56c3ac93d37fd5c03b7646a900853b7"),
+    ("onemkl-sycl-blas",    "2026.3.0-intel_544",        "92aa9820fbd8f163431c0f53a8a08b6d122d157005113c8c4845da2ea98f40e8"),
+    ("onemkl-sycl-lapack",  "2026.3.0-intel_544",        "f14773e044f7b9dd0de8064713c139bebf7c23dcf8998a71ac17dcc4819ae18c"),
+    ("onemkl-sycl-sparse",  "2026.3.0-intel_544",        "4fffc0d15365205e725ab6014f5a51a04fd96bc9e7bbf4f951105430ef051182"),
+    ("onemkl-sycl-dft",     "2026.3.0-intel_544",        "2abbb8c94377713e558540a111a2797bc3a93e12a72e34099136a34a2fede182"),
 ]
 
 conda_sources(subdir, packages) =
@@ -104,16 +104,16 @@ if [[ "${target}" == *-mingw* ]]; then
     cd ${oneapi}/bin
     install -m 755 libmmd.dll umf.dll tcm.dll tbb12.dll \
                    sycl9.dll ur_win_proxy_loader.dll \
-                   ur_adapter_level_zero.dll ur_adapter_level_zero_v2.dll \
                    mkl_sycl_blas.6.dll mkl_sycl_lapack.6.dll mkl_sycl_sparse.6.dll mkl_sycl_dft.6.dll \
                    mkl_core.3.dll mkl_sequential.3.dll mkl_tbb_thread.3.dll \
                    mkl_def.3.dll mkl_avx2.3.dll mkl_avx512.3.dll mkl_avx10.3.dll \
                    mkl_vml_def.3.dll mkl_vml_avx2.3.dll mkl_vml_avx512.3.dll mkl_vml_avx10.3.dll \
                    ${bindir}
 else
-    # the libraries we need at run time, keeping their symlinks
+    # the libraries we need at run time, keeping their symlinks. Since 2026.3, the Level
+    # Zero adapter is part of the UR loader (on Windows, of the SYCL library).
     mkdir -p ${libdir}
-    for lib in sycl ur_loader ur_adapter_level_zero ur_adapter_level_zero_v2 umf \
+    for lib in sycl ur_loader umf \
                svml irng imf intlc \
                mkl_sycl_blas mkl_sycl_lapack mkl_sycl_sparse mkl_sycl_dft \
                mkl_core mkl_intel_ilp64 mkl_sequential mkl_def mkl_avx2 mkl_avx512 mkl_avx10; do
@@ -165,8 +165,8 @@ products = [
 # Intel's Windows DLLs resolve their imports only against modules that are already
 # loaded and the system directories, not the directory they are in. So every DLL that
 # the support library needs is a product, and they're listed (and loaded by the JLL)
-# with each one's dependencies before it. The UR adapters and oneMKL's CPU-specific
-# libraries are loaded by their users, from their own directory.
+# with each one's dependencies before it. oneMKL's CPU-specific libraries are loaded by
+# their users, from their own directory.
 products_windows = [
     LibraryProduct("libmmd", :libmmd),
     LibraryProduct("umf", :libumf),

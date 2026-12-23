@@ -1,0 +1,1749 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Tue, 22 Dec 2026 00:43:30 +0000
+Subject: [PATCH 1/2] [aiecc] Keep `align` in the IR handed to Peano
+
+`downgradeIRForPeano` stripped every `, align N` from the core's LLVM
+IR. A load without `align` gets its type's ABI alignment, so a
+`vector.load` at an offset that is not a multiple of the vector size
+became a full-width load from the aligned address below it (#4189).
+
+The stripping was there because `vector.load` and `vector.store` are
+lowered with the element's alignment only, and the buffer globals were
+declared without one: with `align` kept, every vector access looked
+unaligned and llc split it into scalar loads (#3214). Drop the stripping
+and give Peano's opt a known base alignment to raise the accesses it can
+prove aligned from:
+
+- A buffer's global gets the alignment `assign-buffer-addresses` places
+  it at when it has no address. A pinned address promises what it is
+  divisible by, capped at the vector rule.
+- A `memref.alloca` that holds a full vector gets the vector alignment,
+  which is no stricter than the stack alignment of any AIE target.
+
+`assign-buffer-addresses` now checks each address it chose against that
+alignment, a buffer with only a `mem_bank` included; it checked them
+against the bus width only.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/{{pr:aiecc-keep-align}}
+
+ .../AIE/Transforms/AIEAssignBuffers.cpp       | 39 +++++-----
+ .../AIE/Transforms/AIECoreToStandard.cpp      | 73 ++++++++++++++++++-
+ ...e-core-int-range-narrowing-npu3-peano.mlir |  9 ++-
+ test/aiecc/peano_compat_align_strip.mlir      | 44 -----------
+ test/aiecc/peano_compat_keeps_align.mlir      | 65 +++++++++++++++++
+ test/aiecc/peano_compat_merge_link.mlir       |  4 +-
+ test/lower-to-standard/alloca_alignment.mlir  | 61 ++++++++++++++++
+ .../buffer_global_alignment.mlir              | 68 +++++++++++++++++
+ test/lower-to-standard/loc_preservation.mlir  |  2 +-
+ tools/aiecc/IRTransforms.h                    | 30 +-------
+ tools/aiecc/aiecc.cpp                         |  5 +-
+ 11 files changed, 298 insertions(+), 102 deletions(-)
+ delete mode 100644 test/aiecc/peano_compat_align_strip.mlir
+ create mode 100644 test/aiecc/peano_compat_keeps_align.mlir
+ create mode 100644 test/lower-to-standard/alloca_alignment.mlir
+ create mode 100644 test/lower-to-standard/buffer_global_alignment.mlir
+
+diff --git a/lib/Dialect/AIE/Transforms/AIEAssignBuffers.cpp b/lib/Dialect/AIE/Transforms/AIEAssignBuffers.cpp
+index a37fdb18b..b911bcb48 100644
+--- a/lib/Dialect/AIE/Transforms/AIEAssignBuffers.cpp
++++ b/lib/Dialect/AIE/Transforms/AIEAssignBuffers.cpp
+@@ -171,16 +171,11 @@ static void applySignatureBankConstraints(DeviceOp device) {
+   });
+ }
+ 
+-static bool isBufferPreAllocated(BufferOp buffer) {
+-  auto addr = buffer.getAddress();
+-  auto memBank = buffer.getMemBank();
+-  return (addr != std::nullopt || memBank != std::nullopt);
+-}
+-
+-// Check alignment (when `aligned` is set) and that no two buffers overlap. The
+-// input vector must be sorted by ascending address. Returns false and emits an
+-// error on the first offending buffer; true otherwise.
++// Check alignment and that no two buffers overlap. The input vector must be
++// sorted by ascending address. Returns false and emits an error on the first
++// offending buffer; true otherwise.
+ static bool checkAndPrintBufferOverlap(ArrayRef<BufferOp> sortedBuffers,
++                                       const DenseSet<Operation *> &placed,
+                                        uint32_t tileAlignBitWidth,
+                                        uint32_t maxVecAlignBits) {
+   BufferOp prev = nullptr;
+@@ -189,16 +184,15 @@ static bool checkAndPrintBufferOverlap(ArrayRef<BufferOp> sortedBuffers,
+     assert(curAddrOpt.has_value() && "buffer must have address assigned");
+     int64_t curAddr = *curAddrOpt;
+ 
+-    // A pinned buffer must satisfy the bus width. The stricter vector
+-    // requirement applies to the addresses this pass chooses.
+-    uint32_t reqAlignBits =
+-        isBufferPreAllocated(cur)
+-            ? tileAlignBitWidth
+-            : requiredBufferAlignBits(tileAlignBitWidth, maxVecAlignBits,
+-                                      cur.getAllocationSize());
+-    uint32_t alignByteWidth = reqAlignBits / 8;
+-    if (cur.getAligned() && alignByteWidth != 0 &&
+-        curAddr % alignByteWidth != 0) {
++    // An address this pass chose must meet bufferAlignBytes, which the core's
++    // IR relies on. A pinned address need only meet the bus width, and only
++    // when the buffer is `aligned`.
++    int64_t alignByteWidth =
++        placed.contains(cur.getOperation())
++            ? bufferAlignBytes(cur, tileAlignBitWidth, maxVecAlignBits)
++            : (cur.getAligned() ? tileAlignBitWidth / 8 : 0);
++    int64_t reqAlignBits = alignByteWidth * 8;
++    if (alignByteWidth > 1 && curAddr % alignByteWidth != 0) {
+       cur.emitOpError("") << bufferLabel(cur) << " at address 0x"
+                           << llvm::utohexstr(curAddr)
+                           << " is not aligned to the required " << reqAlignBits
+@@ -1511,8 +1505,13 @@ static LogicalResult allocateTile(TileOp tile, int64_t budget,
+     return failure();
+   }
+ 
++  DenseSet<Operation *> placed;
+   for (auto [buffer, at] : llvm::zip_equal(buffers, layout.at)) {
+     if (at) {
++      // A buffer pinned to an address keeps it; any other got its address
++      // here, a mem_bank-only one included.
++      if (!buffer.getAddress())
++        placed.insert(buffer.getOperation());
+       buffer.setAddress(at->first);
+       buffer.setMemBank(at->second);
+     }
+@@ -1521,7 +1520,7 @@ static LogicalResult allocateTile(TileOp tile, int64_t budget,
+   // Every placement came from free space in the tile, so overflow cannot happen
+   // here. The stack and overlap checks remain as a backstop.
+   if (!checkAndPrintOverlapStackframe(stackRun, buffers) ||
+-      !checkAndPrintBufferOverlap(buffers, problem.tileAlignBitWidth,
++      !checkAndPrintBufferOverlap(buffers, placed, problem.tileAlignBitWidth,
+                                   problem.maxVecAlignBits)) {
+     return failure();
+   }
+diff --git a/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp b/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
+index 9491f4fa5..524d71b55 100644
+--- a/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
++++ b/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "aie/Dialect/AIE/IR/AIECoreSymbols.h"
+ #include "aie/Dialect/AIE/IR/AIEDialect.h"
++#include "aie/Dialect/AIE/Transforms/AIEBufferAllocation.h"
+ #include "aie/Dialect/AIE/Transforms/AIEPasses.h"
+ #include "aie/Dialect/AIEVec/IR/AIEVecDialect.h"
+ 
+@@ -651,6 +652,74 @@ struct AIEUseLockToStdLowering : OpConversionPattern<UseLockOp> {
+   }
+ };
+ 
++// The alignment a buffer's global can promise. vector.load and vector.store
++// are lowered with the element's alignment only; LLVM raises it for the
++// accesses it can prove aligned, but only from a known base alignment.
++//
++// A buffer without an address gets one from assign-buffer-addresses, after
++// the cores are lowered, aligned to bufferAlignBytes. A pinned address need
++// only meet the bus width, or not even that when the buffer is not `aligned`,
++// so it promises what it is divisible by, capped at the vector rule so that
++// the IR does not depend on where a buffer happens to land.
++static IntegerAttr bufferGlobalAlignment(OpBuilder &builder, BufferOp buffer) {
++  TileOp tile = buffer.getTileOp();
++  TileMemoryLimits limits =
++      tileMemoryLimits(getTargetModel(tile), tile.getTileType());
++  uint64_t align;
++  if (std::optional<uint32_t> address = buffer.getAddress()) {
++    align =
++        std::max<uint64_t>(requiredBufferAlignBits(limits.tileAlignBitWidth,
++                                                   limits.maxVecAlignBits,
++                                                   buffer.getAllocationSize()) /
++                               8,
++                           buffer.getSectionAlignment());
++    if (*address != 0) {
++      align =
++          std::min<uint64_t>(align, uint64_t(1) << llvm::countr_zero(*address));
++    }
++  } else {
++    align = bufferAlignBytes(buffer, limits.tileAlignBitWidth,
++                             limits.maxVecAlignBits);
++  }
++  if (align <= 1) {
++    return nullptr;
++  }
++  return builder.getI64IntegerAttr(align);
++}
++
++// A memref.alloca without an alignment gets that of its element type, so the
++// vector accesses to it are split like those to an unaligned buffer. Give a
++// stack array that holds a full vector the vector alignment, as a buffer gets:
++// it is no stricter than the stack alignment of any AIE target, so the frame
++// needs no realignment.
++static void alignStackArrays(DeviceOp device) {
++  TileMemoryLimits limits =
++      tileMemoryLimits(device.getTargetModel(), AIETileType::CoreTile);
++  uint64_t vecAlign = limits.maxVecAlignBits / 8;
++  device.walk([&](memref::AllocaOp alloca) {
++    MemRefType type = alloca.getType();
++    Type elt = type.getElementType();
++    uint64_t eltBits = 0;
++    if (auto vec = dyn_cast<VectorType>(elt)) {
++      if (vec.getElementType().isIntOrFloat())
++        eltBits = vec.getNumElements() *
++                  static_cast<uint64_t>(vec.getElementTypeBitWidth());
++    } else if (elt.isIntOrFloat()) {
++      eltBits = elt.getIntOrFloatBitWidth();
++    } else if (elt.isIndex()) {
++      eltBits = 32;
++    }
++    // An array smaller than a vector, or of an unknown size, keeps its
++    // alignment.
++    if (eltBits == 0 || !type.hasStaticShape() ||
++        type.getNumElements() * eltBits < limits.maxVecAlignBits)
++      return;
++    if (alloca.getAlignment().value_or(0) >= vecAlign)
++      return;
++    alloca.setAlignment(vecAlign);
++  });
++}
++
+ struct AIEBufferToStandard : OpConversionPattern<BufferOp> {
+   using OpConversionPattern::OpConversionPattern;
+   ModuleOp &module;
+@@ -678,7 +747,7 @@ struct AIEBufferToStandard : OpConversionPattern<BufferOp> {
+     memref::GlobalOp::create(rewriter, buffer.getLoc(), symName,
+                              rewriter.getStringAttr("public"), buffer.getType(),
+                              /*initial_value=*/nullptr, /*constant*/ false,
+-                             /*alignment*/ nullptr);
++                             bufferGlobalAlignment(rewriter, buffer));
+ 
+     for (auto &use : make_early_inc_range(buffer.getResult().getUses())) {
+       Operation *user = use.getOwner();
+@@ -966,6 +1035,8 @@ struct AIECoreToStandardPass
+     builder.setInsertionPointToStart(m.getBody());
+     declareAIEIntrinsics(targetModel.getTargetArch(), builder);
+ 
++    alignStackArrays(deviceOp);
++
+     IRMapping mapper;
+     ConversionTarget target(getContext());
+     target.addLegalDialect<func::FuncDialect>();
+diff --git a/test/Passes/aie-core-int-range-narrowing-npu3-peano.mlir b/test/Passes/aie-core-int-range-narrowing-npu3-peano.mlir
+index 5f061ba03..c3b206eb7 100644
+--- a/test/Passes/aie-core-int-range-narrowing-npu3-peano.mlir
++++ b/test/Passes/aie-core-int-range-narrowing-npu3-peano.mlir
+@@ -42,10 +42,13 @@
+ 
+ // The object is not linked, so the loop start and end addresses are still 0.
+ // CHECK-LABEL: <core_0_2>:
+-// CHECK:       movxm{{[[:space:]]+}}ls,
+-// CHECK:       movxm{{[[:space:]]+}}le,
++// The loop is software-pipelined: the first loads come before the loop
++// registers are set, the rest are in the body.
++// CHECK-DAG:   movxm{{[[:space:]]+}}ls,
++// CHECK-DAG:   movxm{{[[:space:]]+}}le,
++// CHECK-DAG:   add.nc{{[[:space:]]+}}lc,
+ // CHECK:       vadd.32
+-// CHECK:       add.nc{{[[:space:]]+}}lc,
++// CHECK:       vst
+ 
+ module {
+   aie.device(npu3) {
+diff --git a/test/aiecc/peano_compat_align_strip.mlir b/test/aiecc/peano_compat_align_strip.mlir
+deleted file mode 100644
+index c328487db..000000000
+--- a/test/aiecc/peano_compat_align_strip.mlir
++++ /dev/null
+@@ -1,44 +0,0 @@
+-//===- peano_compat_align_strip.mlir - downgradeIRForPeano align strip ----===//
+-//
+-// Copyright (C) 2026 Advanced Micro Devices, Inc.
+-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+-//
+-//===----------------------------------------------------------------------===//
+-
+-// Regression test: downgradeIRForPeano must strip ', align <N>' attributes from
+-// the per-core LLVM IR. Retaining them makes Peano's capped-O1 opt skip
+-// vectorizing the reduction loop, scalarizing it into ~10x more program memory
+-// and overflowing AIE core program memory. The generated *.peano-compat.ll
+-// (the IR actually handed to Peano's opt) must contain no align attributes,
+-// while still being a real core function body.
+-
+-// REQUIRES: peano
+-
+-// RUN: aiecc --tmpdir %t %s
+-// RUN: FileCheck %s --input-file %t/peano-compat_main_core_0_2.ll --implicit-check-not=", align "
+-
+-// CHECK: define void @core_0_2()
+-
+-module {
+-  aie.device(npu2) {
+-    %tile_0_2 = aie.tile(0, 2)
+-    %buf_a = aie.buffer(%tile_0_2) {sym_name = "buf_a"} : memref<256xbf16>
+-    %buf_b = aie.buffer(%tile_0_2) {sym_name = "buf_b"} : memref<256xbf16>
+-    %buf_c = aie.buffer(%tile_0_2) {sym_name = "buf_c"} : memref<256xbf16>
+-
+-    %core_0_2 = aie.core(%tile_0_2) {
+-      %c0 = arith.constant 0 : index
+-      %c256 = arith.constant 256 : index
+-      %c16 = arith.constant 16 : index
+-      %cst = arith.constant 0.0 : bf16
+-
+-      scf.for %i = %c0 to %c256 step %c16 {
+-        %a = vector.transfer_read %buf_a[%i], %cst {in_bounds = [true]} : memref<256xbf16>, vector<16xbf16>
+-        %b = vector.transfer_read %buf_b[%i], %cst {in_bounds = [true]} : memref<256xbf16>, vector<16xbf16>
+-        %c = arith.addf %a, %b : vector<16xbf16>
+-        vector.transfer_write %c, %buf_c[%i] {in_bounds = [true]} : vector<16xbf16>, memref<256xbf16>
+-      }
+-      aie.end
+-    }
+-  }
+-}
+diff --git a/test/aiecc/peano_compat_keeps_align.mlir b/test/aiecc/peano_compat_keeps_align.mlir
+new file mode 100644
+index 000000000..198eebed2
+--- /dev/null
++++ b/test/aiecc/peano_compat_keeps_align.mlir
+@@ -0,0 +1,65 @@
++//===- peano_compat_keeps_align.mlir - core IR keeps its alignment --------===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// The IR handed to Peano keeps the `align` of each load and store. Without it,
++// a load gets its type's ABI alignment, and llc reads a vector at an offset
++// that is not a multiple of the vector size from the aligned address below it.
++//
++// vector.load and vector.store are lowered with the element's alignment. The
++// buffers' globals carry the alignment of their addresses, from which Peano's
++// opt raises it where the access is aligned: the loop's accesses stay full
++// vectors, and only the load at element offset 3 keeps `align 2`.
++
++// REQUIRES: peano
++
++// RUN: %aiecc --tmpdir %t --get='peano-compat_{0}.ll' --get='opted_{0}.ll' --output-dir=%t %s
++// RUN: FileCheck %s --check-prefix=COMPAT --input-file %t/peano-compat_main_core_0_2.ll
++// RUN: FileCheck %s --check-prefix=OPTED --input-file %t/opted_main_core_0_2.ll
++
++// COMPAT-DAG: @buf_a = external global [256 x bfloat], align 64
++// COMPAT-DAG: @buf_b = external global [256 x bfloat], align 64
++// COMPAT-DAG: @buf_c = external global [256 x bfloat], align 64
++// COMPAT-DAG: @buf_d = external global [16 x bfloat], align 32
++// COMPAT: define void @core_0_2()
++// COMPAT-COUNT-2: load <16 x bfloat>, ptr {{.*}}, align 2
++// COMPAT: store <16 x bfloat> {{.*}}, align 2
++// COMPAT: load <16 x bfloat>, ptr {{.*}}, align 2
++// COMPAT: store <16 x bfloat> {{.*}}, align 2
++
++// OPTED: define void @core_0_2()
++// OPTED-COUNT-2: load <16 x bfloat>, ptr {{.*}}, align 32
++// OPTED: store <16 x bfloat> {{.*}}, align 32
++// OPTED: load <16 x bfloat>, ptr getelementptr {{.*}}(i8, ptr @buf_a, {{.*}} 6), align 2
++// OPTED: store <16 x bfloat> {{.*}} @buf_d, align 32
++
++module {
++  aie.device(npu2) {
++    %tile_0_2 = aie.tile(0, 2)
++    %buf_a = aie.buffer(%tile_0_2) {sym_name = "buf_a"} : memref<256xbf16>
++    %buf_b = aie.buffer(%tile_0_2) {sym_name = "buf_b"} : memref<256xbf16>
++    %buf_c = aie.buffer(%tile_0_2) {sym_name = "buf_c"} : memref<256xbf16>
++    %buf_d = aie.buffer(%tile_0_2) {sym_name = "buf_d"} : memref<16xbf16>
++
++    %core_0_2 = aie.core(%tile_0_2) {
++      %c0 = arith.constant 0 : index
++      %c3 = arith.constant 3 : index
++      %c256 = arith.constant 256 : index
++      %c16 = arith.constant 16 : index
++      %cst = arith.constant 0.0 : bf16
++
++      scf.for %i = %c0 to %c256 step %c16 {
++        %a = vector.transfer_read %buf_a[%i], %cst {in_bounds = [true]} : memref<256xbf16>, vector<16xbf16>
++        %b = vector.transfer_read %buf_b[%i], %cst {in_bounds = [true]} : memref<256xbf16>, vector<16xbf16>
++        %c = arith.addf %a, %b : vector<16xbf16>
++        vector.transfer_write %c, %buf_c[%i] {in_bounds = [true]} : vector<16xbf16>, memref<256xbf16>
++      }
++      %u = vector.load %buf_a[%c3] : memref<256xbf16>, vector<16xbf16>
++      vector.store %u, %buf_d[%c0] : memref<16xbf16>, vector<16xbf16>
++      aie.end
++    }
++  }
++}
+diff --git a/test/aiecc/peano_compat_merge_link.mlir b/test/aiecc/peano_compat_merge_link.mlir
+index 443122243..cd1c5e2d9 100644
+--- a/test/aiecc/peano_compat_merge_link.mlir
++++ b/test/aiecc/peano_compat_merge_link.mlir
+@@ -33,8 +33,8 @@
+ // LINKED-DAG: declare void @llvm.lifetime.start.p0(i64 immarg,
+ // LINKED-DAG: declare void @llvm.lifetime.end.p0(i64 immarg,
+ 
+-// The merged module keeps its `align`, unlike the pre-link downgrade (see
+-// peano_compat_align_strip.mlir). Stripping it here demotes the kernel's
++// The merged module keeps its `align` (see peano_compat_keeps_align.mlir for
++// the core's own IR). Stripping it here demotes the kernel's
+ // over-aligned scratch buffer to the type's ABI alignment (64 -> 4) and drops
+ // the load/store alignment the kernel was compiled against, which miscompiles
+ // the core: an inline attention kernel built that way hangs its tile. Both
+diff --git a/test/lower-to-standard/alloca_alignment.mlir b/test/lower-to-standard/alloca_alignment.mlir
+new file mode 100644
+index 000000000..2850ddc75
+--- /dev/null
++++ b/test/lower-to-standard/alloca_alignment.mlir
+@@ -0,0 +1,61 @@
++//===- alloca_alignment.mlir -----------------------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// A stack array that holds a full vector gets the vector alignment (64 bytes
++// on AIE2P, 32 on AIE2), in a core and in a function it calls, so the vector
++// accesses to it need not be split. A smaller array, a larger alignment
++// already given, and an array of unknown size keep theirs.
++
++// RUN: aie-opt --split-input-file --aie-standard-lowering="tilecol=0 tilerow=2" %s | FileCheck %s
++
++// CHECK-LABEL: module @npu2
++// CHECK: func.func @helper
++// CHECK: memref.alloca() alignment = 64 : memref<16xi32>
++// CHECK: func.func @core_0_2
++// CHECK: memref.alloca() alignment = 64 : memref<64xi32>
++// CHECK: memref.alloca() alignment = 64 : memref<2xvector<16xbf16>>
++// CHECK: memref.alloca() : memref<4xi32>
++// CHECK: memref.alloca() alignment = 128 : memref<64xi32>
++// CHECK: memref.alloca(%{{.*}}) : memref<?xi32>
++module @npu2 {
++  aie.device(npu2) {
++    func.func @helper() {
++      %a = memref.alloca() : memref<16xi32>
++      %c0 = arith.constant 0 : index
++      %v = arith.constant 1 : i32
++      memref.store %v, %a[%c0] : memref<16xi32>
++      return
++    }
++    %t = aie.tile(0, 2)
++    %c = aie.core(%t) {
++      %n = arith.constant 8 : index
++      %big = memref.alloca() : memref<64xi32>
++      %vec = memref.alloca() : memref<2xvector<16xbf16>>
++      %small = memref.alloca() : memref<4xi32>
++      %more = memref.alloca() alignment = 128 : memref<64xi32>
++      %dyn = memref.alloca(%n) : memref<?xi32>
++      func.call @helper() : () -> ()
++      aie.end
++    }
++  }
++}
++
++// -----
++
++// CHECK-LABEL: module @npu1
++// CHECK: memref.alloca() alignment = 32 : memref<8xi32>
++// CHECK: memref.alloca() : memref<4xi32>
++module @npu1 {
++  aie.device(npu1) {
++    %t = aie.tile(0, 2)
++    %c = aie.core(%t) {
++      %big = memref.alloca() : memref<8xi32>
++      %small = memref.alloca() : memref<4xi32>
++      aie.end
++    }
++  }
++}
+diff --git a/test/lower-to-standard/buffer_global_alignment.mlir b/test/lower-to-standard/buffer_global_alignment.mlir
+new file mode 100644
+index 000000000..c659bbbb6
+--- /dev/null
++++ b/test/lower-to-standard/buffer_global_alignment.mlir
+@@ -0,0 +1,68 @@
++//===- buffer_global_alignment.mlir ----------------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// A buffer's global carries the alignment assign-buffer-addresses gives the
++// buffer: the vector alignment (64 bytes on AIE2P, 32 on AIE2) for a buffer
++// that holds a full vector, the bus width (32 bytes) otherwise, and nothing
++// beyond its sections' alignment when it is not `aligned`. A pinned address
++// may be aligned to the bus width only, or less when the buffer is not
++// `aligned`: it promises what it is divisible by, up to the same alignment.
++
++// RUN: aie-opt --split-input-file --aie-standard-lowering="tilecol=0 tilerow=2" %s | FileCheck %s
++
++// CHECK-LABEL: module @npu2
++// CHECK-DAG: memref.global "public" @big : memref<256xi32> alignment = 64
++// CHECK-DAG: memref.global "public" @pinned32 : memref<256xi32> alignment = 32
++// CHECK-DAG: memref.global "public" @small : memref<4xi32> alignment = 32
++// CHECK-DAG: memref.global "public" @at0 : memref<64xi32> alignment = 64
++// CHECK-DAG: memref.global "public" @packed : memref<16xi32> alignment = 4
++// CHECK-DAG: memref.global "public" @unplaced : memref<256xi32> alignment = 64
++// CHECK-DAG: memref.global "public" @unplaced_packed : memref<256xi32>{{$}}
++module @npu2 {
++  aie.device(npu2) {
++    %t = aie.tile(0, 2)
++    %at0 = aie.buffer(%t) {sym_name = "at0", address = 0 : i32} : memref<64xi32>
++    %big = aie.buffer(%t) {sym_name = "big", address = 1024 : i32} : memref<256xi32>
++    %pinned = aie.buffer(%t) {sym_name = "pinned32", address = 2080 : i32} : memref<256xi32>
++    %small = aie.buffer(%t) {sym_name = "small", address = 3072 : i32} : memref<4xi32>
++    %packed = aie.buffer(%t) {sym_name = "packed", address = 3092 : i32, aligned = false} : memref<16xi32>
++    %unplaced = aie.buffer(%t) {sym_name = "unplaced"} : memref<256xi32>
++    %unplaced_packed = aie.buffer(%t) {sym_name = "unplaced_packed", aligned = false} : memref<256xi32>
++    %c = aie.core(%t) {
++      %c0 = arith.constant 0 : index
++      %v = arith.constant 1 : i32
++      memref.store %v, %at0[%c0] : memref<64xi32>
++      memref.store %v, %big[%c0] : memref<256xi32>
++      memref.store %v, %pinned[%c0] : memref<256xi32>
++      memref.store %v, %small[%c0] : memref<4xi32>
++      memref.store %v, %packed[%c0] : memref<16xi32>
++      memref.store %v, %unplaced[%c0] : memref<256xi32>
++      memref.store %v, %unplaced_packed[%c0] : memref<256xi32>
++      aie.end
++    }
++  }
++}
++
++// -----
++
++// CHECK-LABEL: module @npu1
++// CHECK-DAG: memref.global "public" @big : memref<256xi32> alignment = 32
++// CHECK-DAG: memref.global "public" @pinned16 : memref<256xi32> alignment = 16
++module @npu1 {
++  aie.device(npu1) {
++    %t = aie.tile(0, 2)
++    %big = aie.buffer(%t) {sym_name = "big", address = 1024 : i32} : memref<256xi32>
++    %pinned = aie.buffer(%t) {sym_name = "pinned16", address = 2064 : i32, aligned = false} : memref<256xi32>
++    %c = aie.core(%t) {
++      %c0 = arith.constant 0 : index
++      %v = arith.constant 1 : i32
++      memref.store %v, %big[%c0] : memref<256xi32>
++      memref.store %v, %pinned[%c0] : memref<256xi32>
++      aie.end
++    }
++  }
++}
+diff --git a/test/lower-to-standard/loc_preservation.mlir b/test/lower-to-standard/loc_preservation.mlir
+index 258062720..d8c12c684 100644
+--- a/test/lower-to-standard/loc_preservation.mlir
++++ b/test/lower-to-standard/loc_preservation.mlir
+@@ -35,6 +35,6 @@ module @loc_test {
+ // The lowered call to llvm.aie2.acquire and the memref.global for the
+ // buffer must reference the user's source location, not loc(unknown).
+ // CHECK-DAG: call @llvm.aie2.acquire({{.*}}) : (i32, i32) -> () loc(#[[ULOC:loc[0-9]*]])
+-// CHECK-DAG: memref.global "public" @my_buf : memref<16xi32> loc(#[[BUFLOC:loc[0-9]*]])
++// CHECK-DAG: memref.global "public" @my_buf : memref<16xi32> alignment = {{[0-9]+}} loc(#[[BUFLOC:loc[0-9]*]])
+ // CHECK-DAG: #[[ULOC]] = loc("user_design.py":42:4)
+ // CHECK-DAG: #[[BUFLOC]] = loc("user_design.py":50:4)
+diff --git a/tools/aiecc/IRTransforms.h b/tools/aiecc/IRTransforms.h
+index 065fb74d9..f5a9dcee2 100644
+--- a/tools/aiecc/IRTransforms.h
++++ b/tools/aiecc/IRTransforms.h
+@@ -889,8 +889,7 @@ inline std::string upgradeIRFromPeano(llvm::StringRef ir) {
+ 
+ // Strip newer-LLVM features Peano's older opt/llc can't parse. aiecc's LLVM is
+ // 24; Peano's is 21, so the text handed between them needs the gap patched.
+-inline std::string downgradeIRForPeano(llvm::StringRef ir,
+-                                       bool stripAlign = true) {
++inline std::string downgradeIRForPeano(llvm::StringRef ir) {
+   std::string result = ir.str();
+   auto erasePattern = [&](llvm::StringRef pat, auto trail) {
+     for (size_t p = 0; (p = result.find(pat.str(), p)) != std::string::npos;) {
+@@ -1019,31 +1018,6 @@ inline std::string downgradeIRForPeano(llvm::StringRef ir,
+     rewriteBareLiteral("inf", "0x7FF0000000000000");
+     rewriteBareLiteral("nan", "0x7FF8000000000000");
+   }
+-  // Strip ', align <N>' attributes. Retaining them causes Peano's capped-O1 opt
+-  // to skip vectorizing the matmul K-loop, scalarizing it into ~10x more
+-  // program memory and overflowing AIE core memory. Do not remove without
+-  // confirming the i8 matmul still fits program memory.
+-  //
+-  // Pre-link only. The merged module keeps its `align`: the kernel arrives
+-  // already annotated by its own clang, and re-stripping demotes an
+-  // over-aligned alloca to the type's ABI alignment (an `aie::linear_approx`
+-  // LUT falls from 64 to 4) and drops the load/store alignment the kernel was
+-  // compiled against, which miscompiles the core.
+-  if (stripAlign) {
+-    const std::string alignPat = ", align ";
+-    size_t pos = 0;
+-    while ((pos = result.find(alignPat, pos)) != std::string::npos) {
+-      size_t end = pos + alignPat.size();
+-      while (end < result.size() && result[end] >= '0' && result[end] <= '9') {
+-        ++end;
+-      }
+-      if (end > pos + alignPat.size()) {
+-        result.erase(pos, end - pos);
+-      } else {
+-        pos = end;
+-      }
+-    }
+-  }
+   // Rewrite 'f0x<8hex>' typed float literals (an LLVM 23 printing form) to the
+   // double-widened '0x<16hex>' form Peano's older LLVM only accepts. Match only
+   // at token boundaries: no identifier/sigil char before 'f' (avoids matching
+@@ -1494,7 +1468,7 @@ inline std::optional<CanonicalCoreIR> canonicalizeCoreIR(llvm::StringRef ir) {
+   std::string text;
+   llvm::raw_string_ostream os(text);
+   module->print(os, nullptr);
+-  canonical.text = downgradeIRForPeano(text, /*stripAlign=*/false);
++  canonical.text = downgradeIRForPeano(text);
+   return canonical;
+ }
+ 
+diff --git a/tools/aiecc/aiecc.cpp b/tools/aiecc/aiecc.cpp
+index 7bbdbcfb4..1ec7e39b0 100644
+--- a/tools/aiecc/aiecc.cpp
++++ b/tools/aiecc/aiecc.cpp
+@@ -397,8 +397,7 @@ buildObjectSubgraph(EdgeWithTypedOutput<ModRef> &lowered,
+   // Peano wheel does not ship -- a bare-name lookup silently lands on whatever
+   // other LLVM is on PATH. A linker reprints the merged module in its own IR
+   // dialect, so downgradeIRForPeano runs again on the result: the pre-link pass
+-  // above cannot see the newer spellings the reprint introduces, and the
+-  // reprint also restores the `align` attributes it had stripped.
++  // above cannot see the newer spellings the reprint introduces.
+   //
+   // The result stays in memory until `opt` materializes it as its input, so
+   // the core IR is written to disk once per core (peano-compat's file when
+@@ -448,7 +447,7 @@ buildObjectSubgraph(EdgeWithTypedOutput<ModRef> &lowered,
+                                   "the core module\n";
+                   return mlir::failure();
+                 }
+-                out.value = downgradeIRForPeano(merged, /*stripAlign=*/false);
++                out.value = downgradeIRForPeano(merged);
+                 return mlir::success();
+               })
+           .threadSafe();
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Tue, 22 Dec 2026 10:28:46 +0000
+Subject: [PATCH 2/2] [AIE] Prove the alignment of vector accesses
+
+With `align` kept in the IR handed to Peano, a vector access is only as
+aligned as opt can prove, and opt cannot see through what core code is
+full of. The object FIFO lowering keeps the objects in stack slots and
+rotates them, which becomes a cycle of phis; an offset from an `scf.for`
+that starts at 1, or that the loop carries, has a parity LLVM does not
+track; and the split of wide and ups-chain loads dropped the alignment.
+Unproven, the accesses were split, and code grew by more than half in
+IRON designs.
+
+Add `aie-align-vector-accesses`, which runs on the cores while the loops
+are still `scf.for`, before the pointer loops of -O3. It sets the
+`alignment` of each `vector.load` and `vector.store` to what the base of
+the memref and the offset prove:
+
+- The base: a buffer's alignment, followed through views that keep the
+  aligned pointer, memrefs carried by `scf.for`, `scf.if` and
+  `arith.select`, and the slots, each of which holds the smallest
+  alignment of what is stored in it unless it escapes.
+- The offset modulo a power of two: from constants, arithmetic, casts,
+  induction variables, loop-carried values, and the static or dynamic
+  offsets of `memref.reinterpret_cast` and `memref.subview`.
+
+`aievec-split-load-ups-chains` and `aie-vector-to-pointer-loops` now
+carry the alignment of an access to the accesses they make from it.
+
+Assisted-by: Claude Opus 5.5
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/{{pr:aiecc-keep-align}}
+
+ .../AIE/Transforms/AIEBufferAllocation.h      |  30 ++
+ .../aie/Dialect/AIE/Transforms/AIEPasses.h    |   2 +
+ .../aie/Dialect/AIE/Transforms/AIEPasses.td   |  33 ++
+ .../AIE/Transforms/AIEAlignVectorAccesses.cpp | 417 ++++++++++++++++++
+ .../AIE/Transforms/AIECoreToStandard.cpp      |  33 +-
+ .../Transforms/AIEVectorToPointerLoops.cpp    |   8 +-
+ lib/Dialect/AIE/Transforms/CMakeLists.txt     |   1 +
+ .../Transforms/SplitVectorLoadUpsChains.cpp   |  83 +++-
+ test/Passes/aie-align-vector-accesses.mlir    | 193 ++++++++
+ test/Passes/aie-vector-to-pointer-loops.mlir  |  21 +
+ test/aiecc/cpp_o3_vector_passes.mlir          |   8 +-
+ test/aiecc/cpp_split_concat_stores.mlir       |   4 +-
+ test/aiecc/peano_compat_keeps_align.mlir      |  16 +-
+ .../AIEVec/split-wide-loads-aie2p.mlir        |  22 +
+ tools/aiecc/IRTransforms.h                    |   6 +
+ 15 files changed, 819 insertions(+), 58 deletions(-)
+ create mode 100644 lib/Dialect/AIE/Transforms/AIEAlignVectorAccesses.cpp
+ create mode 100644 test/Passes/aie-align-vector-accesses.mlir
+
+diff --git a/include/aie/Dialect/AIE/Transforms/AIEBufferAllocation.h b/include/aie/Dialect/AIE/Transforms/AIEBufferAllocation.h
+index e9361e8d3..d0d89f93d 100644
+--- a/include/aie/Dialect/AIE/Transforms/AIEBufferAllocation.h
++++ b/include/aie/Dialect/AIE/Transforms/AIEBufferAllocation.h
+@@ -437,6 +437,36 @@ inline int64_t bufferAlignBytes(BufferOp buffer, uint32_t tileAlignBitWidth,
+                            sectionAlign);
+ }
+ 
++/// The alignment of `buffer` the cores' code can rely on, in bytes.
++/// vector.load and vector.store are lowered with the element's alignment
++/// only; LLVM raises it for the accesses it can prove aligned, but only from a
++/// known base alignment.
++///
++/// A buffer without an address gets one from assign-buffer-addresses aligned
++/// to bufferAlignBytes. A pinned address need only meet the bus width, or not
++/// even that when the buffer is not `aligned`, so it promises what it is
++/// divisible by, capped at the vector rule so that the code does not depend on
++/// where a buffer happens to land.
++inline uint64_t bufferBaseAlignBytes(BufferOp buffer) {
++  TileOp tile = buffer.getTileOp();
++  TileMemoryLimits limits =
++      tileMemoryLimits(getTargetModel(tile), tile.getTileType());
++  if (std::optional<uint32_t> address = buffer.getAddress()) {
++    uint64_t align =
++        std::max<uint64_t>(requiredBufferAlignBits(limits.tileAlignBitWidth,
++                                                   limits.maxVecAlignBits,
++                                                   buffer.getAllocationSize()) /
++                               8,
++                           buffer.getSectionAlignment());
++    if (*address != 0)
++      align =
++          std::min<uint64_t>(align, uint64_t(1) << llvm::countr_zero(*address));
++    return align;
++  }
++  return bufferAlignBytes(buffer, limits.tileAlignBitWidth,
++                          limits.maxVecAlignBits);
++}
++
+ /// One buffer of a tile, as assign-buffer-addresses lays it out.
+ struct TileLayoutBuffer {
+   int64_t size = 0;
+diff --git a/include/aie/Dialect/AIE/Transforms/AIEPasses.h b/include/aie/Dialect/AIE/Transforms/AIEPasses.h
+index a48826664..eafa06bbb 100644
+--- a/include/aie/Dialect/AIE/Transforms/AIEPasses.h
++++ b/include/aie/Dialect/AIE/Transforms/AIEPasses.h
+@@ -120,6 +120,8 @@ std::unique_ptr<mlir::OperationPass<mlir::ModuleOp>>
+ createAIEHoistVectorTransferPointersPass();
+ std::unique_ptr<mlir::OperationPass<DeviceOp>>
+ createAIECoreIntRangeNarrowingPass();
++std::unique_ptr<mlir::OperationPass<DeviceOp>>
++createAIEAlignVectorAccessesPass();
+ std::unique_ptr<mlir::OperationPass<DeviceOp>> createAIEPathfinderPass();
+ std::unique_ptr<mlir::OperationPass<DeviceOp>>
+ createAIEPathfinderPass(const AIERoutePathfinderFlowsOptions &options);
+diff --git a/include/aie/Dialect/AIE/Transforms/AIEPasses.td b/include/aie/Dialect/AIE/Transforms/AIEPasses.td
+index c8d17f89c..5f5f7a807 100644
+--- a/include/aie/Dialect/AIE/Transforms/AIEPasses.td
++++ b/include/aie/Dialect/AIE/Transforms/AIEPasses.td
+@@ -593,6 +593,39 @@ def AIEHoistVectorTransferPointers
+   let constructor = "xilinx::AIE::createAIEHoistVectorTransferPointersPass()";
+ }
+ 
++def AIEAlignVectorAccesses : Pass<"aie-align-vector-accesses", "DeviceOp"> {
++  let summary = "State the alignment of core vector accesses that the IR "
++                "proves";
++  let description = [{
++    `vector.load` and `vector.store` are lowered with the element's alignment
++    only, and Peano's `opt` cannot prove more in patterns common in core code,
++    so llc splits the access into narrower ones. For each `vector.load` and
++    `vector.store`, this pass sets the access's `alignment` to what the
++    memref's base alignment and the offset prove, if that is more than it has.
++
++    The base alignment of a buffer is what its pinned address is divisible
++    by, or, without one, the alignment that `assign-buffer-addresses` places
++    it at (`bufferAlignBytes`) and checks each address it chooses against, so
++    the pass can run before the addresses are assigned. It is followed through
++    views that keep the aligned pointer (`memref.reinterpret_cast`,
++    `memref.subview` and the like), through memrefs carried by `scf.for`,
++    `scf.if` and `arith.select`, and through the stack slots in which the
++    object FIFO lowering keeps an object FIFO's objects and rotates them (a
++    rank-0 `memref.alloca` of a memref): a slot holds the smallest alignment
++    of what is stored in it, unless it escapes.
++
++    The offset, in elements, is known modulo a power of two from the
++    constants, `arith` additions, subtractions, multiplications and casts,
++    `scf.for` induction variables (such as `i - 1` for `i` from 1) and
++    loop-carried values it is computed from, and from the static or dynamic
++    offset of the view.
++
++    Run it before `scf.for` is lowered.
++  }];
++
++  let constructor = "xilinx::AIE::createAIEAlignVectorAccessesPass()";
++}
++
+ def AIECoreIntRangeNarrowing
+     : Pass<"aie-core-int-range-narrowing", "DeviceOp"> {
+   let summary = "Narrow index loops and arithmetic in core code to 32 bits "
+diff --git a/lib/Dialect/AIE/Transforms/AIEAlignVectorAccesses.cpp b/lib/Dialect/AIE/Transforms/AIEAlignVectorAccesses.cpp
+new file mode 100644
+index 000000000..7b336816a
+--- /dev/null
++++ b/lib/Dialect/AIE/Transforms/AIEAlignVectorAccesses.cpp
+@@ -0,0 +1,417 @@
++//===- AIEAlignVectorAccesses.cpp -------------------------------*- C++ -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// vector.load and vector.store are lowered with the element's alignment only.
++// Peano's opt raises the alignment of an access it can prove aligned, but it
++// cannot see through patterns that core code is full of: the object of an
++// object FIFO, which the lowering keeps in a stack slot and rotates; memrefs
++// swapped as loop-carried values; and offsets computed from an scf.for
++// induction variable that does not start at 0, or carried by the loop.
++// Unproven, a vector access is split into narrower ones. This pass states what
++// the IR does prove on each access, while the loops are still scf.for.
++//
++//===----------------------------------------------------------------------===//
++
++#include "aie/Dialect/AIE/IR/AIEDialect.h"
++#include "aie/Dialect/AIE/Transforms/AIEBufferAllocation.h"
++#include "aie/Dialect/AIE/Transforms/AIEPasses.h"
++
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "mlir/Dialect/MemRef/IR/MemRef.h"
++#include "mlir/Dialect/SCF/IR/SCF.h"
++#include "mlir/Dialect/Vector/IR/VectorOps.h"
++#include "mlir/IR/Matchers.h"
++#include "mlir/Pass/Pass.h"
++
++#include <limits>
++
++namespace xilinx::AIE {
++#define GEN_PASS_DEF_AIEALIGNVECTORACCESSES
++#include "aie/Dialect/AIE/Transforms/AIEPasses.h.inc"
++} // namespace xilinx::AIE
++
++using namespace mlir;
++using namespace xilinx;
++using namespace xilinx::AIE;
++
++namespace {
++
++// What is known of an integer modulo a power of two: it is `residue` modulo
++// `modulus`. A modulus of 1 knows nothing; a constant has the largest one.
++struct Congruence {
++  static constexpr uint64_t maxModulus = uint64_t(1) << 32;
++  uint64_t modulus = 1;
++  uint64_t residue = 0;
++
++  static Congruence of(uint64_t modulus, uint64_t residue) {
++    modulus = std::min(modulus, maxModulus);
++    return {modulus, residue & (modulus - 1)};
++  }
++  static Congruence constant(int64_t value) {
++    return of(maxModulus, static_cast<uint64_t>(value));
++  }
++  /// The largest power of two that divides every value.
++  uint64_t divisor() const {
++    return residue == 0 ? modulus : uint64_t(1) << llvm::countr_zero(residue);
++  }
++  Congruence operator+(Congruence o) const {
++    return of(std::min(modulus, o.modulus), residue + o.residue);
++  }
++  Congruence operator-(Congruence o) const {
++    return of(std::min(modulus, o.modulus), residue - o.residue);
++  }
++  bool operator==(Congruence o) const {
++    return modulus == o.modulus && residue == o.residue;
++  }
++  /// What is known of a value that is either of two.
++  static Congruence meet(Congruence a, Congruence b) {
++    uint64_t m = std::min(a.modulus, b.modulus);
++    if (uint64_t diff = (a.residue - b.residue) & (m - 1))
++      m = std::min(m, uint64_t(1) << llvm::countr_zero(diff));
++    return of(m, a.residue);
++  }
++  // (r1 + m1 a)(r2 + m2 b) = r1 r2 + r1 m2 b + r2 m1 a + m1 m2 a b.
++  Congruence operator*(Congruence o) const {
++    auto times = [](uint64_t m, uint64_t d) {
++      return d >= maxModulus || m >= maxModulus / d ? maxModulus : m * d;
++    };
++    uint64_t m =
++        std::min({times(o.modulus, divisor()), times(modulus, o.divisor()),
++                  times(modulus, o.modulus)});
++    return of(m, residue * o.residue);
++  }
++};
++
++// What is known of an index or integer value modulo a power of two, from the
++// constants, additions, subtractions, multiplications, casts, scf.for
++// induction variables and loop-carried values it is computed from. Anything
++// else is unknown.
++class CongruenceAnalysis {
++public:
++  Congruence of(Value value, unsigned depth = 0) {
++    if (auto it = assumed.find(value); it != assumed.end())
++      return it->second;
++    if (auto it = memo.find(value); it != memo.end())
++      return it->second;
++    Congruence result;
++    if (depth > 64)
++      return result;
++    auto operand = [&](Value v) { return of(v, depth + 1); };
++    APInt constant;
++    if (auto arg = dyn_cast<BlockArgument>(value)) {
++      auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
++      if (loop && arg == loop.getInductionVar()) {
++        // lb + k * step for every k.
++        Congruence lb = operand(loop.getLowerBound());
++        uint64_t step = operand(loop.getStep()).divisor();
++        result = Congruence::of(std::min(lb.modulus, step), lb.residue);
++      } else if (loop && arg.getArgNumber() > 0 &&
++                 arg.getType().isIntOrIndex()) {
++        // A loop-carried value, such as an offset advanced by a constant
++        // each iteration. The loop's carried integers are solved together:
++        // start from what is known of the initial values and widen each by
++        // what an iteration can yield, until nothing changes. Each round that
++        // changes something lowers a modulus, so there are at most 33 per
++        // carried value.
++        SmallVector<BlockArgument> args;
++        SmallVector<Congruence> carried;
++        for (auto [i, carriedArg] : llvm::enumerate(loop.getRegionIterArgs()))
++          if (carriedArg.getType().isIntOrIndex()) {
++            args.push_back(carriedArg);
++            carried.push_back(operand(loop.getInitArgs()[i]));
++          }
++        for (bool changed = true; changed;) {
++          changed = false;
++          CongruenceAnalysis iteration;
++          iteration.assumed = assumed;
++          for (auto [carriedArg, known] : llvm::zip_equal(args, carried))
++            iteration.assumed[carriedArg] = known;
++          for (auto [carriedArg, known] : llvm::zip_equal(args, carried)) {
++            Value yielded =
++                loop.getYieldedValues()[carriedArg.getArgNumber() - 1];
++            Congruence next =
++                Congruence::meet(known, iteration.of(yielded, depth + 1));
++            if (!(next == known)) {
++              known = next;
++              changed = true;
++            }
++          }
++        }
++        for (auto [carriedArg, known] : llvm::zip_equal(args, carried)) {
++          memo[carriedArg] = known;
++          if (carriedArg == arg)
++            result = known;
++        }
++      }
++    } else if (matchPattern(value, m_ConstantInt(&constant))) {
++      result = Congruence::constant(constant.getSExtValue());
++    } else if (auto add = value.getDefiningOp<arith::AddIOp>()) {
++      result = operand(add.getLhs()) + operand(add.getRhs());
++    } else if (auto sub = value.getDefiningOp<arith::SubIOp>()) {
++      result = operand(sub.getLhs()) - operand(sub.getRhs());
++    } else if (auto mul = value.getDefiningOp<arith::MulIOp>()) {
++      result = operand(mul.getLhs()) * operand(mul.getRhs());
++    } else if (Operation *op = value.getDefiningOp();
++               op && isa<arith::IndexCastOp, arith::IndexCastUIOp,
++                         arith::ExtSIOp, arith::ExtUIOp>(op)) {
++      // Casts keep the low bits; a narrower result is clamped below.
++      result = operand(op->getOperand(0));
++    }
++    // Arithmetic on an N-bit integer wraps modulo 2^N, which keeps what is
++    // known modulo 2^N, and no more.
++    if (auto type = dyn_cast<IntegerType>(value.getType());
++        type && type.getWidth() < 32)
++      result = Congruence::of(
++          std::min(result.modulus, uint64_t(1) << type.getWidth()),
++          result.residue);
++    memo[value] = result;
++    return result;
++  }
++
++private:
++  // Loop-carried values, taken as known while their loop is solved.
++  DenseMap<Value, Congruence> assumed;
++  DenseMap<Value, Congruence> memo;
++};
++
++// What is known of the alignment of memrefs' aligned pointers, where a memref
++// with offset 0 starts, in bytes: 0 if nothing.
++class BaseAlignment {
++public:
++  // Larger than any alignment: what a value is known to be aligned to while
++  // a cycle it is on (loop-carried values, the slots below) is still being
++  // followed. The values entering the cycle decide.
++  static constexpr uint64_t optimistic = std::numeric_limits<uint64_t>::max();
++
++  // `slotAlign` is what the objects loaded from each stack slot are known to
++  // be aligned to (see solveSlotAlignment).
++  explicit BaseAlignment(const DenseMap<Value, uint64_t> &slotAlign)
++      : slotAlign(slotAlign) {}
++
++  // `optimistic` for a memref on a cycle that no other value enters, or while
++  // the slots are being solved.
++  uint64_t of(Value memref) { return get(memref, 0); }
++
++private:
++  uint64_t get(Value memref, unsigned depth) {
++    if (depth > 64)
++      return 0;
++    if (!following.insert(memref).second)
++      return optimistic;
++    uint64_t align = compute(memref, depth + 1);
++    following.erase(memref);
++    return align;
++  }
++
++  uint64_t compute(Value memref, unsigned depth) {
++    auto both = [&](Value a, Value b) {
++      return std::min(get(a, depth), get(b, depth));
++    };
++    // Loop-carried memrefs: the initial one and each one yielded.
++    if (auto arg = dyn_cast<BlockArgument>(memref)) {
++      auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
++      if (!loop || arg.getArgNumber() == 0)
++        return 0;
++      unsigned i = arg.getArgNumber() - 1;
++      return both(loop.getInitArgs()[i], loop.getYieldedValues()[i]);
++    }
++    Operation *def = memref.getDefiningOp();
++    unsigned result = cast<OpResult>(memref).getResultNumber();
++    if (auto loop = dyn_cast<scf::ForOp>(def))
++      return both(loop.getInitArgs()[result], loop.getYieldedValues()[result]);
++    if (auto branch = dyn_cast<scf::IfOp>(def)) {
++      if (branch.getElseRegion().empty())
++        return 0;
++      return both(branch.thenYield().getOperand(result),
++                  branch.elseYield().getOperand(result));
++    }
++    if (auto select = dyn_cast<arith::SelectOp>(def))
++      return both(select.getTrueValue(), select.getFalseValue());
++    if (auto buffer = dyn_cast<BufferOp>(def))
++      return bufferBaseAlignBytes(buffer);
++    if (auto assumed = dyn_cast<memref::AssumeAlignmentOp>(def))
++      return std::max<uint64_t>(assumed.getAlignment(),
++                                get(assumed.getMemref(), depth));
++    if (auto alloca = dyn_cast<memref::AllocaOp>(def))
++      return alloca.getAlignment().value_or(0);
++    if (auto load = dyn_cast<memref::LoadOp>(def))
++      if (auto it = slotAlign.find(load.getMemRef()); it != slotAlign.end())
++        return it->second;
++    // These views keep the source's aligned pointer and say where they start
++    // in their type's offset. (memref.view moves the pointer.)
++    if (isa<memref::ReinterpretCastOp, memref::CastOp, memref::SubViewOp,
++            memref::ExpandShapeOp, memref::CollapseShapeOp,
++            memref::TransposeOp>(def))
++      return get(def->getOperand(0), depth);
++    return 0;
++  }
++
++  const DenseMap<Value, uint64_t> &slotAlign;
++  DenseSet<Value> following;
++};
++
++// The object FIFO lowering keeps a pool's objects in stack slots, rank-0
++// memref.allocas that hold a memref, and rotates them as objects are
++// released. LLVM does not follow a buffer's alignment through the rotation:
++// after SROA, the object a core accesses is a cycle of phis, whose alignment it
++// does not infer. The alignment of what each slot can hold: the smallest of
++// the objects stored in it (buffers, views of them, objects of other slots),
++// or 1 if it escapes.
++DenseMap<Value, uint64_t> solveSlotAlignment(DeviceOp device) {
++  SmallVector<memref::AllocaOp> slots;
++  device.walk([&](memref::AllocaOp alloca) {
++    MemRefType type = alloca.getType();
++    if (type.getRank() == 0 && isa<MemRefType>(type.getElementType()))
++      slots.push_back(alloca);
++  });
++
++  // Optimistic: a slot may hold objects of any alignment until its stores say
++  // otherwise. Each round only lowers the values, so this terminates.
++  DenseMap<Value, uint64_t> slotAlign;
++  for (memref::AllocaOp slot : slots)
++    slotAlign[slot.getResult()] = BaseAlignment::optimistic;
++  BaseAlignment bases(slotAlign);
++  for (bool changed = true; changed;) {
++    changed = false;
++    for (memref::AllocaOp slot : slots) {
++      uint64_t align = BaseAlignment::optimistic;
++      for (Operation *user : slot.getResult().getUsers()) {
++        if (isa<memref::LoadOp>(user))
++          continue;
++        auto store = dyn_cast<memref::StoreOp>(user);
++        if (store && store.getMemRef() == slot.getResult())
++          align = std::min(
++              align, std::max<uint64_t>(bases.of(store.getValueToStore()), 1));
++        else
++          align = 1; // The slot escapes: anything may be stored in it.
++      }
++      uint64_t &known = slotAlign[slot.getResult()];
++      if (align < known) {
++        known = align;
++        changed = true;
++      }
++    }
++  }
++  // A slot never stored to holds nothing known.
++  for (auto &[slot, align] : slotAlign)
++    if (align == BaseAlignment::optimistic)
++      align = 0;
++  return slotAlign;
++}
++
++// What is known of where `memref` starts, in elements from its aligned
++// pointer: its type's offset, or for a view with a dynamic one, what the
++// view's offset operands say.
++std::optional<Congruence> elementOffset(CongruenceAnalysis &congruences,
++                                        Value memref, unsigned depth = 0) {
++  auto type = cast<MemRefType>(memref.getType());
++  int64_t offset;
++  SmallVector<int64_t> strides;
++  if (failed(type.getStridesAndOffset(strides, offset)))
++    return std::nullopt;
++  if (!ShapedType::isDynamic(offset))
++    return Congruence::constant(offset);
++  auto of = [&](OpFoldResult value) {
++    if (auto attr = dyn_cast<Attribute>(value))
++      return Congruence::constant(cast<IntegerAttr>(attr).getInt());
++    return congruences.of(cast<Value>(value));
++  };
++  if (auto cast = memref.getDefiningOp<memref::ReinterpretCastOp>())
++    return of(cast.getMixedOffsets().front());
++  if (auto view = memref.getDefiningOp<memref::SubViewOp>();
++      view && depth < 8) {
++    MemRefType sourceType = view.getSourceType();
++    SmallVector<int64_t> sourceStrides;
++    int64_t sourceOffset;
++    std::optional<Congruence> start =
++        elementOffset(congruences, view.getSource(), depth + 1);
++    if (!start ||
++        failed(sourceType.getStridesAndOffset(sourceStrides, sourceOffset)) ||
++        llvm::any_of(sourceStrides, ShapedType::isDynamic))
++      return std::nullopt;
++    for (auto [at, stride] :
++         llvm::zip_equal(view.getMixedOffsets(), sourceStrides))
++      *start = *start + of(at) * Congruence::constant(stride);
++    return start;
++  }
++  return std::nullopt;
++}
++
++// The alignment a vector.load or vector.store of `memref` at `indices` is
++// known to have, from the base of the memref and the congruence of the
++// offset, or 0.
++uint64_t accessAlignment(CongruenceAnalysis &congruences, BaseAlignment &bases,
++                         Value memref, ValueRange indices) {
++  auto type = dyn_cast<MemRefType>(memref.getType());
++  if (!type)
++    return 0;
++  uint64_t base = bases.of(memref);
++  if (base == BaseAlignment::optimistic)
++    base = 0;
++  SmallVector<int64_t> strides;
++  int64_t typeOffset;
++  std::optional<Congruence> offset = elementOffset(congruences, memref);
++  if (base == 0 || !offset ||
++      failed(type.getStridesAndOffset(strides, typeOffset)) ||
++      llvm::any_of(strides, ShapedType::isDynamic))
++    return 0;
++  Type elt = type.getElementType();
++  uint64_t eltBits;
++  if (auto vec = dyn_cast<VectorType>(elt))
++    eltBits = vec.getNumElements() *
++              static_cast<uint64_t>(vec.getElementTypeBitWidth());
++  else if (elt.isIntOrFloat())
++    eltBits = elt.getIntOrFloatBitWidth();
++  else
++    return 0;
++  if (eltBits % 8 != 0)
++    return 0;
++  Congruence elements = *offset;
++  for (auto [index, stride] : llvm::zip_equal(indices, strides))
++    elements = elements + congruences.of(index) * Congruence::constant(stride);
++  Congruence bytes = elements * Congruence::constant(eltBits / 8);
++  return std::min(base, bytes.divisor());
++}
++
++struct AIEAlignVectorAccessesPass
++    : xilinx::AIE::impl::AIEAlignVectorAccessesBase<
++          AIEAlignVectorAccessesPass> {
++  void runOnOperation() override {
++    DeviceOp device = getOperation();
++    DenseMap<Value, uint64_t> slotAlign = solveSlotAlignment(device);
++    BaseAlignment bases(slotAlign);
++    CongruenceAnalysis congruences;
++    OpBuilder builder(device.getContext());
++    auto align = [&](Operation *op, Value memref, ValueRange indices,
++                     std::optional<uint64_t> current, Type vectorType) {
++      uint64_t known = accessAlignment(congruences, bases, memref, indices);
++      // Nothing above the access's own size is of use to it.
++      auto vec = cast<VectorType>(vectorType);
++      uint64_t size = vec.getNumElements() *
++                      static_cast<uint64_t>(vec.getElementTypeBitWidth()) / 8;
++      known = std::min(known, std::max<uint64_t>(llvm::PowerOf2Ceil(size), 1));
++      if (known > current.value_or(0) &&
++          known * 8 > vec.getElementTypeBitWidth())
++        op->setAttr("alignment", builder.getI64IntegerAttr(known));
++    };
++    device.walk([&](Operation *op) {
++      if (auto load = dyn_cast<vector::LoadOp>(op))
++        align(op, load.getBase(), load.getIndices(), load.getAlignment(),
++              load.getVectorType());
++      else if (auto store = dyn_cast<vector::StoreOp>(op))
++        align(op, store.getBase(), store.getIndices(), store.getAlignment(),
++              store.getVectorType());
++    });
++  }
++};
++
++} // namespace
++
++std::unique_ptr<OperationPass<DeviceOp>>
++xilinx::AIE::createAIEAlignVectorAccessesPass() {
++  return std::make_unique<AIEAlignVectorAccessesPass>();
++}
+diff --git a/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp b/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
+index 524d71b55..8ae7cc075 100644
+--- a/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
++++ b/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
+@@ -652,38 +652,11 @@ struct AIEUseLockToStdLowering : OpConversionPattern<UseLockOp> {
+   }
+ };
+ 
+-// The alignment a buffer's global can promise. vector.load and vector.store
+-// are lowered with the element's alignment only; LLVM raises it for the
+-// accesses it can prove aligned, but only from a known base alignment.
+-//
+-// A buffer without an address gets one from assign-buffer-addresses, after
+-// the cores are lowered, aligned to bufferAlignBytes. A pinned address need
+-// only meet the bus width, or not even that when the buffer is not `aligned`,
+-// so it promises what it is divisible by, capped at the vector rule so that
+-// the IR does not depend on where a buffer happens to land.
++// The alignment a buffer's global can promise, as bufferBaseAlignBytes.
+ static IntegerAttr bufferGlobalAlignment(OpBuilder &builder, BufferOp buffer) {
+-  TileOp tile = buffer.getTileOp();
+-  TileMemoryLimits limits =
+-      tileMemoryLimits(getTargetModel(tile), tile.getTileType());
+-  uint64_t align;
+-  if (std::optional<uint32_t> address = buffer.getAddress()) {
+-    align =
+-        std::max<uint64_t>(requiredBufferAlignBits(limits.tileAlignBitWidth,
+-                                                   limits.maxVecAlignBits,
+-                                                   buffer.getAllocationSize()) /
+-                               8,
+-                           buffer.getSectionAlignment());
+-    if (*address != 0) {
+-      align =
+-          std::min<uint64_t>(align, uint64_t(1) << llvm::countr_zero(*address));
+-    }
+-  } else {
+-    align = bufferAlignBytes(buffer, limits.tileAlignBitWidth,
+-                             limits.maxVecAlignBits);
+-  }
+-  if (align <= 1) {
++  uint64_t align = bufferBaseAlignBytes(buffer);
++  if (align <= 1)
+     return nullptr;
+-  }
+   return builder.getI64IntegerAttr(align);
+ }
+ 
+diff --git a/lib/Dialect/AIE/Transforms/AIEVectorToPointerLoops.cpp b/lib/Dialect/AIE/Transforms/AIEVectorToPointerLoops.cpp
+index ae3d49206..914b4e75f 100644
+--- a/lib/Dialect/AIE/Transforms/AIEVectorToPointerLoops.cpp
++++ b/lib/Dialect/AIE/Transforms/AIEVectorToPointerLoops.cpp
+@@ -369,6 +369,8 @@ struct VectorToPointerLoopsPattern : public OpRewritePattern<scf::ForOp> {
+           auto newLoad = vector::LoadOp::create(
+               rewriter, loadOp.getLoc(), loadOp.getVectorType(),
+               fromPtrOp.getResult(), ValueRange{c0});
++          // The same address: the same alignment.
++          newLoad.setAlignmentAttr(loadOp.getAlignmentAttr());
+           mapper.map(loadOp.getResult(), newLoad.getResult());
+           continue;
+         }
+@@ -395,8 +397,10 @@ struct VectorToPointerLoopsPattern : public OpRewritePattern<scf::ForOp> {
+                                      mappedIdx, metadataOp.getResult());
+           Value valueToStore =
+               mapper.lookupOrDefault(storeOp.getValueToStore());
+-          vector::StoreOp::create(rewriter, storeOp.getLoc(), valueToStore,
+-                                  fromPtrOp.getResult(), ValueRange{c0});
++          auto newStore =
++              vector::StoreOp::create(rewriter, storeOp.getLoc(), valueToStore,
++                                      fromPtrOp.getResult(), ValueRange{c0});
++          newStore.setAlignmentAttr(storeOp.getAlignmentAttr());
+           continue;
+         }
+       }
+diff --git a/lib/Dialect/AIE/Transforms/CMakeLists.txt b/lib/Dialect/AIE/Transforms/CMakeLists.txt
+index 4e8d24188..a2ed585ab 100644
+--- a/lib/Dialect/AIE/Transforms/CMakeLists.txt
++++ b/lib/Dialect/AIE/Transforms/CMakeLists.txt
+@@ -22,6 +22,7 @@ add_mlir_dialect_library(
+   AIERoutingDiagnostics.cpp
+   AIECreatePathFindFlows.cpp
+   AIECoreToStandard.cpp
++  AIEAlignVectorAccesses.cpp
+   AIECoreIntRangeNarrowing.cpp
+   AIECanonicalizeDevice.cpp
+   AIELocalizeLocks.cpp
+diff --git a/lib/Dialect/AIEVec/Transforms/SplitVectorLoadUpsChains.cpp b/lib/Dialect/AIEVec/Transforms/SplitVectorLoadUpsChains.cpp
+index 48fb6943c..4e1361eb8 100644
+--- a/lib/Dialect/AIEVec/Transforms/SplitVectorLoadUpsChains.cpp
++++ b/lib/Dialect/AIEVec/Transforms/SplitVectorLoadUpsChains.cpp
+@@ -29,6 +29,42 @@
+ using namespace mlir;
+ using namespace xilinx::aievec;
+ 
++// Give `part`, a piece of a split access aligned to `align`, the alignment
++// that survives `offsets` (in elements, per dimension of `type` from `first`)
++// from the access's start. Without static strides, or an alignment to keep,
++// the part gets none, as before.
++static void setPartAlignment(Operation *part, std::optional<uint64_t> align,
++                             MemRefType type, int64_t first,
++                             ArrayRef<int64_t> offsets) {
++  if (!align)
++    return;
++  int64_t base;
++  SmallVector<int64_t> strides;
++  // A part of sub-byte elements can start inside a byte.
++  if (failed(type.getStridesAndOffset(strides, base)) ||
++      !type.getElementType().isIntOrFloat() ||
++      type.getElementTypeBitWidth() % 8 != 0)
++    return;
++  int64_t elements = 0;
++  for (auto [k, offset] : llvm::enumerate(offsets)) {
++    if (offset == 0)
++      continue;
++    int64_t stride = strides[first + k];
++    if (ShapedType::isDynamic(stride))
++      return;
++    elements += offset * stride;
++  }
++  uint64_t bytes =
++      static_cast<uint64_t>(elements) * type.getElementTypeBitWidth() / 8;
++  uint64_t kept =
++      bytes == 0
++          ? *align
++          : std::min<uint64_t>(*align, uint64_t(1) << llvm::countr_zero(bytes));
++  part->setAttr(
++      "alignment",
++      IntegerAttr::get(IntegerType::get(part->getContext(), 64), kept));
++}
++
+ namespace {
+ 
+ /// Pattern to optimize vector.load + aievec.ups chains by splitting them.
+@@ -134,6 +170,13 @@ struct SplitVectorLoadUpsChainPattern : public OpRewritePattern<UPSOp> {
+     // Create second half load
+     auto loadHalf1 = vector::LoadOp::create(rewriter, loc, halfSrcVecTy, memRef,
+                                             secondHalfIndices);
++    if (!indices.empty()) {
++      MemRefType memRefType = loadOp.getMemRefType();
++      int64_t last = memRefType.getRank() - 1;
++      setPartAlignment(loadHalf0, loadOp.getAlignment(), memRefType, last, {0});
++      setPartAlignment(loadHalf1, loadOp.getAlignment(), memRefType, last,
++                       {elementOffset});
++    }
+ 
+     // Create UPS for first half
+     auto upsHalf0 = UPSOp::create(rewriter, loc, halfResultVecTy,
+@@ -284,12 +327,20 @@ struct SplitVectorSrsStoreChainPattern
+     }
+ 
+     // Create first half store
+-    vector::StoreOp::create(rewriter, loc, srsHalf0.getResult(), memRef,
+-                            firstHalfIndices);
++    auto storeHalf0 = vector::StoreOp::create(
++        rewriter, loc, srsHalf0.getResult(), memRef, firstHalfIndices);
+ 
+     // Create second half store
+-    vector::StoreOp::create(rewriter, loc, srsHalf1.getResult(), memRef,
+-                            secondHalfIndices);
++    auto storeHalf1 = vector::StoreOp::create(
++        rewriter, loc, srsHalf1.getResult(), memRef, secondHalfIndices);
++    if (!indices.empty()) {
++      MemRefType memRefType = storeOp.getMemRefType();
++      int64_t last = memRefType.getRank() - 1;
++      setPartAlignment(storeHalf0, storeOp.getAlignment(), memRefType, last,
++                       {0});
++      setPartAlignment(storeHalf1, storeOp.getAlignment(), memRefType, last,
++                       {elementOffset});
++    }
+ 
+     // Erase the original store operation
+     rewriter.eraseOp(storeOp);
+@@ -349,10 +400,14 @@ struct SplitVectorLoadMatMulLhsPattern
+     Value c32 = arith::ConstantIndexOp::create(rewriter, loc, 32);
+     hiIndices.back() =
+         arith::AddIOp::create(rewriter, loc, hiIndices.back(), c32);
+-    Value lo = vector::LoadOp::create(rewriter, loc, halfTy, loadOp.getBase(),
+-                                      loadOp.getIndices());
+-    Value hi = vector::LoadOp::create(rewriter, loc, halfTy, loadOp.getBase(),
+-                                      hiIndices);
++    auto lo = vector::LoadOp::create(rewriter, loc, halfTy, loadOp.getBase(),
++                                     loadOp.getIndices());
++    auto hi = vector::LoadOp::create(rewriter, loc, halfTy, loadOp.getBase(),
++                                     hiIndices);
++    MemRefType memRefType = loadOp.getMemRefType();
++    int64_t last = memRefType.getRank() - 1;
++    setPartAlignment(lo, loadOp.getAlignment(), memRefType, last, {0});
++    setPartAlignment(hi, loadOp.getAlignment(), memRefType, last, {32});
+     SmallVector<int64_t> concatMask =
+         llvm::to_vector(llvm::seq<int64_t>(0, 64));
+     rewriter.replaceOpWithNewOp<vector::ShuffleOp>(loadOp, lo, hi, concatMask);
+@@ -444,10 +499,14 @@ struct SplitWideLoadPattern : public OpRewritePattern<vector::LoadOp> {
+       return failure();
+     Location loc = op.getLoc();
+     SmallVector<Value> parts;
+-    for (ArrayRef<int64_t> at : split->offsets)
+-      parts.push_back(vector::LoadOp::create(rewriter, loc, split->partType,
+-                                             op.getBase(),
+-                                             partIndices(rewriter, op, at)));
++    int64_t first = op.getMemRefType().getRank() - type.getRank();
++    for (ArrayRef<int64_t> at : split->offsets) {
++      auto part =
++          vector::LoadOp::create(rewriter, loc, split->partType, op.getBase(),
++                                 partIndices(rewriter, op, at));
++      setPartAlignment(part, op.getAlignment(), op.getMemRefType(), first, at);
++      parts.push_back(part);
++    }
+     if (type.getRank() == 1) {
+       // Concatenate pairwise until one vector is left.
+       while (parts.size() > 1) {
+diff --git a/test/Passes/aie-align-vector-accesses.mlir b/test/Passes/aie-align-vector-accesses.mlir
+new file mode 100644
+index 000000000..c839059ab
+--- /dev/null
++++ b/test/Passes/aie-align-vector-accesses.mlir
+@@ -0,0 +1,193 @@
++//===- aie-align-vector-accesses.mlir --------------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// RUN: aie-opt --aie-align-vector-accesses %s | FileCheck %s
++
++// A vector access gets the alignment that its memref's base and the offset's
++// congruence prove, and nothing it does not.
++
++// CHECK-LABEL: aie.device(npu2)
++aie.device(npu2) {
++  %t = aie.tile(0, 2)
++  %buf = aie.buffer(%t) {sym_name = "buf"} : memref<4x32x8xi32>
++  %flat = aie.buffer(%t) {sym_name = "flat"} : memref<64xf32>
++  %pinned = aie.buffer(%t) {address = 1056 : i32, sym_name = "pinned"} : memref<64xf32>
++  %obj0 = aie.buffer(%t) {sym_name = "obj0"} : memref<256xi8>
++  %obj1 = aie.buffer(%t) {sym_name = "obj1"} : memref<256xi8>
++  %idx = aie.buffer(%t) {sym_name = "idx"} : memref<4xindex>
++  %obj2 = aie.buffer(%t) {address = 1040 : i32, sym_name = "obj2"} : memref<256xi8>
++  %flag = aie.buffer(%t) {sym_name = "flag"} : memref<1xi1>
++  %core = aie.core(%t) {
++    %c0 = arith.constant 0 : index
++    %c1 = arith.constant 1 : index
++    %c2 = arith.constant 2 : index
++    %c3 = arith.constant 3 : index
++    %c5 = arith.constant 5 : index
++    %c32 = arith.constant 32 : index
++    %zero = arith.constant dense<0> : vector<16xi32>
++    %fzero = arith.constant dense<0.0> : vector<16xf32>
++    scf.for %i = %c1 to %c5 step %c1 {
++      scf.for %j = %c1 to %c32 step %c2 {
++        %a = arith.subi %i, %c1 : index
++        %b = arith.subi %j, %c1 : index
++        // (j - 1) is even, so the offset is a multiple of 2 * 8 * 4 bytes.
++        // CHECK: vector.store %{{.*}}, %{{.*}}[%{{.*}}, %{{.*}}, %{{.*}}] alignment = 64 : memref<4x32x8xi32>, vector<16xi32>
++        vector.store %zero, %buf[%a, %b, %c0] : memref<4x32x8xi32>, vector<16xi32>
++        // (i - 1) can be odd, so a row of 8 x i32 is all that is known.
++        // CHECK: vector.load %{{.*}}[%{{.*}}, %{{.*}}, %{{.*}}] alignment = 32 : memref<4x32x8xi32>, vector<16xi32>
++        %v = vector.load %buf[%c0, %a, %c0] : memref<4x32x8xi32>, vector<16xi32>
++      }
++    }
++    // Three floats in: no better than the element.
++    // CHECK: vector.load %{{.*}}[%{{.*}}] : memref<64xf32>, vector<16xf32>
++    %u = vector.load %flat[%c3] : memref<64xf32>, vector<16xf32>
++    // A pinned address promises what it is divisible by: 1056 = 33 * 32.
++    // CHECK: vector.store %{{.*}}, %{{.*}}[%{{.*}}] alignment = 32 : memref<64xf32>, vector<16xf32>
++    vector.store %fzero, %pinned[%c0] : memref<64xf32>, vector<16xf32>
++    // An index read from memory is unknown.
++    // CHECK: vector.load %{{.*}}[%{{.*}}] : memref<64xf32>, vector<16xf32>
++    %k = memref.load %idx[%c0] : memref<4xindex>
++    %w = vector.load %flat[%k] : memref<64xf32>, vector<16xf32>
++
++    // A view keeps the buffer's aligned pointer; its offset counts.
++    // CHECK: vector.load %{{.*}}[%{{.*}}, %{{.*}}] alignment = 64 : memref<4x16xf32>, vector<16xf32>
++    // CHECK: vector.load %{{.*}}[%{{.*}}, %{{.*}}] alignment = 32 : memref<4x8xf32, strided<[8, 1], offset: 8>>, vector<8xf32>
++    %r = memref.reinterpret_cast %flat to offset: [0], sizes: [4, 16], strides: [16, 1] : memref<64xf32> to memref<4x16xf32>
++    %rv = vector.load %r[%c2, %c0] : memref<4x16xf32>, vector<16xf32>
++    %q = memref.reinterpret_cast %flat to offset: [8], sizes: [4, 8], strides: [8, 1] : memref<64xf32> to memref<4x8xf32, strided<[8, 1], offset: 8>>
++    %qv = vector.load %q[%c0, %c0] : memref<4x8xf32, strided<[8, 1], offset: 8>>, vector<8xf32>
++
++    // A view's dynamic offset counts as an index would.
++    // CHECK: vector.load %{{.*}}[%{{.*}}, %{{.*}}] alignment = 64 : memref<2x16xf32, strided<[16, 1], offset: ?>>, vector<16xf32>
++    // CHECK: vector.load %{{.*}}[%{{.*}}] alignment = 32 : memref<16xf32, strided<[1], offset: ?>>, vector<8xf32>
++    scf.for %n = %c0 to %c2 step %c1 {
++      %at = arith.muli %n, %c32 : index
++      %dv = memref.reinterpret_cast %flat to offset: [%at], sizes: [2, 16], strides: [16, 1] : memref<64xf32> to memref<2x16xf32, strided<[16, 1], offset: ?>>
++      %dvv = vector.load %dv[%c1, %c0] : memref<2x16xf32, strided<[16, 1], offset: ?>>, vector<16xf32>
++      %c8 = arith.constant 8 : index
++      %sv = memref.subview %dv[%c1, %c8] [1, 16] [1, 1] : memref<2x16xf32, strided<[16, 1], offset: ?>> to memref<16xf32, strided<[1], offset: ?>>
++      %svv = vector.load %sv[%c0] : memref<16xf32, strided<[1], offset: ?>>, vector<8xf32>
++    }
++
++    // An offset carried by the loop and advanced by 32 floats, then by 4.
++    // CHECK: vector.load %{{.*}}[%{{.*}}] alignment = 64 : memref<64xf32>, vector<16xf32>
++    // CHECK: vector.load %{{.*}}[%{{.*}}] alignment = 16 : memref<64xf32>, vector<16xf32>
++    %c4 = arith.constant 4 : index
++    %off:2 = scf.for %n = %c0 to %c2 step %c1 iter_args(%o32 = %c0, %o4 = %c0) -> (index, index) {
++      %ov = vector.load %flat[%o32] : memref<64xf32>, vector<16xf32>
++      %ow = vector.load %flat[%o4] : memref<64xf32>, vector<16xf32>
++      %n32 = arith.addi %o32, %c32 : index
++      %n4 = arith.addi %o4, %c4 : index
++      scf.yield %n32, %n4 : index, index
++    }
++
++    // Buffers swapped as loop-carried values keep the smaller alignment.
++    // CHECK: scf.for {{.*}} iter_args(%[[X:.*]] = %{{.*}}, %[[Y:.*]] = %{{.*}})
++    // CHECK: vector.load %[[X]][%{{.*}}] alignment = 32 : memref<64xf32>, vector<16xf32>
++    %sw:2 = scf.for %n = %c0 to %c5 step %c1 iter_args(%x = %flat, %y = %pinned) -> (memref<64xf32>, memref<64xf32>) {
++      %xv = vector.load %x[%c0] : memref<64xf32>, vector<16xf32>
++      scf.yield %y, %x : memref<64xf32>, memref<64xf32>
++    }
++
++    // Either of two buffers: the smaller alignment.
++    // CHECK: %[[SEL:.*]] = arith.select
++    // CHECK: vector.load %[[SEL]][%{{.*}}] alignment = 32 : memref<64xf32>, vector<16xf32>
++    // CHECK: %[[IF:.*]] = scf.if
++    // CHECK: vector.load %[[IF]][%{{.*}}] alignment = 32 : memref<64xf32>, vector<16xf32>
++    %cond = memref.load %flag[%c0] : memref<1xi1>
++    %sel = arith.select %cond, %flat, %pinned : memref<64xf32>
++    %selv = vector.load %sel[%c0] : memref<64xf32>, vector<16xf32>
++    %if = scf.if %cond -> (memref<64xf32>) {
++      scf.yield %flat : memref<64xf32>
++    } else {
++      scf.yield %pinned : memref<64xf32>
++    }
++    %ifv = vector.load %if[%c0] : memref<64xf32>, vector<16xf32>
++
++    // An alignment already there is never lowered, only raised.
++    // CHECK: vector.load %{{.*}}[%{{.*}}] alignment = 64 : memref<64xf32>, vector<16xf32>
++    // CHECK: vector.load %{{.*}}[%{{.*}}] alignment = 64 : memref<64xf32>, vector<16xf32>
++    %kept = vector.load %flat[%c2] alignment = 64 : memref<64xf32>, vector<16xf32>
++    %raised = vector.load %flat[%c0] alignment = 8 : memref<64xf32>, vector<16xf32>
++
++    // Offsets by subtraction: 48 - 16 n floats.
++    // CHECK: vector.load %{{.*}}[%{{.*}}] alignment = 64 : memref<64xf32>, vector<16xf32>
++    %c16 = arith.constant 16 : index
++    %c48 = arith.constant 48 : index
++    scf.for %n = %c0 to %c2 step %c1 {
++      %m = arith.muli %n, %c16 : index
++      %back = arith.subi %c48, %m : index
++      %bv = vector.load %flat[%back] : memref<64xf32>, vector<16xf32>
++    }
++
++    // A step read from memory says nothing of the induction variable.
++    // CHECK: vector.load %{{.*}}[%{{.*}}] : memref<64xf32>, vector<16xf32>
++    %step = memref.load %idx[%c1] : memref<4xindex>
++    scf.for %n = %c0 to %c32 step %step {
++      %sv = vector.load %flat[%n] : memref<64xf32>, vector<16xf32>
++    }
++
++    // Three slots, one of which can hold a buffer pinned at 1040 = 65 * 16.
++    // CHECK: %[[T0:.*]] = memref.alloca() : memref<memref<256xi8>>
++    // CHECK: %[[T1:.*]] = memref.alloca() : memref<memref<256xi8>>
++    // CHECK: %[[T2:.*]] = memref.alloca() : memref<memref<256xi8>>
++    %t0 = memref.alloca() : memref<memref<256xi8>>
++    %t1 = memref.alloca() : memref<memref<256xi8>>
++    %t2 = memref.alloca() : memref<memref<256xi8>>
++    memref.store %obj0, %t0[] : memref<memref<256xi8>>
++    memref.store %obj1, %t1[] : memref<memref<256xi8>>
++    memref.store %obj2, %t2[] : memref<memref<256xi8>>
++    scf.for %n = %c0 to %c5 step %c1 {
++      // CHECK: %[[P0:.*]] = memref.load %[[T0]][] : memref<memref<256xi8>>
++      // CHECK: vector.load %[[P0]][%{{.*}}] alignment = 16 : memref<256xi8>, vector<64xi8>
++      %p0 = memref.load %t0[] : memref<memref<256xi8>>
++      %pv = vector.load %p0[%c0] : memref<256xi8>, vector<64xi8>
++      %p1 = memref.load %t1[] : memref<memref<256xi8>>
++      %p2 = memref.load %t2[] : memref<memref<256xi8>>
++      memref.store %p1, %t0[] : memref<memref<256xi8>>
++      memref.store %p2, %t1[] : memref<memref<256xi8>>
++      memref.store %p0, %t2[] : memref<memref<256xi8>>
++    }
++
++    // An object FIFO's slots, rotated: every object they hold is a buffer.
++    // CHECK: %[[S0:.*]] = memref.alloca() : memref<memref<256xi8>>
++    %s0 = memref.alloca() : memref<memref<256xi8>>
++    %s1 = memref.alloca() : memref<memref<256xi8>>
++    memref.store %obj0, %s0[] : memref<memref<256xi8>>
++    memref.store %obj1, %s1[] : memref<memref<256xi8>>
++    scf.for %n = %c0 to %c5 step %c1 {
++      // CHECK: %[[O:.*]] = memref.load %[[S0]][] : memref<memref<256xi8>>
++      // CHECK: vector.load %[[O]][%{{.*}}] alignment = 64 : memref<256xi8>, vector<64xi8>
++      %o = memref.load %s0[] : memref<memref<256xi8>>
++      %x = vector.load %o[%c0] : memref<256xi8>, vector<64xi8>
++      %p = memref.load %s1[] : memref<memref<256xi8>>
++      memref.store %p, %s0[] : memref<memref<256xi8>>
++      memref.store %o, %s1[] : memref<memref<256xi8>>
++    }
++
++    // A slot that escapes may hold anything.
++    // CHECK: %[[E:.*]] = memref.alloca() : memref<memref<256xi8>>
++    // CHECK: %[[EO:.*]] = memref.load %[[E]][] : memref<memref<256xi8>>
++    // CHECK: vector.load %[[EO]][%{{.*}}] : memref<256xi8>, vector<64xi8>
++    %e = memref.alloca() : memref<memref<256xi8>>
++    memref.store %obj0, %e[] : memref<memref<256xi8>>
++    func.call @escape(%e) : (memref<memref<256xi8>>) -> ()
++    %eo = memref.load %e[] : memref<memref<256xi8>>
++    %y = vector.load %eo[%c0] : memref<256xi8>, vector<64xi8>
++    aie.end
++  }
++  func.func private @escape(memref<memref<256xi8>>)
++
++  // A memref argument may be any memref, an unaligned view included.
++  // CHECK-LABEL: func.func @argument
++  // CHECK: vector.load %{{.*}}[%{{.*}}] : memref<64xf32>, vector<16xf32>
++  func.func @argument(%m: memref<64xf32>) -> vector<16xf32> {
++    %c0 = arith.constant 0 : index
++    %v = vector.load %m[%c0] : memref<64xf32>, vector<16xf32>
++    return %v : vector<16xf32>
++  }
++}
+diff --git a/test/Passes/aie-vector-to-pointer-loops.mlir b/test/Passes/aie-vector-to-pointer-loops.mlir
+index 942ed03df..01e53bf77 100644
+--- a/test/Passes/aie-vector-to-pointer-loops.mlir
++++ b/test/Passes/aie-vector-to-pointer-loops.mlir
+@@ -364,3 +364,24 @@ aie.device(npu2) @unsigned_compare_kept {
+     aie.end
+   }
+ }
++
++// The loads and stores through the pointer keep their alignment.
++// CHECK-LABEL: @keeps_alignment
++// CHECK: vector.load %{{.*}}[%c0] alignment = 64 : memref<1024xi32, #ptr.generic_space>, vector<16xi32>
++// CHECK: vector.store %{{.*}}, %{{.*}}[%c0] alignment = 64 : memref<1024xi32, #ptr.generic_space>, vector<16xi32>
++aie.device(npu2) @keeps_alignment {
++  %tile = aie.tile(0, 2)
++  %buf = aie.buffer(%tile) : memref<1024xi32>
++  %core = aie.core(%tile) {
++    %c0 = arith.constant 0 : index
++    %c1 = arith.constant 1 : index
++    %c16 = arith.constant 16 : index
++    %result = scf.for %i = %c0 to %c16 step %c1 iter_args(%idx = %c0) -> (index) {
++      %vec = vector.load %buf[%idx] alignment = 64 : memref<1024xi32>, vector<16xi32>
++      vector.store %vec, %buf[%idx] alignment = 64 : memref<1024xi32>, vector<16xi32>
++      %next_idx = arith.addi %idx, %c16 : index
++      scf.yield %next_idx : index
++    }
++    aie.end
++  }
++}
+diff --git a/test/aiecc/cpp_o3_vector_passes.mlir b/test/aiecc/cpp_o3_vector_passes.mlir
+index 046aea305..407d94807 100644
+--- a/test/aiecc/cpp_o3_vector_passes.mlir
++++ b/test/aiecc/cpp_o3_vector_passes.mlir
+@@ -31,8 +31,8 @@
+ // NOVEC-IR-LABEL: aie.core
+ // NOVEC-IR-NOT: memref.collapse_shape
+ // NOVEC-IR-NOT: ptr.
+-// NOVEC-IR: vector.load %{{.*}}[%{{.*}}, %{{.*}}] : memref<16x64xi16>, vector<64xi16>
+-// NOVEC-IR: vector.store %{{.*}}, %{{.*}}[%{{.*}}, %{{.*}}] : memref<16x64xi32>, vector<64xi32>
++// NOVEC-IR: vector.load %{{.*}}[%{{.*}}, %{{.*}}] alignment = 64 : memref<16x64xi16>, vector<64xi16>
++// NOVEC-IR: vector.store %{{.*}}, %{{.*}}[%{{.*}}, %{{.*}}] alignment = 64 : memref<16x64xi32>, vector<64xi32>
+ // NOVEC-IR-NOT: ptr.
+ // NOVEC-IR: aie.end
+ 
+@@ -46,9 +46,9 @@
+ // VEC-IR-DAG: memref.collapse_shape %{{.*}} {{\[\[}}0, 1]] : memref<16x64xi32> into memref<1024xi32>
+ // VEC-IR-DAG: ptr.to_ptr %{{.*}} : memref<1024xi16, #ptr.generic_space>
+ // VEC-IR-DAG: ptr.to_ptr %{{.*}} : memref<1024xi32, #ptr.generic_space>
+-// VEC-IR: vector.load %{{.*}}[%c0] : memref<1024xi16, #ptr.generic_space>, vector<64xi16>
++// VEC-IR: vector.load %{{.*}}[%c0] alignment = 64 : memref<1024xi16, #ptr.generic_space>, vector<64xi16>
+ // VEC-IR: ptr.ptr_add %{{.*}}, %c128 :
+-// VEC-IR: vector.store %{{.*}}, %{{.*}}[%c0] : memref<1024xi32, #ptr.generic_space>, vector<64xi32>
++// VEC-IR: vector.store %{{.*}}, %{{.*}}[%c0] alignment = 64 : memref<1024xi32, #ptr.generic_space>, vector<64xi32>
+ // VEC-IR: ptr.ptr_add %{{.*}}, %c256 :
+ 
+ // With the split, the two halves are loaded separately, and each ups result
+diff --git a/test/aiecc/cpp_split_concat_stores.mlir b/test/aiecc/cpp_split_concat_stores.mlir
+index e98dfe005..3a0c5d6de 100644
+--- a/test/aiecc/cpp_split_concat_stores.mlir
++++ b/test/aiecc/cpp_split_concat_stores.mlir
+@@ -15,8 +15,8 @@
+ // CHECK: %[[A:.*]] = call <16 x bfloat> @llvm.aie2p.v16accfloat.to.v16bf16
+ // CHECK: %[[B:.*]] = call <16 x bfloat> @llvm.aie2p.v16accfloat.to.v16bf16
+ // CHECK-NOT: shufflevector
+-// CHECK: store <16 x bfloat> %[[A]], ptr @out, align 2
+-// CHECK: store <16 x bfloat> %[[B]], ptr getelementptr inbounds{{.*}}(i8, ptr @out, i64 32), align 2
++// CHECK: store <16 x bfloat> %[[A]], ptr @out, align 32
++// CHECK: store <16 x bfloat> %[[B]], ptr getelementptr inbounds{{.*}}(i8, ptr @out, i64 32), align 32
+ 
+ module {
+   aie.device(npu2) {
+diff --git a/test/aiecc/peano_compat_keeps_align.mlir b/test/aiecc/peano_compat_keeps_align.mlir
+index 198eebed2..9e93c9dea 100644
+--- a/test/aiecc/peano_compat_keeps_align.mlir
++++ b/test/aiecc/peano_compat_keeps_align.mlir
+@@ -9,10 +9,10 @@
+ // a load gets its type's ABI alignment, and llc reads a vector at an offset
+ // that is not a multiple of the vector size from the aligned address below it.
+ //
+-// vector.load and vector.store are lowered with the element's alignment. The
+-// buffers' globals carry the alignment of their addresses, from which Peano's
+-// opt raises it where the access is aligned: the loop's accesses stay full
+-// vectors, and only the load at element offset 3 keeps `align 2`.
++// The buffers' globals carry the alignment of their addresses.
++// `aie-align-vector-accesses` gives each vector access what that alignment and
++// its offset prove: the loop's accesses are full vectors, and only the load at
++// element offset 3 keeps the element's `align 2`. Peano's opt keeps them.
+ 
+ // REQUIRES: peano
+ 
+@@ -25,10 +25,10 @@
+ // COMPAT-DAG: @buf_c = external global [256 x bfloat], align 64
+ // COMPAT-DAG: @buf_d = external global [16 x bfloat], align 32
+ // COMPAT: define void @core_0_2()
+-// COMPAT-COUNT-2: load <16 x bfloat>, ptr {{.*}}, align 2
+-// COMPAT: store <16 x bfloat> {{.*}}, align 2
+-// COMPAT: load <16 x bfloat>, ptr {{.*}}, align 2
+-// COMPAT: store <16 x bfloat> {{.*}}, align 2
++// COMPAT-COUNT-2: load <16 x bfloat>, ptr {{.*}}, align 32
++// COMPAT: store <16 x bfloat> {{.*}}, align 32
++// COMPAT: load <16 x bfloat>, ptr getelementptr {{.*}}(i8, ptr @buf_a, {{.*}} 6), align 2
++// COMPAT: store <16 x bfloat> {{.*}} @buf_d, align 32
+ 
+ // OPTED: define void @core_0_2()
+ // OPTED-COUNT-2: load <16 x bfloat>, ptr {{.*}}, align 32
+diff --git a/test/dialect/AIEVec/split-wide-loads-aie2p.mlir b/test/dialect/AIEVec/split-wide-loads-aie2p.mlir
+index 973cf6f07..3581e6b42 100644
+--- a/test/dialect/AIEVec/split-wide-loads-aie2p.mlir
++++ b/test/dialect/AIEVec/split-wide-loads-aie2p.mlir
+@@ -131,3 +131,25 @@ module {
+     return %v : vector<16xindex>
+   }
+ }
++
++// The parts keep what alignment their offset leaves of the access's.
++
++// CHECK-LABEL: func.func @aligned_load_store_1024
++// CHECK: vector.load {{.*}} alignment = 128 : memref<64xf32>, vector<16xf32>
++// CHECK: vector.load {{.*}} alignment = 64 : memref<64xf32>, vector<16xf32>
++// CHECK: vector.store {{.*}} alignment = 128 : memref<64xf32>, vector<32xf32>
++func.func @aligned_load_store_1024(%a: memref<64xf32>, %i: index) {
++  %v = vector.load %a[%i] alignment = 128 : memref<64xf32>, vector<32xf32>
++  %w = arith.addf %v, %v : vector<32xf32>
++  vector.store %w, %a[%i] alignment = 128 : memref<64xf32>, vector<32xf32>
++  return
++}
++
++// The second half of an access aligned to 32 bytes is 64 bytes on.
++// CHECK-LABEL: func.func @aligned_load_32
++// CHECK: vector.load {{.*}} alignment = 32 : memref<64xf32>, vector<16xf32>
++// CHECK: vector.load {{.*}} alignment = 32 : memref<64xf32>, vector<16xf32>
++func.func @aligned_load_32(%a: memref<64xf32>, %i: index) -> vector<32xf32> {
++  %v = vector.load %a[%i] alignment = 32 : memref<64xf32>, vector<32xf32>
++  return %v : vector<32xf32>
++}
+diff --git a/tools/aiecc/IRTransforms.h b/tools/aiecc/IRTransforms.h
+index f5a9dcee2..e70568526 100644
+--- a/tools/aiecc/IRTransforms.h
++++ b/tools/aiecc/IRTransforms.h
+@@ -1553,6 +1553,12 @@ inline std::unique_ptr<mlir::PassManager> getInputWithAddressesPipeline(
+   }
+   dpm2.addPass(createAIEAssignCoreLinkFilesPass());
+   dpm2.addPass(createAIEVectorTransferLoweringPass());
++  // Needs scf.for loops, and the index math of the vector.load/store from the
++  // transfer lowering, before the pointer loops below replace it. A buffer
++  // need not have its address yet: one without is taken at bufferAlignBytes,
++  // which assign-buffer-addresses checks every address it chooses against
++  // (checkAndPrintBufferOverlap).
++  dpm2.addPass(createAIEAlignVectorAccessesPass());
+   // Consumes the vector.load/store produced by the transfer lowering above,
+   // and needs scf.for loops.
+   if (optLevel >= 3) {
