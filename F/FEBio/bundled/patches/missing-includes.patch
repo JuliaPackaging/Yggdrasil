@@ -1,0 +1,45 @@
+Add missing standard includes (std::find_if, std::unordered_map, std::isnan), which newer libstdc++
+(GCC 14) and libc++ (Clang on macOS and FreeBSD) don't pull in indirectly.
+
+diff -ru a/FECore/FEModel.cpp b/FECore/FEModel.cpp
+--- a/FECore/FEModel.cpp
++++ b/FECore/FEModel.cpp
+@@ -69,6 +69,7 @@
+ #include "log.h"
+ #include <stdarg.h>
+ #include <sstream>
++#include <unordered_map>
+ using namespace std;
+ 
+ template <class T> int findComponentInVector(std::vector<T*>& v, FECoreBase* item)
+diff -ru a/FECore/sys.h b/FECore/sys.h
+--- a/FECore/sys.h
++++ b/FECore/sys.h
+@@ -34,6 +34,7 @@
+ #endif
+ 
+ #ifdef LINUX
++#include <cmath>
+ 	#ifdef CENTOS
+ 		#define ISNAN(x) isnan(x)
+ 	#else
+diff -ru a/febcode/program.h b/febcode/program.h
+--- a/febcode/program.h
++++ b/febcode/program.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "types.h"
+ #include "ast.h"
++#include <unordered_map>
+ 
+ namespace febcode {
+ 
+diff -ru a/febcode/types.cpp b/febcode/types.cpp
+--- a/febcode/types.cpp
++++ b/febcode/types.cpp
+@@ -1,4 +1,5 @@
+ #include "types.h"
++#include <algorithm>
+ using namespace febcode;
+ 
+ 
