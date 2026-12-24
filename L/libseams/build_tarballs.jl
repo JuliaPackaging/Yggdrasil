@@ -28,6 +28,8 @@ export BB_FULL_TARGET=${bb_full_target}
 if [[ "${target}" == *-apple-* ]]; then
     # linkcell looks for libomp here.
     export LIBOMP_PREFIX=${prefix}
+    # The libc crate links libiconv, which nothing here calls.
+    export RUSTFLAGS="-C link-arg=-Wl,-dead_strip_dylibs"
 elif [[ "${target}" == *-musl* ]]; then
     # The readcon libraries are cdylibs, which need the dynamic C runtime.
     export RUSTFLAGS="-C target-feature=-crt-static"
