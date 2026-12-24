@@ -30,7 +30,7 @@ const llvm_tags = Dict(
     v"20.1.8" => "1a56cb99f10262ed930bd3b309348987ce3e676b", # julia-20.1.8-6
     v"21.1.8" => "151034ef71856c7406f58c150dba7d419dbd063d", # julia-21.1.8-1
     v"22.1.8" => "4df0bb28e9e4d59f293433a1e325a46479da5174", # julia-22.1.8-1
-    v"23.1.4" => "add2724047227364bc3a2f3bd1648339cf364034", # julia-23.1.4-4
+    v"23.1.4" => "ff5e4d3a37fa45162ebc0f682edb62d59d1cfe12", # julia-23.1.4-5
 )
 
 const buildscript = raw"""
