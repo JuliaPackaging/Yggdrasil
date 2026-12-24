@@ -1,0 +1,38 @@
+Increase the fallback minimum macOS version of libgcc to 10.8
+
+`-mmacosx-version-min=10.5` causes problems with ld64 from cctools
+(https://github.com/JuliaPackaging/Yggdrasil/pull/10132#issuecomment-2569925646),
+and BinaryBuilder supports macOS 10.12 at minimum.  Bump min-5 to min-8 in every
+Darwin `tmake_file` case that covers a BinaryBuilder target (x86_64-apple-darwin14
+lands in the darwin1[0-5] case) and in the fallback.
+
+Rebased onto GCC 15 from Mosè Giordano's GCC 14 patch (gcc-1402).
+
+diff --git a/libgcc/config.host b/libgcc/config.host
+index 18a904414..b0966a9e3 100644
+--- a/libgcc/config.host
++++ b/libgcc/config.host
+@@ -243,10 +243,10 @@ case ${host} in
+       tmake_file="t-darwin-min-8 $tmake_file"
+       ;;
+     *-*-darwin1[67]*)
+-      tmake_file="t-darwin-min-5 $tmake_file"
++      tmake_file="t-darwin-min-8 $tmake_file"
+       ;;
+     *-*-darwin9* | *-*-darwin1[0-5]*)
+-      tmake_file="t-darwin-min-5 t-darwin-libgccs1 $tmake_file"
++      tmake_file="t-darwin-min-8 t-darwin-libgccs1 $tmake_file"
+       ;;
+     *-*-darwin[4-8]*)
+       tmake_file="t-darwin-min-1 t-darwin-libgccs1 $tmake_file"
+@@ -254,8 +254,8 @@ case ${host} in
+     *)
+       # Fall back to configuring for the oldest system known to work with
+       # all archs and the current sources.
+-      tmake_file="t-darwin-min-5 t-darwin-libgccs1 $tmake_file"
+-      echo "Warning: libgcc configured to support macOS 10.5" 1>&2
++      tmake_file="t-darwin-min-8 t-darwin-libgccs1 $tmake_file"
++      echo "Warning: libgcc configured to support macOS 10.8" 1>&2
+       ;;
+   esac
+   # We are not using libtool to build the libs here, so we need to replicate

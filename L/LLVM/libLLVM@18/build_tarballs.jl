@@ -1,5 +1,5 @@
 name = "libLLVM"
-version = v"18.1.7+6"
+version = v"18.1.7+7"
 
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms

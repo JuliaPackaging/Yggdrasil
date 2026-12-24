@@ -1,12 +1,12 @@
 using BinaryBuilder, Pkg
 
 name = "liboqs"
-version = v"0.16.0"
+version = v"0.17.0"
 
 sources = [
     GitSource(
         "https://github.com/open-quantum-safe/liboqs.git",
-        "5a1a854b0dc9f2141bdc771c555ee60c37950183";
+        "53cad902c0e2b9104de2497c0cf2c86d1f6a2b83";
         tag = "$(version)",
     ),
 ]

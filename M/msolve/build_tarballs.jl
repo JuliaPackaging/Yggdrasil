@@ -3,7 +3,7 @@
 using BinaryBuilder, Pkg
 
 name = "msolve"
-upstream_version = v"0.11.0"
+upstream_version = v"0.12.0"
 
 version_offset = v"0.0.0"
 version = VersionNumber(upstream_version.major*100+version_offset.major,
@@ -12,13 +12,21 @@ version = VersionNumber(upstream_version.major*100+version_offset.major,
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/algebraic-solving/msolve.git", "cc044551f8e202d00691990fd3fd0b1226a88ea2"; tag="v$(upstream_version)")
+    GitSource("https://github.com/algebraic-solving/msolve.git", "ee8e27aa2ce80b480860f7d1f416fc539603553d"; tag="v$(upstream_version)")
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd $WORKSPACE/srcdir/msolve/
 ./autogen.sh
+
+# FreeBSD's compiler wrapper uses the `includedir` environment variable, which
+# configure overwrites, so pass the include directory explicitly.
+export CPPFLAGS="-I${includedir}"
+
+# msolve v0.12 uses pthreads but neither checks for nor links them.
+export CFLAGS="${CFLAGS:--g -O2} -pthread"
+export LDFLAGS="${LDFLAGS:+$LDFLAGS }-pthread"
 
 ac_cv_func_malloc_0_nonnull=yes \
 ac_cv_func_realloc_0_nonnull=yes \
@@ -35,6 +43,8 @@ make install
 # platforms are passed in on the command line
 platforms = supported_platforms()
 filter!(!Sys.iswindows, platforms)   # not POSIX
+# msolve v0.12 uses `__int128` unconditionally, which 32-bit targets lack.
+filter!(p -> nbits(p) == 64, platforms)
 
 platforms = expand_microarchitectures(platforms)
 

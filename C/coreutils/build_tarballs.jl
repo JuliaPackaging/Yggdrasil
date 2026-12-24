@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "coreutils"
-version = v"9.12"
+version = v"9.13"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://ftpmirror.gnu.org/gnu/coreutils/coreutils-$(version.major).$(version.minor).tar.xz",
-                  "a480198559733e9b3da999e90543ac6f888a2caa544d8d664c5a1f17e528e210"),
+                  "10eecd69e248a3c78c8103acbedb28eaa40e8d411f0f2bc779ba1c016daa78f9"),
 ]
 
 # Bash recipe for building across all platforms
@@ -79,7 +79,7 @@ products = [
     ExecutableProduct("link", :link),
     ExecutableProduct("users", :users),
     ExecutableProduct("printenv", :printenv),
-    ExecutableProduct("head", :head),
+    ExecutableProduct("head", :head_),
     ExecutableProduct("split", :split_bin),
     ExecutableProduct("sha224sum", :sha224sum),
     ExecutableProduct("shuf", :shuf),

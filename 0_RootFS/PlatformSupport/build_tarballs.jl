@@ -10,7 +10,7 @@
 #     if Sys.isapple(platform)
 #         suffix = arch(platform) == "aarch64" ? "20" : "14"
 #     elseif Sys.isfreebsd(platform)
-#         suffix = arch(platform) == "aarch64" ? "14.1" : "13.4"
+#         suffix = "14.1"
 #     else
 #         suffix = ""
 #     end
@@ -56,15 +56,7 @@ if Sys.islinux(compiler_target)
 end
 
 if Sys.isfreebsd(compiler_target)
-    if arch(compiler_target) == "aarch64"
-        push!(sources,
-              ArchiveSource("http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/arm64/14.1-RELEASE/base.txz",
-                            "b25830252e0dce0161004a5b69a159cbbd92d5e92ae362b06158dbb3f2568d32"))
-    else
-        push!(sources,
-              ArchiveSource("http://ftp-archive.freebsd.org/pub/FreeBSD-Archive/old-releases/amd64/13.4-RELEASE/base.txz",
-                            "8e13b0a93daba349b8d28ad246d7beb327659b2ef4fe44d89f447392daec5a7c"))
-    end
+    push!(sources, freebsd_base_source(compiler_target))
 end
 
 if Sys.isapple(compiler_target)
