@@ -2,7 +2,6 @@
 # `julia build_tarballs.jl --help` to see a usage message.
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
-include(joinpath(@__DIR__, "..", "..", "platforms", "mpi.jl"))
 
 name = "LAL"
 version = v"8.0.1"
@@ -26,12 +25,8 @@ cd build
 
 export CPPFLAGS="${CPPFLAGS} -I${includedir}"
 export LDFLAGS="${LDFLAGS} -L${libdir}"
-export PKG_CONFIG_PATH="${libdir}/pkgconfig:${PKG_CONFIG_PATH}"
 export GSL_LIBS="-L${libdir} -lgsl -lgslcblas -lm"
 export HDF5_LIBS="-L${libdir} -lhdf5 -lhdf5_hl"
-# LAL's HDF5 probe temporarily sets CC to h5cc's compiler, which is mpicc.
-# Pin MPItrampoline's backend now so its mpicc wrapper cannot invoke itself.
-export MPITRAMPOLINE_CC="${CC}"
 
 ../configure \
     --prefix=${prefix} \
@@ -80,16 +75,6 @@ fi
 
 # LALSuite's upstream package explicitly excludes Windows.
 platforms = filter(!Sys.iswindows, supported_platforms())
-# HDF5_jll is built for several MPI variants, so LAL must carry the same MPI
-# platform tag and runtime dependencies even though its API is not MPI-based
-# (as N/NetCDF does).
-platforms, platform_dependencies = MPI.augment_platforms(platforms)
-
-augment_platform_block = """
-    using Base.BinaryPlatforms
-    $(MPI.augment)
-    augment_platform!(platform::Platform) = augment_mpi!(platform)
-"""
 
 products = [
     LibraryProduct("liblal", :liblal),
@@ -102,12 +87,13 @@ dependencies = [
     Dependency("GSL_jll"; compat="2.8.1"),
     Dependency("HDF5_jll"; compat="2.3.0"),
     Dependency("Zlib_jll"; compat="1.2.12"),
+    # HDF5_jll is only published as MPI variants and its headers include
+    # `mpi.h`. LAL never calls MPI, so it is built once per platform, works with
+    # every HDF5_jll variant, and needs an MPI implementation only at build time
+    # (as H/HDF5_plugins does).  Without an MPI tag, BinaryBuilder installs
+    # HDF5_jll's OpenMPI variant, so use OpenMPI for configure's link tests.
+    BuildDependency("OpenMPI_jll"),
 ]
-append!(dependencies, platform_dependencies)
-
-# Prevent MPItrampoline from resolving a system MPI implementation while the
-# BinaryBuilder auditor validates each produced shared library.
-ENV["MPITRAMPOLINE_DELAY_INIT"] = "1"
 
 build_tarballs(
     ARGS,
@@ -118,9 +104,8 @@ build_tarballs(
     platforms,
     products,
     dependencies;
-    augment_platform_block,
     julia_compat="1.10",
     # We need at least GCC 8 to lock into the libgfortran5 Fortran ABI that
-    # HDF5_jll 2.x and the MPI JLLs ship (as N/NetCDF does).
+    # HDF5_jll 2.x ships.
     preferred_gcc_version=v"8",
 )
