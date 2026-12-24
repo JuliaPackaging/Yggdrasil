@@ -12,12 +12,17 @@ sources = [GitSource(
 script = raw"""
 cd ${WORKSPACE}/srcdir/LibOQS.jl
 install_license LICENSE
+OQS_LIBRARY_ARG="-DOQS_LIBRARY_DIR=${libdir}"
+if [[ ${target} == *-mingw* ]]; then
+  # MinGW links against the import library in lib; libdir points to bin.
+  OQS_LIBRARY_ARG="-DOQS_LIBRARY=${prefix}/lib/liboqs.dll.a"
+fi
 cmake -S . -B build \
   -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN} \
   -DCMAKE_INSTALL_PREFIX=${prefix} \
   -DCMAKE_BUILD_TYPE=Release \
   -DOQS_INCLUDE_DIR=${includedir} \
-  -DOQS_LIBRARY_DIR=${libdir} \
+  "${OQS_LIBRARY_ARG}" \
   -DOQSJULIA_BUILD_TESTS=OFF
 cmake --build build --parallel ${nproc}
 cmake --install build
