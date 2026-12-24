@@ -87,11 +87,6 @@ dependencies = [
     Dependency("GSL_jll"; compat="2.8.1"),
     Dependency("HDF5_jll"; compat="2.3.0"),
     Dependency("Zlib_jll"; compat="1.2.12"),
-    # HDF5_jll is only published as MPI variants and its headers include
-    # `mpi.h`. LAL never calls MPI, so it is built once per platform, works with
-    # every HDF5_jll variant, and needs an MPI implementation only at build time
-    # (as H/HDF5_plugins does).  Without an MPI tag, BinaryBuilder installs
-    # HDF5_jll's OpenMPI variant, so use OpenMPI for configure's link tests.
     BuildDependency("OpenMPI_jll"),
 ]
 
