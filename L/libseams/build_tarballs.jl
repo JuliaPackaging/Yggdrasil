@@ -71,6 +71,8 @@ meson setup build \
 meson compile -C build -j ${nproc}
 # The seams program compiles in backward-cpp's header and needs no library of it.
 meson install -C build --no-rebuild --skip-subprojects=backward-cpp
+# Nothing links the static Readcon libraries, two thirds of the installed size.
+rm -v ${prefix}/lib/libreadcon_{core,db}.a
 
 install_license LICENSE LICENSE.note scripts/licenses/backward-cpp.txt
 chemfiles=build/chemfiles-fetch/_deps/chemfiles
@@ -118,4 +120,4 @@ dependencies = [
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
                julia_compat="1.10", # as Dseams.jl, the package that uses this JLL
                compilers=[:c, :rust],
-               preferred_gcc_version=v"11") # std::atomic::wait and the AMX intrinsics
+               preferred_gcc_version=v"12") # GCC 11.1 lacks the AMX intrinsics

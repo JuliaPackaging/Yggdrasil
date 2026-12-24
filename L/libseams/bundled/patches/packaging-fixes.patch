@@ -1,5 +1,5 @@
 Packaging fixes of the engine after v2.20.2, part of its next release.
-https://github.com/d-SEAMS/seams-core/compare/v2.20.2...34a59b6e11b3d534c0c50a32fb2942b9ae5529dc
+https://github.com/d-SEAMS/seams-core/compare/v2.20.2...025c1341e69ea12d8a5b1d8475b0ade280d34dba
 diff --git a/meson.build b/meson.build
 index 03f61d929..fa9e98371 100644
 --- a/meson.build
@@ -53,6 +53,19 @@ index 03f61d929..fa9e98371 100644
    test(
      'capi_symbols_selftest',
      find_program('python3', required: true),
+diff --git a/src/include/internal/euclidean_mic.hpp b/src/include/internal/euclidean_mic.hpp
+index db69a3d04..ad073852e 100644
+--- a/src/include/internal/euclidean_mic.hpp
++++ b/src/include/internal/euclidean_mic.hpp
+@@ -1005,7 +1005,7 @@ inline Obtuse finish(Vec3 a, Vec3 b, Vec3 c, const Vec3 v[4], const double coef[
+       }
+     }
+     const Vec3 cols[3] = {v[idx[0]], v[idx[1]], v[idx[2]]};
+-    double inv[3][3];
++    double inv[3][3] = {}; // stays zero for a singular triple
+     const double score = invertColumns(cols, inv);
+     if (score > bestScore) {
+       bestScore = score;
 diff --git a/src/include/internal/number_parse.hpp b/src/include/internal/number_parse.hpp
 index 7cab9dc72..8a860b692 100644
 --- a/src/include/internal/number_parse.hpp
