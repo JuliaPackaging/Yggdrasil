@@ -100,7 +100,5 @@ build_tarballs(
     products,
     dependencies;
     julia_compat="1.10",
-    # We need at least GCC 8 to lock into the libgfortran5 Fortran ABI that
-    # HDF5_jll 2.x ships.
     preferred_gcc_version=v"8",
 )
