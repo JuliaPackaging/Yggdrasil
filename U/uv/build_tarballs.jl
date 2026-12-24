@@ -5,13 +5,13 @@ version = v"0.14.0"
 
 url = "https://github.com/astral-sh/uv/releases/download/$(version)"
 
-# Upstream's prebuilt executables. uv needs a newer Rust than BinaryBuilder has
-# (`rust-version` in uv's `Cargo.toml`), so it can't be built from source here yet.
-# Linux uses upstream's static musl builds, except powerpc64le, which upstream
-# only builds for glibc.
+# Upstream's prebuilt executables: uv's `rust-version` (1.98.0 since uv 0.13.9) is newer
+# than BinaryBuilder's Rust toolchain (1.97.0). Build from source once BinaryBuilder has
+# a new enough Rust (#16263). Linux uses upstream's static musl builds, except
+# powerpc64le, which upstream only builds for glibc.
 sources = [
     # The release archives don't include the license
-    GitSource("https://github.com/astral-sh/uv.git", "5fa93ac02c84eea0a6dd6eb672562b94d79a75a6"; unpack_target="repo"),
+    GitSource("https://github.com/astral-sh/uv.git", "5fa93ac02c84eea0a6dd6eb672562b94d79a75a6"; tag="$(version)", unpack_target="repo"),
     FileSource("$(url)/uv-aarch64-apple-darwin.tar.gz",
                "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1"; filename="uv-aarch64-apple-darwin20.tar.gz"),
     FileSource("$(url)/uv-x86_64-apple-darwin.tar.gz",
@@ -51,32 +51,16 @@ cd ${WORKSPACE}/srcdir
 if [[ "${target}" == *-mingw* ]]; then
     unzip -d uv uv-${target}.zip
 else
-    mkdir uv
-    tar -xzf uv-${target}.tar.gz -C uv --strip-components=1
+    mkdir -v uv
+    tar -xvzf uv-${target}.tar.gz -C uv --strip-components=1
 fi
 install -Dvm 755 uv/uv${exeext} uv/uvx${exeext} -t "${bindir}"
 install_license repo/LICENSE-APACHE repo/LICENSE-MIT
 """
 
-# Every platform that upstream publishes an executable for (no FreeBSD)
-platforms = [
-    Platform("x86_64", "macos"),
-    Platform("aarch64", "macos"),
-    Platform("i686", "windows"),
-    Platform("x86_64", "windows"),
-    Platform("i686", "linux"),
-    Platform("x86_64", "linux"),
-    Platform("aarch64", "linux"),
-    Platform("armv6l", "linux"),
-    Platform("armv7l", "linux"),
-    Platform("powerpc64le", "linux"),
-    Platform("riscv64", "linux"),
-    Platform("i686", "linux"; libc="musl"),
-    Platform("x86_64", "linux"; libc="musl"),
-    Platform("aarch64", "linux"; libc="musl"),
-    Platform("armv6l", "linux"; libc="musl"),
-    Platform("armv7l", "linux"; libc="musl"),
-]
+platforms = supported_platforms()
+# Upstream publishes no FreeBSD executables
+filter!(!Sys.isfreebsd, platforms)
 
 products = [
     ExecutableProduct("uv", :uv),
