@@ -6,7 +6,7 @@ name = "uv"
 version = v"0.13.8"
 
 sources = [
-    GitSource("https://github.com/astral-sh/uv.git", "3d97a6aad5ad989c1b4fc89406d54f0dce370b72"),
+    GitSource("https://github.com/astral-sh/uv.git", "3d97a6aad5ad989c1b4fc89406d54f0dce370b72"; tag="$(version)"),
 ]
 
 script = raw"""
