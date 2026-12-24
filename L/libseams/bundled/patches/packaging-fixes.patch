@@ -1,0 +1,401 @@
+Packaging fixes of the engine after v2.20.2, part of its next release.
+https://github.com/d-SEAMS/seams-core/compare/v2.20.2...34a59b6e11b3d534c0c50a32fb2942b9ae5529dc
+diff --git a/meson.build b/meson.build
+index 03f61d929..fa9e98371 100644
+--- a/meson.build
++++ b/meson.build
+@@ -151,11 +151,6 @@ endif
+ # Platform conditionals
+ if host_system == 'darwin'
+   _args += ['-DOSX=TRUE']
+-  # The conda toolchain targets the macOS 11 SDK, whose availability
+-  # annotations forbid libc++ features (std::to_chars for floating point,
+-  # required by <format>) that the runtime libc++ we ship actually provides;
+-  # conda-forge's documented remedy is to disable the availability guards
+-  _args += ['-D_LIBCPP_DISABLE_AVAILABILITY']
+ endif
+ 
+ # Core dependencies
+@@ -862,12 +857,16 @@ else
+                     '-DSEAMS_CHEMFILES_FORCE_VENDORED=ON',
+                     _chem_cmake_args,
+                     check: true)
++        # Ninja is parallel by itself. An explicit --parallel would make
++        # CMake ignore CMAKE_BUILD_PARALLEL_LEVEL.
+         run_command(cmake_bin, '--build',
+                     meson.project_build_root() / 'chemfiles-fetch',
+-                    '--parallel', check: true)
++                    _chem_ninja.found() ? [] : ['--parallel'], check: true)
++        # A toolchain file can set CMAKE_INSTALL_PREFIX, so the prefix is
++        # named again here.
+         run_command(cmake_bin, '--install',
+                     meson.project_build_root() / 'chemfiles-fetch',
+-                    check: true)
++                    '--prefix', chem_prefix, check: true)
+         run_command('sh', '-c', 'printf "%s\\n" "$1" > "$2"', 'sh', _chem_patch_text, _chem_stamp,
+                     check: true)
+       endif
+@@ -2802,6 +2801,17 @@ if get_option('with_tests')
+     ],
+     depends: [seams_api_lib],
+     timeout: 60)
++  if yds_hides_rust and get_option('default_library') != 'static'
++    test(
++      'rust_symbols',
++      find_program('python3', required: true),
++      args: [
++        meson.project_source_root() / 'tests' / 'rust_symbols.py',
++        ydslib.full_path(),
++      ],
++      depends: [ydslib],
++      timeout: 60)
++  endif
+   test(
+     'capi_symbols_selftest',
+     find_program('python3', required: true),
+diff --git a/src/include/internal/number_parse.hpp b/src/include/internal/number_parse.hpp
+index 7cab9dc72..8a860b692 100644
+--- a/src/include/internal/number_parse.hpp
++++ b/src/include/internal/number_parse.hpp
+@@ -8,6 +8,11 @@
+ #include <string>
+ #include <string_view>
+ 
++#if defined(__APPLE__)
++// Darwin declares locale_t, newlocale and strtod_l here.
++#include <xlocale.h>
++#endif
++
+ namespace seams {
+ 
+ // libc++ from the conda macOS 11 toolchain deletes std::from_chars for
+diff --git a/src/lc_threads.cpp b/src/lc_threads.cpp
+index e867aadcf..1d76b4866 100644
+--- a/src/lc_threads.cpp
++++ b/src/lc_threads.cpp
+@@ -45,6 +45,7 @@ bool &holdsPlacement() {
+   return held;
+ }
+ 
++#ifdef __linux__
+ bool envSet(const char *name) {
+   const char *value = std::getenv(name);
+   return value != nullptr && value[0] != '\0';
+@@ -80,7 +81,6 @@ bool hostOwnsAffinity() {
+   return !startsWithToken(kmp, "none") && !startsWithToken(kmp, "disabled");
+ }
+ 
+-#ifdef __linux__
+ constexpr int kMaxCpu = 256;
+ 
+ int gAllowed[kMaxCpu];
+diff --git a/src/libyodaLib.map b/src/libyodaLib.map
+new file mode 100644
+index 000000000..7d1de0f4c
+--- /dev/null
++++ b/src/libyodaLib.map
+@@ -0,0 +1,9 @@
++/* libyodaLib links Rust archives, and each of them carries Rust's standard
++   library. Those symbols are private to this library. _R starts the
++   current names; the legacy names end in h and 16 hexadecimal digits.
++   Every other symbol keeps the visibility it was compiled with. */
++{
++  local:
++    _R*;
++    _ZN*17h[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]E;
++};
+diff --git a/src/meson.build b/src/meson.build
+index 32178adfa..9d4b8a321 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -207,12 +207,31 @@ ring_fast = static_library(
+   cpp_args: _ring_fast_args,
+   include_directories: _incdirs)
+ 
++# libyodaLib.map keeps the symbols of the linked Rust archives private, and
++# the linker then drops the parts of Rust's standard library that nothing
++# uses. One of them names a function that musl 1.1 lacks
++# (https://github.com/rust-lang/rust/issues/141795). The lc_ and rgsafemath_
++# functions stay exported. An offload build keeps every section, since
++# nothing refers to the tables of its device code.
++_yds_link_args = _lib_link_args
++_yds_link_depends = []
++_yds_map_arg = '-Wl,--version-script=' + (meson.current_source_dir() / 'libyodaLib.map')
++yds_hides_rust = host_machine.system() not in ['darwin', 'windows'] and cppc.has_link_argument(_yds_map_arg)
++if yds_hides_rust
++  _yds_link_args += [_yds_map_arg]
++  _yds_link_depends += files('libyodaLib.map')
++  if not offload_enabled
++    _yds_link_args += ['-Wl,--gc-sections']
++  endif
++endif
++
+ ydslib = library('yodaLib',
+   ydslib_sources,
+   dependencies: _deps + [linkcell_dep] + _rgsafemath_link_dep,
+   cpp_args: _args + ['-DSEAMS_EH_EXPORT'],
+   link_with: _shell_link + _ylm_link + [ring_fast],
+-  link_args: _lib_link_args,
++  link_args: _yds_link_args,
++  link_depends: _yds_link_depends,
+   include_directories: _incdirs,
+   build_rpath: _yds_build_rpath,
+   install_rpath: _lib_origin,
+@@ -266,7 +285,7 @@ install_subdir(
+ 
+ _public_defines = []
+ foreach _arg : _args
+-  if _arg.startswith('-DSEAMS_HAS') or _arg.startswith('-D_LIBCPP_DISABLE_AVAILABILITY')
++  if _arg.startswith('-DSEAMS_HAS')
+     _public_defines += _arg
+   endif
+ endforeach
+diff --git a/src/seams_cli.cpp b/src/seams_cli.cpp
+index 7e9186221..17d5b9daf 100644
+--- a/src/seams_cli.cpp
++++ b/src/seams_cli.cpp
+@@ -128,6 +128,7 @@ bool chemfilesSuffix(std::string_view ext) {
+   return false;
+ }
+ 
++#if defined(SEAMS_HAS_READCON) || defined(SEAMS_HAS_CHEMFILES)
+ // readCon and readChemfiles print an open error and return an empty cloud.
+ // A missing or unreadable PDB, GRO, DCD, or CON path has to fail the
+ // command, or `seams read` exits 0 with nop 0. file_exists is not enough:
+@@ -155,6 +156,7 @@ Cloud rejectEmpty(const std::string &path, Cloud cloud) {
+   }
+   return cloud;
+ }
++#endif
+ 
+ Cloud load(const std::string &path, int frame, int typeI,
+            const sinp::ChemfilesLoadOptions &options = {}) {
+diff --git a/src/seams_config.cpp b/src/seams_config.cpp
+index 896d14633..95e54a546 100644
+--- a/src/seams_config.cpp
++++ b/src/seams_config.cpp
+@@ -7,6 +7,9 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <fstream>
++#include <iomanip>
++#include <locale>
++#include <sstream>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -71,13 +74,13 @@ std::string cutComment(std::string_view in) {
+   return std::string(in);
+ }
+ 
++// Seventeen digits in the C locale read back as the same double. The
++// double overloads of std::to_chars are absent before macOS 13.3.
+ std::string fmtDouble(double v) {
+-  char buf[64];
+-  const auto wrote = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::general, 17);
+-  if (wrote.ec != std::errc{}) {
+-    return "0";
+-  }
+-  return std::string(buf, wrote.ptr);
++  std::ostringstream out;
++  out.imbue(std::locale::classic());
++  out << std::setprecision(17) << v;
++  return out.str();
+ }
+ 
+ std::string quoteVal(const std::string &val) {
+diff --git a/subprojects/linkcell/src/knn_region.c b/subprojects/linkcell/src/knn_region.c
+--- a/subprojects/linkcell/src/knn_region.c
++++ b/subprojects/linkcell/src/knn_region.c
+@@ -31,6 +31,11 @@
+  * place list have no effect there. */
+ #ifdef __linux__
+ #define LC_AFFINITY 1
++/* glibc takes a thread's place in the attributes it starts with. musl
++ * has no such attribute and places a thread that exists. */
++#ifdef __GLIBC__
++#define LC_ATTR_AFFINITY 1
++#endif
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #endif
+@@ -596,13 +601,13 @@
+             return set == EINVAL ? -1 : -2;
+         }
+     }
+-#ifdef LC_AFFINITY
++#ifdef LC_ATTR_AFFINITY
+     if (place != NULL &&
+         pthread_attr_setaffinity_np(&attr, sizeof(cpu_set_t), (const cpu_set_t *)place) != 0) {
+         pthread_attr_destroy(&attr);
+         return 0;
+     }
+-#else
++#elif !defined(LC_AFFINITY)
+     (void)place;
+     pthread_attr_getguardsize(&attr, &g_guard);
+ #endif
+@@ -610,6 +615,14 @@
+         pthread_attr_destroy(&attr);
+         return -2;
+     }
++#if defined(LC_AFFINITY) && !defined(LC_ATTR_AFFINITY)
++    /* The worker waits for the team's first job, so it is on its place
++     * before it works. When the place cannot be applied it keeps the
++     * caller's mask, as a second start would. */
++    if (place != NULL) {
++        pthread_setaffinity_np(*th, sizeof(cpu_set_t), (const cpu_set_t *)place);
++    }
++#endif
+     pthread_attr_destroy(&attr);
+     return 1;
+ }
+diff --git a/subprojects/minimage/meson.build b/subprojects/minimage/meson.build
+--- a/subprojects/minimage/meson.build
++++ b/subprojects/minimage/meson.build
+@@ -33,16 +33,23 @@
+ 
+ # Native Rust and C objects use the consumer's linker and libc.
+ rustc_prog = find_program('rustc', required: true)
+-_rust_host = ''
+-foreach line : run_command(rustc_prog, '-vV', check: true).stdout().split('\n')
+-  if line.startswith('host: ')
+-    _rust_host = line.substring(6).strip()
+-  endif
+-endforeach
+-if _rust_host == ''
++_rust_target = run_command(
++  py, '-c', 'import os; print(os.environ.get("CARGO_BUILD_TARGET", "").strip())', check: true,
++).stdout().strip()
++if _rust_target == ''
++  foreach line : run_command(rustc_prog, '-vV', check: true).stdout().split('\n')
++    if line.startswith('host: ')
++      _rust_target = line.substring(6).strip()
++    endif
++  endforeach
++endif
++if _rust_target == ''
+   error('rustc did not report its host target')
+ endif
+-_rust_linker_key = 'CARGO_TARGET_' + _rust_host.to_upper().replace('-', '_') + '_LINKER'
++_rust_target_name = _rust_target.endswith('.json') ? run_command(
++  py, '-c', 'import sys; from pathlib import Path; print(Path(sys.argv[1]).stem)', _rust_target, check: true,
++).stdout().strip() : _rust_target
++_rust_linker_key = 'CARGO_TARGET_' + _rust_target_name.to_upper().replace('-', '_') + '_LINKER'
+ _cargo_env = {_rust_linker_key: cc.cmd_array()[-1]}
+ _rust_sources = run_command(
+   py, '-c',
+@@ -65,17 +72,19 @@
+   output: [cargo_shared, cargo_static],
+   command: [
+     py, '-c',
+-    'import shutil, subprocess, sys; from pathlib import Path; ' +
++    'import os, shutil, subprocess, sys; from pathlib import Path; ' +
+     'cargo, src, target, profile, shared, archive, out_s, out_a = sys.argv[1:9]; ' +
+     'cmd = [cargo, "rustc", "--lib", "--manifest-path", str(Path(src) / "Cargo.toml"), ' +
+     '"--target-dir", target, "--features", "capi"]; ' +
+     'Path(src, "Cargo.lock").is_file() and cmd.append("--locked"); ' +
+     'profile == "release" and cmd.append("--release"); ' +
+     'rustc = ["--crate-type=cdylib", "--crate-type=staticlib"]; ' +
+-    'sys.platform.startswith("linux") and rustc.append("-Clink-arg=-Wl,-soname," + shared); ' +
+-    'sys.platform == "darwin" and rustc.append("-Clink-arg=-Wl,-install_name," + chr(64) + "rpath/" + shared); ' +
+-    'cmd.extend(["--"] + rustc); subprocess.check_call(cmd); ' +
+-    'built = Path(target) / profile; ' +
++    'shared.endswith(".so") and rustc.append("-Clink-arg=-Wl,-soname," + shared); ' +
++    'shared.endswith(".dylib") and rustc.append("-Clink-arg=-Wl,-install_name," + chr(64) + "rpath/" + shared); ' +
++    'cmd.extend(["--"] + rustc); subprocess.check_call(cmd, cwd=src); ' +
++    'ct = os.environ.get("CARGO_BUILD_TARGET", "").strip(); ' +
++    'sub = Path(ct).stem if ct.endswith(".json") else ct; ' +
++    'built = (Path(target) / sub / profile) if sub else (Path(target) / profile); ' +
+     'shutil.copy2(built / shared, out_s); shutil.copy2(built / archive, out_a)',
+     cargo_prog.full_path(),
+     _msproot,
+diff --git a/subprojects/readcon-core/scripts/meson_cargo_build.py b/subprojects/readcon-core/scripts/meson_cargo_build.py
+--- a/subprojects/readcon-core/scripts/meson_cargo_build.py
++++ b/subprojects/readcon-core/scripts/meson_cargo_build.py
+@@ -48,6 +48,22 @@
+     )
+ 
+ 
++def _shared_link_args(shared_name: str) -> list[str]:
++    if shared_name.endswith(".so"):
++        return [f"-Clink-arg=-Wl,-soname,{shared_name}"]
++    if shared_name.endswith(".dylib"):
++        return [f"-Clink-arg=-Wl,-install_name,@rpath/{shared_name}"]
++    return []
++
++
++def _artifact_dir(target_dir: str, profile: str, cargo_target: str) -> Path:
++    target = cargo_target.strip()
++    if not target:
++        return Path(target_dir) / profile
++    subdir = Path(target).stem if target.endswith(".json") else target
++    return Path(target_dir) / subdir / profile
++
++
+ def main(argv: list[str]) -> int:
+     if len(argv) not in (9, 10):
+         print(
+@@ -86,11 +102,7 @@
+     if features.strip():
+         cmd.extend(["--features", features.strip()])
+     env = os.environ.copy()
+-    rustc_extra: list[str] = []
+-    if sys.platform.startswith("linux"):
+-        rustc_extra.append(f"-Clink-arg=-Wl,-soname,{shared_name}")
+-    elif sys.platform == "darwin":
+-        rustc_extra.append(f"-Clink-arg=-Wl,-install_name,@rpath/{shared_name}")
++    rustc_extra = _shared_link_args(shared_name)
+     # One crate-type per rustc invocation. MSVC cdylib+staticlib in one
+     # call can omit readcon_core.lib while still writing the DLL.
+     for crate_type, extra in (("cdylib", rustc_extra), ("staticlib", [])):
+@@ -104,7 +116,7 @@
+             cargo_profile = "RELEASE" if profile == "release" else "DEV"
+             crate_env[f"CARGO_PROFILE_{cargo_profile}_LTO"] = "off"
+         subprocess.check_call(crate_cmd, cwd=src_root, env=crate_env)
+-        built = Path(target_dir) / profile
++        built = _artifact_dir(target_dir, profile, env.get("CARGO_BUILD_TARGET", ""))
+         if crate_type == "cdylib":
+             _copy_artifact(built, shared_name, out_shared, _SHARED_ALIASES)
+         else:
+diff --git a/subprojects/readcon-db/scripts/meson_cargo_build.py b/subprojects/readcon-db/scripts/meson_cargo_build.py
+--- a/subprojects/readcon-db/scripts/meson_cargo_build.py
++++ b/subprojects/readcon-db/scripts/meson_cargo_build.py
+@@ -51,14 +51,19 @@
+     if features.strip():
+         cmd.extend(["--features", features.strip()])
+     rustc_args = ["--crate-type=cdylib", "--crate-type=staticlib"]
+-    if sys.platform.startswith("linux"):
++    if shared_name.endswith(".so"):
+         rustc_args.append(f"-Clink-arg=-Wl,-soname,{shared_name}")
+-    elif sys.platform == "darwin":
++    elif shared_name.endswith(".dylib"):
+         rustc_args.append(f"-Clink-arg=-Wl,-install_name,@rpath/{shared_name}")
+     cmd.extend(["--", *rustc_args])
+     env = os.environ.copy()
+     subprocess.check_call(cmd, cwd=src_root, env=env)
+-    built = Path(target_dir) / profile
++    cargo_target = env.get("CARGO_BUILD_TARGET", "").strip()
++    if cargo_target:
++        target_subdir = Path(cargo_target).stem if cargo_target.endswith(".json") else cargo_target
++        built = Path(target_dir) / target_subdir / profile
++    else:
++        built = Path(target_dir) / profile
+     shutil.copy2(built / shared_name, out_shared)
+     shutil.copy2(built / static_name, out_static)
+     return 0
+diff --git a/subprojects/rgsafemath/scripts/meson_cargo_build.py b/subprojects/rgsafemath/scripts/meson_cargo_build.py
+--- a/subprojects/rgsafemath/scripts/meson_cargo_build.py
++++ b/subprojects/rgsafemath/scripts/meson_cargo_build.py
+@@ -58,7 +58,10 @@
+         cmd.append("--offline")
+ 
+     subprocess.run(cmd, cwd=manifest_dir, check=True)
+-    profile_dir = Path(args.target_dir) / args.profile
++    cargo_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
++    if cargo_target.endswith(".json"):
++        cargo_target = Path(cargo_target).stem
++    profile_dir = Path(args.target_dir) / cargo_target / args.profile
+     candidates = [profile_dir / "librgsafemath.a", profile_dir / "rgsafemath.lib"]
+     built = next((path for path in candidates if path.is_file()), None)
+     if built is None:
