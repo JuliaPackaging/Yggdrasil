@@ -6,17 +6,15 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "libseams"
-version = v"2.20.2"
+version = v"2.20.3"
 
 sources = [
     ArchiveSource("https://github.com/d-SEAMS/seams-core/releases/download/v$(version)/seams-core-$(version).tar.gz",
-                  "0003aa4740292ae6757940b70d18550d8c8533ce0d076f585f5bb901c63972ac"),
-    DirectorySource("./bundled"),
+                  "563f0d0fe8dfe24da77526d3b3170b0045913266d80be103493ab58af1e01a6e"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/seams-core-*
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/packaging-fixes.patch
 
 # The archive vendors every crate.
 export CARGO_NET_OFFLINE=true
