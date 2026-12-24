@@ -21,8 +21,8 @@ rustup_name = "RustStage1"
 rustup_version = v"1.24.3"
 
 # This is the version of the Rust toolchain we install
-version = v"1.97.0"
-rust_commit = "2d8144b7880597b6e6d3dfd63a9a9efae3f533d3"
+version = v"1.100.0"
+rust_commit = "0ef1bc386059596dada8fb65b50425aab2ea637a"
 
 # We'll use rustup to install rust
 rustup_source = FileSource("https://static.rust-lang.org/rustup/archive/$(rustup_version)/x86_64-unknown-linux-musl/rustup-init",
@@ -33,7 +33,7 @@ sources = [
     # release assets, but not in the expected location, which means they're not installable
     # via `rustup` in the same way as for other platforms.
     ArchiveSource("https://ci-artifacts.rust-lang.org/rustc-builds/$(rust_commit)/rust-std-$(version)-aarch64-unknown-freebsd.tar.xz",
-                  "fc3ba566b040d87a58b287a03967f431fd47748950230fb5ff39ec29af4fd137")
+                  "6d84b9bd3a276d22463170836323f99b1f69bf3442e58ef0436185cdbe24e817")
 ]
 
 # Check if deploy flag is set
