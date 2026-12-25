@@ -8,7 +8,7 @@ version = v"2"
 # Collection of sources required to build libuv
 sources = [
     GitSource("https://github.com/JuliaLang/libuv.git",
-              "b4fa28696b46df462d7c19befdc896e372fdff96"), # branch julia-uv2-1.53.0
+              "d5edd81d5efb2c445d271a30b8075b3cba504531"), # branch julia-uv2-1.53.1-dev
 ]
 
 # Bash recipe for building across all platforms
