@@ -2,6 +2,9 @@ using BinaryBuilder
 using Pkg
 using BinaryBuilderBase: sanitize
 
+const YGGDRASIL_DIR = "../.."
+include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
+
 name = "LibUV"
 version = v"2"
 
@@ -33,6 +36,9 @@ fi
 make -j${nproc} V=1
 make install
 """
+
+# `futimens`, `utimensat` and `UTIME_NOW` need macOS 10.13
+sources, script = require_macos_sdk("10.13", sources, script)
 
 # We enable experimental platforms as this is a core Julia dependency
 platforms = supported_platforms()
