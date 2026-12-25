@@ -42,6 +42,11 @@ platforms, dependencies = MPI.augment_platforms(platforms)
 append!(dependencies, [
     # OpenMPI links libatomic; 1.1.2 is the oldest version shipped by Julia 1.10.
     Dependency(PackageSpec(name="CompilerSupportLibraries_jll", uuid="e66e0078-7015-5450-92f7-15fbd957f2ae"); compat="1.1.2"),
+    # MPICH and MPIABI require Hwloc, which requires XML2. Newer XML2_jll builds reference musl 1.2
+    # time64 symbols missing from the 32-bit musl sysroot. Build against the previous XML2 instead;
+    # this works at run time on musl >= 1.2 and fails with an error message otherwise.
+    BuildDependency(PackageSpec(; name="XML2_jll", version=v"2.15.4+0");
+                    platforms=filter(p -> Sys.islinux(p) && libc(p) == "musl" && nbits(p) == 32, platforms)),
 ])
 
 products = [
