@@ -1,0 +1,13 @@
+Use the gettid syscall when building against non-glibc Linux libcs.
+
+--- a/libs/kproc/linux/sysmgr.c
++++ b/libs/kproc/linux/sysmgr.c
+@@ -29,7 +29,7 @@
+ 
+ #include <unistd.h>
+ 
+-#if !defined(_GNU_SOURCE)
++#if !defined(_GNU_SOURCE) || !defined(__GLIBC__)
+ 
+ #define NEED_GET_TID 1
+ 
