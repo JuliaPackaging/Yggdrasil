@@ -1,16 +1,12 @@
-# Note that this script can accept some limited command-line arguments, run
-# `julia build_tarballs.jl --help` to see a usage message.
-using BinaryBuilder
+using BinaryBuilder2
 
-name = "Lz4"
-version = v"1.11.1"
+src_name = "Lz4"
+src_version = v"1.12.0"
 
-# Collection of sources required to build Lz4
 sources = [
-    GitSource("https://github.com/lz4/lz4.git", "aa4647fad575d01a874aaaadcdbe8e6a40e072f5"; tag="v$(version)"),
+    GitSource("https://github.com/lz4/lz4.git", "36f36d0f3e59668936da3d2b3a48e85cd1613062"; tag="v$(src_version)"),
 ]
 
-# Bash recipe for building across all platforms
 script = raw"""
 cd $WORKSPACE/srcdir/lz4
 # old glibc on aarch64 hides st_mtim under _POSIX_C_SOURCE
@@ -29,11 +25,8 @@ if [[ "${target}" == *-mingw* ]]; then
 fi
 """
 
-# These are the platforms we will build for by default, unless further
-# platforms are passed in on the command line
 platforms = supported_platforms()
 
-# The products that we will ensure are always built
 products = [
     LibraryProduct(["liblz4", "msys-lz4"], :liblz4),
     ExecutableProduct("lz4", :lz4),
@@ -42,9 +35,12 @@ products = [
     ExecutableProduct("unlz4", :unlz4),
 ]
 
-# Dependencies that must be installed before this package can be built
-dependencies = Dependency[
-]
-
-# Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.6")
+build_tarballs(;
+    src_name,
+    src_version,
+    sources,
+    script,
+    platforms,
+    products,
+    julia_compat = "1.6",
+)
