@@ -1,9 +1,8 @@
 using BinaryBuilder
 
-name = "liboqsjulia"
+name = "liboqs_shim"
 version = v"0.1.0"
 
-# The Julia package tag follows General registration; pin the public ABI 8 source commit.
 sources = [GitSource(
     "https://github.com/AKG451/LibOQS.jl.git",
     "901a6fac21e9633b5f0e24c463b15e3219df4315",
