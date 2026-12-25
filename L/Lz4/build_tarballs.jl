@@ -20,7 +20,7 @@ make -j${nproc} CFLAGS="-O3 -fPIC"
 make install
 if [[ "${target}" == *-mingw* ]]; then
     mkdir -p "${prefix}/lib"
-    mv "${libdir}/liblz4.a" "${prefix}/lib/."
+    #TODO mv "${libdir}/liblz4.a" "${prefix}/lib/."
     mv "${libdir}/liblz4.dll.a" "${prefix}/lib/."
 fi
 """
