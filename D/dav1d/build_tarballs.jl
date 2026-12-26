@@ -3,12 +3,12 @@
 using BinaryBuilder, Pkg
 
 name = "dav1d"
-version = v"1.5.5"
+version = v"1.6.0"
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://code.videolan.org/videolan/dav1d/-/archive/$(version)/dav1d-$(version).tar.bz2",
-                  "afc5378daba30eafd11d7b4f0ec863270d7b175f38393a2e1e0ff76f3a45c8b9"),
+                  "5df52713ac44bb3465aa423ff6000974a783ff09d6b0bff4099488ea30bdc061"),
     DirectorySource("bundled"),
 ]
 
