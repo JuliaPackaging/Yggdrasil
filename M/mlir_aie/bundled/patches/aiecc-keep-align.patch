@@ -27,7 +27,7 @@ against the bus width only.
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/mlir-aie/pull/{{pr:aiecc-keep-align}}
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4256 (open)
 
  .../AIE/Transforms/AIEAssignBuffers.cpp       | 39 +++++-----
  .../AIE/Transforms/AIECoreToStandard.cpp      | 73 ++++++++++++++++++-
@@ -646,7 +646,7 @@ carry the alignment of an access to the accesses they make from it.
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/mlir-aie/pull/{{pr:aiecc-keep-align}}
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4256 (open)
 
  .../AIE/Transforms/AIEBufferAllocation.h      |  30 ++
  .../aie/Dialect/AIE/Transforms/AIEPasses.h    |   2 +

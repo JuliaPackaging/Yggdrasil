@@ -94,6 +94,10 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-shift-trunc-srs-floor.patch
 # read from the aligned address below it; from an open upstream PR.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aiecc-keep-align.patch
 
+# On AIE2P, a loop that loads a multiple of 8 bfp16 blocks in an iteration, from a
+# start that is not a multiple of 64 bytes, read wrong blocks; from an open upstream PR.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-bfp16-load-stream-fills.patch
+
 CMAKE_FLAGS=()
 CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
 CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN})
