@@ -28,6 +28,19 @@ export CPPFLAGS="${CPPFLAGS} -I${includedir}"
 export LDFLAGS="${LDFLAGS} -L${libdir}"
 export GSL_LIBS="-L${libdir} -lgsl -lgslcblas -lm"
 
+if [[ ${target} == *freebsd* ]]; then
+    # FreeBSD declares alloca() in stdlib.h and has no alloca.h.
+    mkdir -pv ${WORKSPACE}/compat
+    echo '#include <stdlib.h>' > ${WORKSPACE}/compat/alloca.h
+    export CPPFLAGS="${CPPFLAGS} -I${WORKSPACE}/compat"
+fi
+if [[ ${target} == *-musl* ]]; then
+    # The HDF5_jll variant installed here can need an MPI library (e.g.
+    # OpenMPI's libmpi.so.40) that has no artifact for this platform, which
+    # breaks configure's link test against liblalsupport.
+    export LDFLAGS="${LDFLAGS} -Wl,--allow-shlib-undefined"
+fi
+
 # The library does not use OpenMP in practice (no GOMP symbols even when
 # configure detects -fopenmp), so disable it rather than pull in libgomp.
 ../configure \
