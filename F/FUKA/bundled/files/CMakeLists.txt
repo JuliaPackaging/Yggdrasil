@@ -21,6 +21,11 @@ find_package(Threads REQUIRED)
 
 set(LAPACK_LIBRARIES "" CACHE STRING "BLAS and LAPACK libraries")
 
+# Generates include/FUKA_Solvers/utilities/fuka_version.hpp, which the
+# solvers write into their .info files.
+set(ENV{HOME_KADATH} ${CMAKE_SOURCE_DIR})
+include(Cmake/CMake_FUKA_meta.cmake)
+
 file(GLOB_RECURSE KADATH_SOURCES ${CMAKE_SOURCE_DIR}/src/*.cpp)
 add_library(kadath SHARED ${KADATH_SOURCES} ${CMAKE_SOURCE_DIR}/src_par/do_newton.cpp)
 target_include_directories(kadath PUBLIC
