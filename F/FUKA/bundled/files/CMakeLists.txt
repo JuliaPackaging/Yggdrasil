@@ -1,9 +1,8 @@
-# Builds what upstream's build_release/CMakeLists.txt and the
+# Builds what upstream's Cmake/KadathLibrary.cmake and the
 # codes/FUKA/*/CMakeLists.txt build, as a shared library with installed
 # solvers, plus our C interface in capi/. Upstream's build finds its sources
 # through $HOME_KADATH, copies src_par/do_newton.cpp into the source tree,
-# builds only a static library, sets CMAKE_CXX_COMPILER to the MPI wrapper
-# and installs nothing.
+# builds only a static library and installs nothing.
 
 cmake_minimum_required(VERSION 3.12)
 project(FUKA C CXX)
@@ -32,9 +31,9 @@ target_include_directories(kadath PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/include/Kadath_point_h)
 # Only the MPI C API is used; don't pull in the deprecated C++ bindings.
-target_compile_definitions(kadath PUBLIC MPICH_SKIP_MPICXX OMPI_SKIP_MPICXX)
+target_compile_definitions(kadath PUBLIC MPICH_SKIP_MPICXX OMPI_SKIP_MPICXX KADATH_USE_MUMPS)
 target_link_libraries(kadath PUBLIC
-    MPI::MPI_C Threads::Threads scalapack32 ${LAPACK_LIBRARIES} fftw3 gsl gslcblas)
+    dmumpspar mumps_commonpar MPI::MPI_C Threads::Threads scalapack32 ${LAPACK_LIBRARIES} fftw3 gsl gslcblas)
 install(TARGETS kadath
     RUNTIME DESTINATION bin
     LIBRARY DESTINATION lib
