@@ -1,6 +1,6 @@
 name = "LLD"
-llvm_full_version = v"23.1.4+4"
-libllvm_version = v"23.1.4+4"
+llvm_full_version = v"23.1.4+5"
+libllvm_version = v"23.1.4+5"
 
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
