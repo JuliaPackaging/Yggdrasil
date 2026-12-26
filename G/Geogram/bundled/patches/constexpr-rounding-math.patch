@@ -1,0 +1,26 @@
+Use const instead of constexpr for inexact floating-point constants, which GCC <= 10 rejects under -frounding-math.
+
+diff -ru a/src/lib/geogram/mesh/mesh_CSG_utils.cpp b/src/lib/geogram/mesh/mesh_CSG_utils.cpp
+--- a/src/lib/geogram/mesh/mesh_CSG_utils.cpp	2026-12-23 00:18:35.372019225 +0100
++++ b/src/lib/geogram/mesh/mesh_CSG_utils.cpp	2026-12-23 00:18:35.374367330 +0100
+@@ -681,7 +681,7 @@
+     // From openscad/Geometry/Grid.h
+     static constexpr double GRID_FINE = 0.00000095367431640625;
+     // This one often misses so I redeclare it here
+-    static constexpr double M_DEG2RAD = M_PI / 180.0;
++    static const double M_DEG2RAD = M_PI / 180.0;
+ 
+     /*
+      https://mathworld.wolfram.com/Helix.html
+diff -ru a/src/lib/geogram/mesh/mesh_minkowski.cpp b/src/lib/geogram/mesh/mesh_minkowski.cpp
+--- a/src/lib/geogram/mesh/mesh_minkowski.cpp	2026-12-23 00:18:35.372048786 +0100
++++ b/src/lib/geogram/mesh/mesh_minkowski.cpp	2026-12-23 00:18:35.375802486 +0100
+@@ -522,7 +522,7 @@
+     void compute_minkowski_sum_3d(
+ 	Mesh& result, const Mesh& op1, const Mesh& op2
+     ) {
+-	constexpr double angle_tol = 0.01 * M_PI / 180.0;
++	const double angle_tol = 0.01 * M_PI / 180.0;
+ 	bool op1_is_convex = mesh_is_convex_3d(op1, angle_tol);
+ 	bool op2_is_convex = mesh_is_convex_3d(op2, angle_tol);
+ 

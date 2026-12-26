@@ -1,0 +1,30 @@
+Fix the bundled libf2c on musl: use the public off64_t instead of glibc-internal __off64_t,
+and use the glibc-only fpu_control.h only with glibc (musl gets the empty ieee0 fallback).
+
+diff -ru a/src/lib/third_party/numerics/LIBF2C/libf2c_uninit.c b/src/lib/third_party/numerics/LIBF2C/libf2c_uninit.c
+--- a/src/lib/third_party/numerics/LIBF2C/libf2c_uninit.c
++++ b/src/lib/third_party/numerics/LIBF2C/libf2c_uninit.c
+@@ -231,7 +231,7 @@
+ 	}
+ #endif /* mips */
+ 
+-#ifdef __linux__
++#if defined(__linux__) && defined(__GLIBC__)
+ #define IEEE0_done
+ 
+ #ifndef __aarch64__
+diff -ru a/src/lib/third_party/numerics/LIBF2C/sysdep1.h b/src/lib/third_party/numerics/LIBF2C/sysdep1.h
+--- a/src/lib/third_party/numerics/LIBF2C/sysdep1.h
++++ b/src/lib/third_party/numerics/LIBF2C/sysdep1.h
+@@ -10,11 +10,7 @@
+ 
+ #ifdef __linux__
+ #define USE_LARGEFILE
+-#ifdef __aarch64__
+ #define OFF_T off64_t
+-#else
+-#define OFF_T __off64_t
+-#endif
+ #endif
+ 
+ #ifdef _AIX43
