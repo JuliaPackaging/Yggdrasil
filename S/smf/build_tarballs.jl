@@ -4,11 +4,11 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "smf"
-version = v"0.3.4"
+version = v"0.3.5"
 
 sources = [
     GitSource("https://github.com/danlil240/smf-solver.git",
-              "8865e5df82da12fcc5dd242d727ecc2dec2cc6f9"; tag="v$(version)"),
+              "0d260e96ddc2cd8b14924c8cdb4659c49b2dbc74"; tag="v$(version)"),
 ]
 
 script = raw"""
