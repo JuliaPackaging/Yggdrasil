@@ -1,22 +1,22 @@
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
 const YGGDRASIL_DIR = "../.."
+include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "FUKA"
-version_string = "2.3"
-# The patch number is ours: 2.3.1 adds the patches fast-summation and thread-safe-export.
-version = v"2.3.1"
+version = v"2.4.4"
 
 sources = [
-    GitSource("https://bitbucket.org/fukaws/fuka.git", "f8ee3c7795911e1363358bf155c70f649c100fb5";
-              tag="v$(version_string)"),
+    GitSource("https://github.com/FUKA-ID/fuka.git", "c51809b6966eb2f92bef2a3bb93f253c0a9ed294";
+              tag="v$(version)"),
     DirectorySource("bundled"),
 ]
 
 script = raw"""
 cd ${WORKSPACE}/srcdir/fuka
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/shell_factor-not-constexpr.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/read-v2.3-bns.patch
 # Faster evaluation of solutions at points, and with several threads
 # (FUKA_EXPORT_THREADS); see the descriptions at the top of the patches.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/fast-summation.patch
@@ -46,6 +46,9 @@ install_license COPYING
 install_license ${prefix}/share/licenses/boost/LICENSE_1_0.txt
 install_license /usr/share/licenses/LGPL-3.0+
 """
+
+# std::filesystem needs macOS 10.15
+sources, script = require_macos_sdk("10.15", sources, script)
 
 augment_platform_block = """
     using Base.BinaryPlatforms
