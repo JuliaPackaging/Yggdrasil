@@ -3,7 +3,7 @@
 using BinaryBuilder, Pkg
 
 name = "JLCS"
-version = v"3.0.2"
+version = v"4.0.0"
 
 # libJLCS is the JLCS MLIR dialect of RepliBuild.jl: the library that lowers
 # and JITs the call thunks RepliBuild's Julia wrappers of C++ and Rust
@@ -11,7 +11,7 @@ version = v"3.0.2"
 # and tagged apart from the Julia package.
 sources = [
     GitSource("https://github.com/obsidianjulua/RepliBuild.jl.git",
-              "b2573898043a04f31f272fff77fab11b2139ca9b"; tag="jlcs-v$(version)"),
+              "aa081af278e817d9126c75e5b35c6f73cd9b7307"; tag="jlcs-v$(version)"),
 ]
 
 script = raw"""
