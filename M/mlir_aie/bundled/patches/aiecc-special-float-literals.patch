@@ -1,0 +1,302 @@
+From ce49abb1e543a6a43c363b822e9e61371e994894 Mon Sep 17 00:00:00 2001
+From: Erwei Wang <erweiw@xilinx.com>
+Date: Thu, 24 Dec 2026 00:13:36 +0000
+Subject: [PATCH] [aiecc] Peano compat: rewrite special float literals
+
+aiecc's LLVM prints an infinity or a NaN as `+inf` or `-qnan`, which
+Peano's `opt` cannot read, so a core with such a constant did not
+compile. Write them in hex, as before.
+
+mlir-aie 6cde7aebb (#4267, Erwei Wang), for v1.5.0.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4267 (merged after v1.5.0)
+
+ .../peano_special_float_names_kernel.ll       |  22 ++++
+ .../peano_compat_signed_special_floats.mlir   |  57 ++++++++
+ .../peano_compat_special_float_names.mlir     |  37 ++++++
+ tools/aiecc/IRTransforms.h                    | 123 +++++++++++++++++-
+ 4 files changed, 238 insertions(+), 1 deletion(-)
+ create mode 100644 test/aiecc/Inputs/peano_special_float_names_kernel.ll
+ create mode 100644 test/aiecc/peano_compat_signed_special_floats.mlir
+ create mode 100644 test/aiecc/peano_compat_special_float_names.mlir
+
+diff --git a/test/aiecc/Inputs/peano_special_float_names_kernel.ll b/test/aiecc/Inputs/peano_special_float_names_kernel.ll
+new file mode 100644
+index 000000000..7dbf09245
+--- /dev/null
++++ b/test/aiecc/Inputs/peano_special_float_names_kernel.ll
+@@ -0,0 +1,22 @@
++; Copyright (C) 2026 Advanced Micro Devices, Inc.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; A merge-mode kernel whose names and strings read like float types and special
++; float literals. Owned by peano_compat_special_float_names.mlir: aiecc's
++; LLVM reprints the 0x literals below as '+inf' and '-qnan', and the rewrite
++; back must leave '%half', '%-qnan' and the string as they are.
++
++target triple = "aie2p"
++
++@kernel_note = constant [11 x i8] c"float +qnan"
++
++define linkonce_odr void @names_kernel(ptr %buf) #0 {
++entry:
++  %half = load float, ptr %buf, align 4
++  %is_inf = fcmp oeq float %half, 0x7FF0000000000000
++  %-qnan = select i1 %is_inf, float 0xFFF8000000000000, float %half
++  store float %-qnan, ptr %buf, align 4
++  ret void
++}
++
++attributes #0 = { alwaysinline nounwind }
+diff --git a/test/aiecc/peano_compat_signed_special_floats.mlir b/test/aiecc/peano_compat_signed_special_floats.mlir
+new file mode 100644
+index 000000000..82ab8de9c
+--- /dev/null
++++ b/test/aiecc/peano_compat_signed_special_floats.mlir
+@@ -0,0 +1,57 @@
++//===- peano_compat_signed_special_floats.mlir -----------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// LLVM 23 prints a special float with its sign and kind ('+inf', '-qnan',
++// '+snan(0x1)'), also where an operand has no type of its own, as the second
++// operand of an fcmp. Peano's opt takes none of these: downgradeIRForPeano
++// must give each the hex form of its type, with no sign left in front.
++
++// REQUIRES: peano
++
++// RUN: aiecc --tmpdir %t %s
++// RUN: FileCheck %s --input-file %t/peano-compat_main_core_0_2.ll \
++// RUN:   --implicit-check-not="{{[+-](inf|qnan|snan|nan)}}"
++
++// CHECK: define void @core_0_2()
++// CHECK-DAG: fcmp oeq float %{{.*}}, 0x7FF0000000000000
++// CHECK-DAG: float 0xFFF8000000000000
++// CHECK-DAG: float 0x7FF0000020000000
++// CHECK-DAG: bfloat 0xR7F80
++// CHECK-DAG: half 0xHFE00
++
++module {
++  aie.device(npu2) {
++    %tile = aie.tile(0, 2)
++    %in = aie.buffer(%tile) {sym_name = "in"} : memref<4xf32>
++    %out = aie.buffer(%tile) {sym_name = "out"} : memref<4xi32>
++    %f32s = aie.buffer(%tile) {sym_name = "f32s"} : memref<2xf32>
++    %bf16s = aie.buffer(%tile) {sym_name = "bf16s"} : memref<1xbf16>
++    %f16s = aie.buffer(%tile) {sym_name = "f16s"} : memref<1xf16>
++
++    %core = aie.core(%tile) {
++      %c0 = arith.constant 0 : index
++      %c1 = arith.constant 1 : index
++      // +inf as an fcmp's second operand: printed with no type before it
++      %pinf = arith.constant 0x7F800000 : f32
++      %v = memref.load %in[%c0] : memref<4xf32>
++      %is_inf = arith.cmpf oeq, %v, %pinf : f32
++      %flag = arith.extui %is_inf : i1 to i32
++      memref.store %flag, %out[%c0] : memref<4xi32>
++      // -qnan and +snan(0x1), stored
++      %nqnan = arith.constant 0xFFC00000 : f32
++      %snan = arith.constant 0x7F800001 : f32
++      memref.store %nqnan, %f32s[%c0] : memref<2xf32>
++      memref.store %snan, %f32s[%c1] : memref<2xf32>
++      // +inf in bfloat and -qnan in half
++      %binf = arith.constant 0x7F80 : bf16
++      %hnan = arith.constant 0xFE00 : f16
++      memref.store %binf, %bf16s[%c0] : memref<1xbf16>
++      memref.store %hnan, %f16s[%c0] : memref<1xf16>
++      aie.end
++    }
++  }
++}
+diff --git a/test/aiecc/peano_compat_special_float_names.mlir b/test/aiecc/peano_compat_special_float_names.mlir
+new file mode 100644
+index 000000000..9984c7043
+--- /dev/null
++++ b/test/aiecc/peano_compat_special_float_names.mlir
+@@ -0,0 +1,37 @@
++//===- peano_compat_special_float_names.mlir -------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// The rewrite of LLVM 23's signed special float literals for Peano (see
++// peano_compat_signed_special_floats.mlir) must leave alone what only looks
++// like one or like a float type: a value named '%half' before a '+inf' (not a
++// half), a value named '%-qnan', and the string "float +qnan". A merged kernel
++// has such names; Peano's opt rejects the IR if any is rewritten.
++
++// REQUIRES: peano
++
++// RUN: rm -rf %t && mkdir -p %t
++// RUN: aiecc --tmpdir %t %s
++// RUN: FileCheck %s --input-file %t/peano-linked_main_core_0_2.ll
++
++// CHECK-DAG: c"float +qnan"
++// CHECK-DAG: fcmp oeq float %half, 0x7FF0000000000000
++// CHECK-DAG: %-qnan = select i1 %is_inf, float 0xFFF8000000000000, float %half
++// CHECK-DAG: store float %-qnan, ptr
++
++module {
++  aie.device(npu2) {
++    %tile = aie.tile(0, 2)
++    %buf = aie.buffer(%tile) {sym_name = "buf"} : memref<4xf32>
++
++    func.func private @names_kernel(memref<4xf32>) attributes {link_with = "Inputs/peano_special_float_names_kernel.ll", link_with_mode = "merge"}
++
++    %core = aie.core(%tile) {
++      func.call @names_kernel(%buf) : (memref<4xf32>) -> ()
++      aie.end
++    }
++  }
++}
+diff --git a/tools/aiecc/IRTransforms.h b/tools/aiecc/IRTransforms.h
+index e70568526..fda0ac70e 100644
+--- a/tools/aiecc/IRTransforms.h
++++ b/tools/aiecc/IRTransforms.h
+@@ -53,6 +53,7 @@
+ #include "llvm/ADT/StringMap.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/ADT/StringSet.h"
++#include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Bitcode/BitcodeReader.h"
+ #include "llvm/IR/InstIterator.h"
+ #include "llvm/IR/Instructions.h"
+@@ -887,10 +888,130 @@ inline std::string upgradeIRFromPeano(llvm::StringRef ir) {
+   return result;
+ }
+ 
++// LLVM 23 prints a special float literal with its sign and kind: '+inf',
++// '-qnan', '+snan(0x1)', '+nan(0x123)' (a quiet NaN with that payload).
++// Peano's opt reads none of these, only hex: a float or a double as the
++// double's bits, a half as 0xH and a bfloat as 0xR, each followed by its own
++// bits. The literal's type is the last float type keyword before it on its
++// line, as in 'store float +inf', 'fcmp oeq float %x, +inf',
++// '<2 x float> <float +inf, float -qnan>' and 'phi float [ -inf, %bb ]'; a
++// literal with none is left as it is. Strings, comments and names ('%half',
++// '%-qnan', '@"float +inf"') are copied as they are.
++inline std::string rewriteSpecialFloatLiterals(llvm::StringRef ir) {
++  auto isWordChar = [](char c) {
++    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.';
++  };
++  auto isNameChar = [&](char c) {
++    return isWordChar(c) || c == '-' || c == '$';
++  };
++  // The literal at the start of `text` (its sign included), its length, and
++  // the string LLVM's lexer hands APFloat::convertFromString for it.
++  auto lexLiteral = [&](llvm::StringRef text)
++      -> std::optional<std::pair<size_t, std::string>> {
++    llvm::StringRef sign = text.take_front(1);
++    llvm::StringRef rest = text.drop_front();
++    size_t len = 0;
++    while (len < rest.size() && isWordChar(rest[len]))
++      ++len;
++    llvm::StringRef label = rest.take_front(len);
++    if (label == "inf")
++      return std::make_pair(1 + len, (sign + label).str());
++    if (label == "qnan")
++      return std::make_pair(1 + len, (sign == "-" ? "-nan(0)" : "nan(0)"));
++    if ((label == "nan" || label == "snan") &&
++        rest.drop_front(len).starts_with("(0x")) {
++      size_t close = rest.find(')', len);
++      if (close == llvm::StringRef::npos)
++        return std::nullopt;
++      std::string lit = rest.take_front(close + 1).str();
++      return std::make_pair(2 + close, sign == "-" ? "-" + lit : lit);
++    }
++    return std::nullopt;
++  };
++  // `lit` of `type` in the hex LLVM printed every literal in before: a float
++  // widened to a double (a signaling NaN kept signaling), a half or bfloat as
++  // its own bits. "" if `type` is not a float type.
++  auto toHex = [](llvm::StringRef lit, llvm::StringRef type) -> std::string {
++    const llvm::fltSemantics *sem =
++        llvm::StringSwitch<const llvm::fltSemantics *>(type)
++            .Case("half", &llvm::APFloat::IEEEhalf())
++            .Case("bfloat", &llvm::APFloat::BFloat())
++            .Case("float", &llvm::APFloat::IEEEsingle())
++            .Case("double", &llvm::APFloat::IEEEdouble())
++            .Default(nullptr);
++    if (!sem)
++      return "";
++    llvm::APFloat value(*sem);
++    if (!value.convertFromString(lit, llvm::APFloat::rmNearestTiesToEven))
++      return "";
++    if (type == "half" || type == "bfloat")
++      return (type == "half" ? "0xH" : "0xR") +
++             llvm::utohexstr(value.bitcastToAPInt().getZExtValue(),
++                             /*LowerCase=*/false, /*Width=*/4);
++    if (type == "float") {
++      bool snan = value.isSignaling();
++      bool losesInfo;
++      value.convert(llvm::APFloat::IEEEdouble(),
++                    llvm::APFloat::rmNearestTiesToEven, &losesInfo);
++      if (snan) {
++        llvm::APInt payload = value.bitcastToAPInt();
++        value = llvm::APFloat::getSNaN(llvm::APFloat::IEEEdouble(),
++                                       value.isNegative(), &payload);
++      }
++    }
++    return "0x" + llvm::utohexstr(value.bitcastToAPInt().getZExtValue(),
++                                  /*LowerCase=*/false, /*Width=*/16);
++  };
++  std::string out;
++  out.reserve(ir.size());
++  llvm::StringRef type;
++  for (size_t i = 0; i < ir.size();) {
++    char c = ir[i];
++    size_t end = i + 1;
++    if (c == '"') {
++      // A string (LLVM escapes a quote in one as \22).
++      end = ir.find('"', end);
++      end = end == llvm::StringRef::npos ? ir.size() : end + 1;
++    } else if (c == ';') {
++      end = ir.find('\n', end);
++      end = end == llvm::StringRef::npos ? ir.size() : end;
++    } else if (c == '%' || c == '@' || c == '!' || c == '#' || c == '$') {
++      if (end < ir.size() && ir[end] == '"') {
++        end = ir.find('"', end + 1);
++        end = end == llvm::StringRef::npos ? ir.size() : end + 1;
++      } else {
++        while (end < ir.size() && isNameChar(ir[end]))
++          ++end;
++      }
++    } else if (isWordChar(c)) {
++      while (end < ir.size() && isWordChar(ir[end]))
++        ++end;
++      llvm::StringRef word = ir.slice(i, end);
++      if (word == "half" || word == "bfloat" || word == "float" ||
++          word == "double")
++        type = word;
++    } else if (c == '\n') {
++      type = "";
++    } else if (c == '+' || c == '-') {
++      if (auto lexed = lexLiteral(ir.substr(i))) {
++        std::string hex = toHex(lexed->second, type);
++        if (!hex.empty()) {
++          out += hex;
++          i += lexed->first;
++          continue;
++        }
++      }
++    }
++    out += ir.slice(i, end);
++    i = end;
++  }
++  return out;
++}
++
+ // Strip newer-LLVM features Peano's older opt/llc can't parse. aiecc's LLVM is
+ // 24; Peano's is 21, so the text handed between them needs the gap patched.
+ inline std::string downgradeIRForPeano(llvm::StringRef ir) {
+-  std::string result = ir.str();
++  std::string result = rewriteSpecialFloatLiterals(ir);
+   auto erasePattern = [&](llvm::StringRef pat, auto trail) {
+     for (size_t p = 0; (p = result.find(pat.str(), p)) != std::string::npos;) {
+       size_t end = p + pat.size();

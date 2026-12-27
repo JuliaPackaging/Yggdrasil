@@ -1,0 +1,273 @@
+From 5bba150388ec12decaabf8f4cc801cc5ed3a801b Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 27 Dec 2026 21:47:07 +0000
+Subject: [PATCH] [AIEVec] Keep an SRS before a UPS
+
+`UPSOp::fold` replaced `ups(srs(acc))` by `acc`. An `srs` to narrower
+integer lanes drops the high bits, or saturates, or rounds, so the fold
+gave wrong values: `extsi(trunci(x))` became `x`. No verified pair of the
+two is an identity, so remove the fold.
+
+`SRSOp::fold` also replaced `srs(ups(x, k), 0)` by `x` for a left shift
+`k`, and for an unsigned saturation, which clamps a negative `x`.
+
+Backport to v1.5.0 of mlir-aie 280408a94 (#4279), and of the two checks
+that #4234 added to `SRSOp::fold`, with the tests of both.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4279 (open), and the two checks in
+`SRSOp::fold` of https://github.com/Xilinx/mlir-aie/pull/4234 (merged after v1.5.0)
+
+ include/aie/Dialect/AIEVec/IR/AIEVecOps.td    |  1 -
+ lib/Dialect/AIEVec/IR/AIEVecOps.cpp           | 31 ++----
+ .../VectorToAIEVec/test-trunci-wraps.mlir     | 57 +++++++++++
+ test/dialect/AIEVec/fold-ops.mlir             | 98 ++++++++++++++++++-
+ 4 files changed, 159 insertions(+), 28 deletions(-)
+ create mode 100644 test/Conversion/VectorToAIEVec/test-trunci-wraps.mlir
+
+diff --git a/include/aie/Dialect/AIEVec/IR/AIEVecOps.td b/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
+index ab975f7f5..24daf7d4a 100644
+--- a/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
++++ b/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
+@@ -792,7 +792,6 @@ def AIEVec_UPSOp
+   let builders = [OpBuilder<
+       (ins "mlir::Value":$source, "int8_t":$shift),
+       [{build($_builder, $_state, source.getType(), source, shift);}]>];
+-  let hasFolder = 1;
+ }
+ 
+ def AIEVec_CastOp : AIEVec_Op<"cast", [Pure]>,
+diff --git a/lib/Dialect/AIEVec/IR/AIEVecOps.cpp b/lib/Dialect/AIEVec/IR/AIEVecOps.cpp
+index 9d336dca2..ea33b221c 100644
+--- a/lib/Dialect/AIEVec/IR/AIEVecOps.cpp
++++ b/lib/Dialect/AIEVec/IR/AIEVecOps.cpp
+@@ -256,6 +256,14 @@ OpFoldResult SRSOp::fold(FoldAdaptor adaptor) {
+   if (!intAttr || intAttr.getInt() != 0)
+     return nullptr;
+ 
++  // nor one whose ups shifted left
++  if (upsOp.getShift() != 0)
++    return nullptr;
++
++  // nor an unsigned saturation, which clamps a negative x
++  if (getSaturate() && getSign() == 0)
++    return nullptr;
++
+   if (upsOp.getSource().getType() != getResult().getType())
+     return nullptr;
+ 
+@@ -369,29 +377,6 @@ ParseResult SRSOp::parse(OpAsmParser &parser, OperationState &result) {
+ // UPSOp
+ //===----------------------------------------------------------------------===//
+ 
+-// UPS fold method. It will fold with a preceding SRS operation.
+-OpFoldResult UPSOp::fold(FoldAdaptor adaptor) {
+-  // TODO: Both UPS and SRS have an aditional parameter (shift) that's being
+-  // TODO: ignored here. Somebody should take a careful look at it.
+-  // TODO: In next llvm version: auto srsDefOp =
+-  // adaptor.getSource().getDefiningOp();
+-  auto *srcDefOp = getSource().getDefiningOp();
+-  if (!srcDefOp)
+-    return nullptr;
+-  auto srsOp = llvm::dyn_cast<SRSOp>(srcDefOp);
+-  if (!srsOp)
+-    return nullptr;
+-  // An SRS to a float narrower than the accumulator rounds; the value it
+-  // feeds back is not the accumulator it came from.
+-  Type srsElemTy = getElementTypeOrSelf(srsOp.getResult().getType());
+-  if (isa<FloatType>(srsElemTy) &&
+-      srsElemTy.getIntOrFloatBitWidth() <
+-          getElementTypeOrSelf(srsOp.getSource().getType())
+-              .getIntOrFloatBitWidth())
+-    return nullptr;
+-  return srsOp.getSource();
+-}
+-
+ // Print out UPS op.
+ void UPSOp::print(OpAsmPrinter &p) {
+   // Print the source vector
+diff --git a/test/Conversion/VectorToAIEVec/test-trunci-wraps.mlir b/test/Conversion/VectorToAIEVec/test-trunci-wraps.mlir
+new file mode 100644
+index 000000000..17bc9fc08
+--- /dev/null
++++ b/test/Conversion/VectorToAIEVec/test-trunci-wraps.mlir
+@@ -0,0 +1,57 @@
++//===- test-trunci-wraps.mlir ----------------------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2" | FileCheck %s
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2p" | FileCheck %s
++
++// An arith.trunci wraps its lanes, also when the next op widens them again.
++
++// CHECK-LABEL: func.func @trunci_extsi_i32_i16
++// CHECK-SAME: %[[V:.*]]: vector<16xi32>
++// CHECK: %[[ACC:.*]] = aievec.cast %[[V]] {isResAcc = true}
++// CHECK: %[[SRS:.*]] = aievec.srs %[[ACC]], %{{.*}} : vector<16xi32>, i32, vector<16xi16>
++// CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]] {shift = 0 : i8} : vector<16xi16>, vector<16xi32>
++// CHECK: %[[RES:.*]] = aievec.cast %[[UPS]] {isResAcc = false}
++// CHECK: return %[[RES]]
++func.func @trunci_extsi_i32_i16(%v: vector<16xi32>) -> vector<16xi32> {
++  %narrow = arith.trunci %v : vector<16xi32> to vector<16xi16>
++  %wide = arith.extsi %narrow : vector<16xi16> to vector<16xi32>
++  return %wide : vector<16xi32>
++}
++
++// CHECK-LABEL: func.func @trunci_extsi_i32_i8
++// CHECK: %[[SRS:.*]] = aievec.srs %{{.*}}, %{{.*}} : vector<32xi32>, i32, vector<32xi8>
++// CHECK: aievec.ups %[[SRS]] {shift = 0 : i8} : vector<32xi8>, vector<32xi32>
++func.func @trunci_extsi_i32_i8(%v: vector<32xi32>) -> vector<32xi32> {
++  %narrow = arith.trunci %v : vector<32xi32> to vector<32xi8>
++  %wide = arith.extsi %narrow : vector<32xi8> to vector<32xi32>
++  return %wide : vector<32xi32>
++}
++
++// The i16 lanes go through an i32 accumulator both ways.
++
++// CHECK-LABEL: func.func @trunci_extsi_i16_i8
++// CHECK: %[[SRS:.*]] = aievec.srs %{{.*}}, %{{.*}} : vector<32xi32>, i32, vector<32xi8>
++// CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]] {shift = 0 : i8} : vector<32xi8>, vector<32xi32>
++// CHECK: %[[RES:.*]] = aievec.srs %[[UPS]], %{{.*}} : vector<32xi32>, i32, vector<32xi16>
++// CHECK: return %[[RES]]
++func.func @trunci_extsi_i16_i8(%v: vector<32xi16>) -> vector<32xi16> {
++  %narrow = arith.trunci %v : vector<32xi16> to vector<32xi8>
++  %wide = arith.extsi %narrow : vector<32xi8> to vector<32xi16>
++  return %wide : vector<32xi16>
++}
++
++// The conversion to bf16 widens its i16 lanes with an ups of its own.
++
++// CHECK-LABEL: func.func @trunci_sitofp
++// CHECK: %[[SRS:.*]] = aievec.srs %{{.*}}, %{{.*}} : vector<16xi32>, i32, vector<16xi16>
++// CHECK: aievec.ups %[[SRS]] {shift = 0 : i8} : vector<16xi16>, vector<16xi32>
++func.func @trunci_sitofp(%v: vector<16xi32>) -> vector<16xbf16> {
++  %narrow = arith.trunci %v : vector<16xi32> to vector<16xi16>
++  %fp = arith.sitofp %narrow : vector<16xi16> to vector<16xbf16>
++  return %fp : vector<16xbf16>
++}
+diff --git a/test/dialect/AIEVec/fold-ops.mlir b/test/dialect/AIEVec/fold-ops.mlir
+index ee90735a4..8d6abd758 100644
+--- a/test/dialect/AIEVec/fold-ops.mlir
++++ b/test/dialect/AIEVec/fold-ops.mlir
+@@ -3,18 +3,37 @@
+ 
+ // RUN: aie-opt %s -canonicalize -split-input-file | FileCheck %s
+ 
+-// CHECK-LABEL: func.func @test_srs_ups_fold(
+-// CHECK-SAME: %[[INV:.*]]: vector<8xi80>
+-func.func @test_srs_ups_fold(%in : vector<8xi80>) -> vector<8xi80> {
++// An srs to narrower integer lanes drops the high bits, so the ups back does not
++// recover the accumulator.
++
++// CHECK-LABEL: func.func @test_srs_ups_i80_no_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<8xi80>
++func.func @test_srs_ups_i80_no_fold(%in : vector<8xi80>) -> vector<8xi80> {
+     %c0 = arith.constant 0 : i32
++    // CHECK: %[[SRS:.*]] = aievec.srs %[[IN]]
++    // CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]]
++    // CHECK: return %[[UPS]] : vector<8xi80>
+     %0 = aievec.srs %in, %c0 : vector<8xi80>, i32, vector<8xi32>
+     %1 = aievec.ups %0 {shift = 0 : i8} : vector<8xi32>, vector<8xi80>
+-    // CHECK: return %[[INV]] : vector<8xi80>
+     return %1 : vector<8xi80>
+ }
+ 
+ // -----
+ 
++// CHECK-LABEL: func.func @test_srs_ups_i32_no_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<16xi32>
++func.func @test_srs_ups_i32_no_fold(%in : vector<16xi32>) -> vector<16xi32> {
++    %c0 = arith.constant 0 : i32
++    // CHECK: %[[SRS:.*]] = aievec.srs %[[IN]]
++    // CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]]
++    // CHECK: return %[[UPS]] : vector<16xi32>
++    %0 = aievec.srs %in, %c0 : vector<16xi32>, i32, vector<16xi16>
++    %1 = aievec.ups %0 {shift = 0 : i8} : vector<16xi16>, vector<16xi32>
++    return %1 : vector<16xi32>
++}
++
++// -----
++
+ // CHECK-LABEL: func.func @test_ups_srs_fold(
+ // CHECK-SAME: %[[INV:.*]]: vector<16xi16>
+ func.func @test_ups_srs_fold(%in : vector<16xi16>) -> vector<16xi16> {
+@@ -60,3 +79,74 @@ func.func @test_srs_ups_bf16_no_fold(%in : vector<16xf32>) -> vector<16xf32> {
+     %1 = aievec.ups %0 {shift = 0 : i8} : vector<16xbf16>, vector<16xf32>
+     return %1 : vector<16xf32>
+ }
++
++// -----
++
++// An ups that shifts left is not undone by an srs that does not shift.
++// CHECK-LABEL: func.func @test_ups_shift_srs_no_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<32xi16>
++// CHECK: %[[UPS:.*]] = aievec.ups %[[IN]] {shift = 7 : i8}
++// CHECK: %[[SRS:.*]] = aievec.srs %[[UPS]]
++// CHECK: return %[[SRS]]
++func.func @test_ups_shift_srs_no_fold(%in : vector<32xi16>) -> vector<32xi16> {
++    %c0 = arith.constant 0 : i32
++    %0 = aievec.ups %in {shift = 7 : i8} : vector<32xi16>, vector<32xi32>
++    %1 = aievec.srs %0, %c0 : vector<32xi32>, i32, vector<32xi16>
++    return %1 : vector<32xi16>
++}
++
++// -----
++
++// An srs that shifts right is not undone by an ups that does not shift.
++// CHECK-LABEL: func.func @test_srs_shift_ups_no_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<16xi32>
++// CHECK: %[[SRS:.*]] = aievec.srs %[[IN]]
++// CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]]
++// CHECK: return %[[UPS]]
++func.func @test_srs_shift_ups_no_fold(%in : vector<16xi32>) -> vector<16xi32> {
++    %c3 = arith.constant 3 : i32
++    %0 = aievec.srs %in, %c3 : vector<16xi32>, i32, vector<16xi16>
++    %1 = aievec.ups %0 {shift = 0 : i8} : vector<16xi16>, vector<16xi32>
++    return %1 : vector<16xi32>
++}
++
++// -----
++
++// An unsigned saturating srs clamps a negative value: not folded.
++// CHECK-LABEL: func.func @test_ups_srs_unsigned_saturate_no_fold(
++// CHECK: %[[UPS:.*]] = aievec.ups
++// CHECK: %[[SRS:.*]] = aievec.srs %[[UPS]], %{{.*}} {saturate, sign = 0 : i32}
++// CHECK: return %[[SRS]]
++func.func @test_ups_srs_unsigned_saturate_no_fold(%in : vector<32xi16>) -> vector<32xi16> {
++    %c0 = arith.constant 0 : i32
++    %0 = aievec.ups %in {shift = 0 : i8} : vector<32xi16>, vector<32xi32>
++    %1 = aievec.srs %0, %c0 {saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi16>
++    return %1 : vector<32xi16>
++}
++
++// -----
++
++// A signed saturating srs leaves a value of its own type as it is: folded.
++// CHECK-LABEL: func.func @test_ups_srs_signed_saturate_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<32xi16>
++// CHECK-NEXT: return %[[IN]]
++func.func @test_ups_srs_signed_saturate_fold(%in : vector<32xi16>) -> vector<32xi16> {
++    %c0 = arith.constant 0 : i32
++    %0 = aievec.ups %in {shift = 0 : i8} : vector<32xi16>, vector<32xi32>
++    %1 = aievec.srs %0, %c0 {saturate} : vector<32xi32>, i32, vector<32xi16>
++    return %1 : vector<32xi16>
++}
++
++// -----
++
++// A saturating srs clamps the accumulator: an ups of it is not folded.
++// CHECK-LABEL: func.func @test_srs_saturate_ups_no_fold(
++// CHECK: %[[SRS:.*]] = aievec.srs %{{.*}} {saturate}
++// CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]]
++// CHECK: return %[[UPS]]
++func.func @test_srs_saturate_ups_no_fold(%in : vector<32xi32>) -> vector<32xi32> {
++    %c0 = arith.constant 0 : i32
++    %0 = aievec.srs %in, %c0 {saturate} : vector<32xi32>, i32, vector<32xi16>
++    %1 = aievec.ups %0 {shift = 0 : i8} : vector<32xi16>, vector<32xi32>
++    return %1 : vector<32xi32>
++}

@@ -1,0 +1,152 @@
+From 3149ecf332b2ada17c55aeee00980ec94ae7602a Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Sun, 27 Dec 2026 22:32:33 +0000
+Subject: [PATCH] [AIE] An SRS by 0 keeps the rounding mode of the core
+
+An integer `aievec.srs` made its core round with positive_inf, also the
+conversions of f32 to bf16 in it. One that shifts by 0 drops no bits, so
+it needs no rounding mode: leave the core at conv_even.
+
+The part of mlir-aie #4241 that is about this, for v1.5.0, with its
+tests. `main` has the scan of the core in `AIECoreRounding.h`.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: part of https://github.com/Xilinx/mlir-aie/pull/4241 (merged after v1.5.0)
+
+ .../AIE/Transforms/AIECoreToStandard.cpp      | 11 +++++---
+ .../srs_rounding_mode_aie2.mlir               |  6 ++---
+ .../srs_rounding_mode_aie2p.mlir              | 26 +++++++++++++++++--
+ 3 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp b/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
+index 8ae7cc075..fbe563d54 100644
+--- a/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
++++ b/lib/Dialect/AIE/Transforms/AIECoreToStandard.cpp
+@@ -25,6 +25,7 @@
+ #include "mlir/Dialect/Vector/IR/VectorOps.h"
+ #include "mlir/IR/Attributes.h"
+ #include "mlir/IR/IRMapping.h"
++#include "mlir/IR/Matchers.h"
+ #include "mlir/IR/PatternMatch.h"
+ #include "mlir/Pass/Pass.h"
+ #include "mlir/Tools/mlir-translate/MlirTranslateMain.h"
+@@ -784,6 +785,7 @@ struct AIECoreToStandardFunc : OpConversionPattern<CoreOp> {
+     // Skip for cores with only lock/stream ops to avoid breaking existing
+     // test SSA naming.
+     bool hasSRS = false;
++    // An integer SRS that rounds (shifts by more than 0).
+     bool hasIntegerSRS = false;
+     // Whether an SRS is only correct with saturation on (its `saturate`).
+     bool needsSaturation = false;
+@@ -807,10 +809,13 @@ struct AIECoreToStandardFunc : OpConversionPattern<CoreOp> {
+         // Check if this is an integer SRS (e.g., i32→i8) vs float SRS
+         // (e.g., f32→bf16). Integer SRS needs positive_inf rounding to
+         // match C++ kernel behavior; float SRS works better with floor.
++        // An integer SRS that shifts by 0 drops no bits and rounds nothing,
++        // so it leaves the choice to the core's other ops.
+         if (childOp->getNumResults() > 0) {
+           auto resultType = childOp->getResult(0).getType();
+           if (auto vecType = dyn_cast<VectorType>(resultType)) {
+-            if (vecType.getElementType().isInteger())
++            if (vecType.getElementType().isInteger() &&
++                !matchPattern(childOp->getOperand(1), m_Zero()))
+               hasIntegerSRS = true;
+           }
+         }
+@@ -892,8 +897,8 @@ struct AIECoreToStandardFunc : OpConversionPattern<CoreOp> {
+             //    matching ::aie::set_rounding(aie::rounding_mode::conv_even)
+             //    used in external C++ matmul kernels.
+             //  - positive_inf (9) for integer SRS (shift-round-saturate on
+-            //    integer data, e.g., i32→i8), unless the core has a bf16
+-            //    matmul.
++            //    integer data, e.g., i32→i8) that rounds, unless the core has
++            //    a bf16 matmul.
+             //  - conv_even (12) for float-only SRS (f32→bf16), matching the
+             //    round-to-nearest-even semantics of arith.truncf.
+             //  - the rounding an SRS asks for, when one does.
+diff --git a/test/lower-to-standard/srs_rounding_mode_aie2.mlir b/test/lower-to-standard/srs_rounding_mode_aie2.mlir
+index ddde16a36..4e9854a12 100644
+--- a/test/lower-to-standard/srs_rounding_mode_aie2.mlir
++++ b/test/lower-to-standard/srs_rounding_mode_aie2.mlir
+@@ -7,7 +7,7 @@
+ // Verify that AIECoreToStandard sets the rounding mode conditionally:
+ //  - conv_even (12) for cores with only float SRS (f32→bf16), as arith.truncf
+ //    rounds to nearest even
+-//  - positive_inf (9) for cores with integer SRS (i32→i8)
++//  - positive_inf (9) for cores with integer SRS (i32→i8) that rounds (shifts)
+ //  - conv_even (12) for cores with bf16 matmul
+ //  - conv_even (12) takes precedence when both bf16 matmul and integer SRS
+ //===----------------------------------------------------------------------===//
+@@ -62,9 +62,9 @@ module @test_srs_rounding {
+ 
+     // Core with integer SRS (i32 -> i8): should get positive_inf rounding
+     %core03 = aie.core(%t03) {
+-      %c0 = arith.constant 0 : i32
++      %c3 = arith.constant 3 : i32
+       %v = arith.constant dense<42> : vector<16xi32>
+-      %srs = aievec.srs %v, %c0 : vector<16xi32>, i32, vector<16xi8>
++      %srs = aievec.srs %v, %c3 : vector<16xi32>, i32, vector<16xi8>
+       aie.end
+     }
+ 
+diff --git a/test/lower-to-standard/srs_rounding_mode_aie2p.mlir b/test/lower-to-standard/srs_rounding_mode_aie2p.mlir
+index 11bee7ef8..6dcdf1390 100644
+--- a/test/lower-to-standard/srs_rounding_mode_aie2p.mlir
++++ b/test/lower-to-standard/srs_rounding_mode_aie2p.mlir
+@@ -11,6 +11,7 @@
+ // RUN: aie-opt --aie-standard-lowering="tilecol=0 tilerow=2" %s | FileCheck --check-prefix=CHECK-BF16-AIE2P %s
+ // RUN: aie-opt --aie-standard-lowering="tilecol=0 tilerow=3" %s | FileCheck --check-prefix=CHECK-FLOAT-AIE2P %s
+ // RUN: aie-opt --aie-standard-lowering="tilecol=0 tilerow=4" %s | FileCheck --check-prefix=CHECK-MIXED-AIE2P %s
++// RUN: aie-opt --aie-standard-lowering="tilecol=0 tilerow=5" %s | FileCheck --check-prefix=CHECK-WIDEN-AIE2P %s
+ 
+ // BF16 matmul_aie2p: crRnd index fixed for AIE2P (1 instead of 6).
+ // crSat keeps AIE2 index (9) to preserve existing saturation behavior.
+@@ -27,13 +28,21 @@
+ // CHECK-FLOAT-AIE2P:    %c12_i32 = arith.constant 12 : i32
+ // CHECK-FLOAT-AIE2P:    call @llvm.aie2p.set.ctrl.reg(%c1_i32_0, %c12_i32)
+ 
+-// Float and integer SRS on one core: positive_inf (9), as for integer SRS.
++// Float and integer SRS on one core: positive_inf (9), as for an integer SRS
++// that rounds (shifts).
+ // CHECK-MIXED-AIE2P:  func.func @core_0_4
+ // CHECK-MIXED-AIE2P:    call @llvm.aie2p.set.ctrl.reg(%c9_i32, %c1_i32)
+ // CHECK-MIXED-AIE2P:    %c1_i32_0 = arith.constant 1 : i32
+ // CHECK-MIXED-AIE2P:    %c9_i32_1 = arith.constant 9 : i32
+ // CHECK-MIXED-AIE2P:    call @llvm.aie2p.set.ctrl.reg(%c1_i32_0, %c9_i32_1)
+ 
++// Float SRS and an integer SRS by 0 (it rounds nothing): conv_even.
++// CHECK-WIDEN-AIE2P:  func.func @core_0_5
++// CHECK-WIDEN-AIE2P:    call @llvm.aie2p.set.ctrl.reg(%c9_i32, %c1_i32)
++// CHECK-WIDEN-AIE2P:    %c1_i32_0 = arith.constant 1 : i32
++// CHECK-WIDEN-AIE2P:    %c12_i32 = arith.constant 12 : i32
++// CHECK-WIDEN-AIE2P:    call @llvm.aie2p.set.ctrl.reg(%c1_i32_0, %c12_i32)
++
+ module @test_aie2p_rounding {
+   aie.device(npu2) {
+     %t02 = aie.tile(0, 2)
+@@ -63,10 +72,23 @@ module @test_aie2p_rounding {
+     // Float and integer SRS
+     %core04 = aie.core(%t04) {
+       %c0 = arith.constant 0 : i32
++      %c3 = arith.constant 3 : i32
+       %f = arith.constant dense<1.0> : vector<16xf32>
+       %fs = aievec.srs %f, %c0 : vector<16xf32>, i32, vector<16xbf16>
+       %i = arith.constant dense<42> : vector<16xi32>
+-      %is = aievec.srs %i, %c0 : vector<16xi32>, i32, vector<16xi8>
++      %is = aievec.srs %i, %c3 : vector<16xi32>, i32, vector<16xi8>
++      aie.end
++    }
++
++    %t05 = aie.tile(0, 5)
++
++    // Float SRS and an integer one by 0 (a widening's way back)
++    %core05 = aie.core(%t05) {
++      %c0 = arith.constant 0 : i32
++      %f = arith.constant dense<1.0> : vector<16xf32>
++      %fs = aievec.srs %f, %c0 : vector<16xf32>, i32, vector<16xbf16>
++      %i = arith.constant dense<42> : vector<32xi32>
++      %is = aievec.srs %i, %c0 : vector<32xi32>, i32, vector<32xi16>
+       aie.end
+     }
+   }

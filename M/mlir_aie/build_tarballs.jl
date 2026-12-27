@@ -98,6 +98,10 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aiecc-keep-align.patch
 # start that is not a multiple of 64 bytes, read wrong blocks; from an open upstream PR.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-bfp16-load-stream-fills.patch
 
+# aievec.ups of an aievec.srs became the value before the srs, so narrowing and
+# widening again gave the wide value; from an open upstream PR and a merged one.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-keep-srs-before-ups.patch
+
 CMAKE_FLAGS=()
 CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
 CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN})
