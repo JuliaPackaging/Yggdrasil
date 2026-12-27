@@ -12,7 +12,7 @@ operand set for `G_SEXT`. A loaded operand folds into the load as
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/llvm-aie/pull/1651
+Upstream: https://github.com/Xilinx/llvm-aie/pull/{{pr:aie2p-vector-extend-i8-i16}}
  llvm/lib/Target/AIE/AIELegalizerHelper.cpp    |  22 ++
  llvm/lib/Target/AIE/AIELegalizerHelper.h      |   3 +
  .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |  14 +-
