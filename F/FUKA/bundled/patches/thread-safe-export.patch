@@ -10,18 +10,19 @@ Reported as <https://github.com/FUKA-ID/fuka/issues/18>.
 
 --- a/include/exporter_utilities.hpp
 +++ b/include/exporter_utilities.hpp
-@@ -1,4 +1,10 @@
+@@ -1,5 +1,11 @@
  #pragma once
 +#include <algorithm>
 +#include <atomic>
 +#include <cstdlib>
 +#include <exception>
 +#include <mutex>
+ #include <optional>
 +#include <thread>
  #include <vector>
  #include "kadath.hpp"
  #include "point.hpp"
-@@ -10,6 +16,62 @@
+@@ -11,6 +17,62 @@
   */
  namespace export_utils {
  
@@ -86,7 +87,7 @@ Reported as <https://github.com/FUKA-ID/fuka/issues/18>.
  // clang-format off
 --- a/include/memory.hpp
 +++ b/include/memory.hpp
-@@ -94,7 +94,6 @@ class MemoryMapper {
+@@ -96,7 +96,6 @@ class MemoryMapper {
  
      using mem_map_t = std::vector<ptr_vec_t>;
      using mem_sizes_t = std::vector<size_t>;
@@ -94,7 +95,7 @@ Reported as <https://github.com/FUKA-ID/fuka/issues/18>.
  
      #else
  
-@@ -105,46 +104,60 @@ class MemoryMapper {
+@@ -107,46 +106,60 @@ class MemoryMapper {
      using ptr_t = std::unique_ptr<void,FreeDeleter>;
      using ptr_list_t = std::vector<ptr_t>;
  
@@ -183,7 +184,7 @@ Reported as <https://github.com/FUKA-ID/fuka/issues/18>.
        return raw_mem_ptr;
      }
  
-@@ -157,14 +170,7 @@ class MemoryMapper {
+@@ -159,14 +172,7 @@ class MemoryMapper {
        if(raw_mem_ptr == nullptr)
          return;
  
@@ -210,7 +211,7 @@ Reported as <https://github.com/FUKA-ID/fuka/issues/18>.
          std::vector<double> quant_vals(NUM_VQUANTS);
  
          // get number of dimensions and construct index
-@@ -190,7 +190,7 @@ std::array<std::vector<double>, NUM_VOUT> KadathExportBBH(
+@@ -187,7 +187,7 @@ std::array<std::vector<double>, NUM_VOUT> KadathExportBBH(
          out[KYY][i] = quant_vals[AYY] * psi4;
          out[KYZ][i] = quant_vals[AYZ] * psi4;
          out[KZZ][i] = quant_vals[AZZ] * psi4;
@@ -250,7 +251,7 @@ Reported as <https://github.com/FUKA-ID/fuka/issues/18>.
          std::vector<double> quant_vals(NUM_QUANTS);
  
          // get number of dimensions and construct index
-@@ -305,7 +305,7 @@ std::array<std::vector<double>, NUM_OUT> KadathExportBHNS(
+@@ -302,7 +302,7 @@ std::array<std::vector<double>, NUM_OUT> KadathExportBHNS(
          out[VELX][i] = quant_vals[UX];
          out[VELY][i] = quant_vals[UY];
          out[VELZ][i] = quant_vals[UZ];
@@ -270,7 +271,7 @@ Reported as <https://github.com/FUKA-ID/fuka/issues/18>.
          std::vector<double> quant_vals(NUM_QUANTS);
  
          // get number of dimensions and construct index
-@@ -252,7 +252,7 @@ std::array<std::vector<double>, NUM_OUT> KadathExportBNS(int const npoints,
+@@ -253,7 +253,7 @@ std::array<std::vector<double>, NUM_OUT> KadathExportBNS(int const npoints,
          out[VELX][i] = quant_vals[UX];
          out[VELY][i] = quant_vals[UY];
          out[VELZ][i] = quant_vals[UZ];

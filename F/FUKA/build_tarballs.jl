@@ -5,10 +5,10 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "mpi.jl"))
 
 name = "FUKA"
-version = v"2.4.4"
+version = v"3.0.0"
 
 sources = [
-    GitSource("https://github.com/FUKA-ID/fuka.git", "c51809b6966eb2f92bef2a3bb93f253c0a9ed294";
+    GitSource("https://github.com/FUKA-ID/fuka.git", "f8d334cd944748468a04b46fa55ba48c515ff1f4";
               tag="v$(version)"),
     DirectorySource("bundled"),
 ]
@@ -16,10 +16,8 @@ sources = [
 script = raw"""
 cd ${WORKSPACE}/srcdir/fuka
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/shell_factor-not-constexpr.patch
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/read-v2.3-bns.patch
-# Faster evaluation of solutions at points, and with several threads
-# (FUKA_EXPORT_THREADS); see the descriptions at the top of the patches.
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/fast-summation.patch
+# Evaluation of solutions with several threads (FUKA_EXPORT_THREADS); see the
+# description at the top of the patch.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/thread-safe-export.patch
 # Our CMakeLists.txt (see the comment at its top for why we don't use
 # upstream's build system) and C interface
@@ -80,6 +78,8 @@ dependencies = [
     Dependency("FFTW_jll"; compat="3.3.11"),
     # GSL changes its ABI in minor releases
     Dependency("GSL_jll"; compat="~2.8.1"),
+    # MUMPS changes its C struct in minor releases, e.g. in 5.7 and 5.9
+    Dependency("MUMPS_jll"; compat="~5.9.6"),
     Dependency("SCALAPACK32_jll"; compat="2.2.302"),
     Dependency("libblastrampoline_jll"; compat="5.4.0"),
     BuildDependency("boost_jll"),
