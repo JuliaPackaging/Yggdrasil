@@ -110,6 +110,10 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-srs-by-zero-rounding.patch
 # open upstream PR.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-aie2p-integer-multiplies.patch
 
+# Peano's opt cannot read the infinities and NaNs that aiecc wrote; merged upstream
+# after v1.5.0.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aiecc-special-float-literals.patch
+
 CMAKE_FLAGS=()
 CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
 CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN})

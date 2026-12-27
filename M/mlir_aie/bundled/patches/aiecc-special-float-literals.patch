@@ -1,4 +1,4 @@
-From ce49abb1e543a6a43c363b822e9e61371e994894 Mon Sep 17 00:00:00 2001
+From 63f1459c053553af45b982a7fba02c61aa56d370 Mon Sep 17 00:00:00 2001
 From: Erwei Wang <erweiw@xilinx.com>
 Date: Thu, 24 Dec 2026 00:13:36 +0000
 Subject: [PATCH] [aiecc] Peano compat: rewrite special float literals
