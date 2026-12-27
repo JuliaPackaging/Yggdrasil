@@ -1,0 +1,1282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 25 Dec 2026 03:26:32 +0000
+Subject: [PATCH] [AIE] Block the cycles after a short unscheduled successor
+
+The post-RA scheduler schedules some blocks before one of their successors,
+such as a loop's latch before the header. `initializeBotScoreBoard` then puts
+the instructions of the successor on the scoreboard, but left the cycles after
+its end free. If the successor is shorter than the pipeline, the instructions
+behind it can conflict with those at the end of the block. For example, a REL
+could start less than 4 cycles before an ACQ that follows a header of one
+cycle, although both need the same unit for 4 cycles.
+
+Block the cycles after the least number of cycles that the successor can take,
+as it is done already for a scheduled successor. 1c2f4c57d90c relies on the
+scoreboard doing this for every region it can't see past.
+
+That number comes from the static depths, which counted dependences that the
+DAG of the successor can drop. Leave these out: those between writes of a
+status register, and those between different elements of an accumulator matrix
+register. RelaxedAccumulatorAntiDeps and the static depths now share the check
+for the latter, `isFalseAccumulatorDep`.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1663
+
+ llvm/lib/Target/AIE/AIEBaseSubtarget.cpp           |  72 +--
+ llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.cpp   |  39 ++
+ llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.h     |  10 +
+ llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp    |  12 +
+ llvm/lib/Target/AIE/AIEMachineScheduler.cpp        |  11 +-
+ .../AIE/aie2/schedule/interblock/exit-latency.mir  |  13 +-
+ .../interblock/short-successor-status-reg.mir      |  89 +++
+ .../aie2ps/schedule/interblock/exit-latency.mir    |  13 +-
+ .../interblock/short-successor-acc-matrix.mir      | 102 ++++
+ llvm/test/CodeGen/AIE/schedule/short-successor.mir | 668 +++++++++++++++++++++
+ 10 files changed, 959 insertions(+), 70 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/schedule/interblock/short-successor-status-reg.mir
+ create mode 100644 llvm/test/CodeGen/AIE/aie4/schedule/interblock/short-successor-acc-matrix.mir
+ create mode 100644 llvm/test/CodeGen/AIE/schedule/short-successor.mir
+
+diff --git a/llvm/lib/Target/AIE/AIEBaseSubtarget.cpp b/llvm/lib/Target/AIE/AIEBaseSubtarget.cpp
+index f0647ad3dfd4..c355421965d3 100644
+--- a/llvm/lib/Target/AIE/AIEBaseSubtarget.cpp
++++ b/llvm/lib/Target/AIE/AIEBaseSubtarget.cpp
+@@ -65,11 +65,6 @@ static cl::opt<bool> EnableWAWStickyRegisters(
+     "aie-pipeliner-waw-sticky-registers", cl::Hidden, cl::init(true),
+     cl::desc("Apply sticky registers WAW dependency removal"));
+ 
+-static cl::opt<bool> EnableRelaxedAccMatrixDeps(
+-    "aie-relaxed-acc-matrix-deps", cl::Hidden, cl::init(true),
+-    cl::desc("Remove false dependencies on accumulator matrix registers "
+-             "when symbolic index analysis proves disjoint element access"));
+-
+ static cl::opt<bool> ForcePostPipeliner(
+     "aie-force-postpipeliner",
+     cl::desc(
+@@ -1037,11 +1032,9 @@ class RelaxedAccumulatorAntiDeps : public ScheduleDAGMutation {
+     const auto &IBS = Sched->getInterBlock();
+     const auto &IdxAnalysis = IBS.getIndexRegAnalysis();
+     const auto &ST = DAG->MF.getSubtarget<AIEBaseSubtarget>();
+-    const auto *const TRI = ST.getRegisterInfo();
+     const auto &TII = *ST.getInstrInfo();
+-    ArrayRef<MCPhysReg> IndexRegs = TII.getIndexRegisters();
+-    ArrayRef<MCPhysReg> AccRegs = TII.getAccumulatorMatrixRegisters();
+-    if (IndexRegs.empty() || AccRegs.empty())
++    if (TII.getIndexRegisters().empty() ||
++        TII.getAccumulatorMatrixRegisters().empty())
+       return;
+ 
+     // Pipelined DAG detection: post-pipeliner lays out two copies of the
+@@ -1051,65 +1044,31 @@ class RelaxedAccumulatorAntiDeps : public ScheduleDAGMutation {
+     const auto &BS = IBS.getBlockState(DAG->getBB());
+     const int NInstr = BS.getCurrentRegion().getFreeInstructions().size();
+     const int NumSUs = DAG->SUnits.size();
+-    const bool IsPipelined = NumSUs >= 2 * NInstr;
++    const bool IsPipelined = NInstr > 0 && NumSUs >= 2 * NInstr;
+     auto IterationDomain = IdxAnalysis.getIterationDomain(DAG->getBB());
+ 
+-    auto IterAndBase =
+-        [&](const SUnit *S) -> std::pair<int, const MachineInstr *> {
+-      if (!IsPipelined)
+-        return {0, S->getInstr()};
+-      // In a pipelined DAG, duplicated SUnits share the same MI.
+-      return {S->NodeNum / NInstr, S->getInstr()};
++    // In a pipelined DAG, duplicated SUnits share the same MI.
++    auto GetIter = [&](const SUnit &S) -> int {
++      return IsPipelined ? S.NodeNum / NInstr : 0;
+     };
+ 
+     for (SUnit &SU : DAG->SUnits) {
+       // Snapshot preds because removePred mutates SU.Preds.
+       SmallVector<SDep, 4> Preds(SU.Preds.begin(), SU.Preds.end());
+       for (const SDep &Dep : Preds) {
+-        SDep::Kind K = Dep.getKind();
+-        if (K != SDep::Anti && K != SDep::Output && K != SDep::Data)
+-          continue;
+-        Register Reg = Dep.getReg();
+-        if (!llvm::any_of(AccRegs, [&](MCPhysReg AR) {
+-              return TRI->regsOverlap(Reg, AR);
+-            }))
+-          continue;
+-
+         SUnit *PredSU = Dep.getSUnit();
+-        auto IdxRegsSU = AIE::findIndexRegs(IndexRegs, *SU.getInstr());
+-        auto IdxRegsPred = AIE::findIndexRegs(IndexRegs, *PredSU->getInstr());
+-        if (IdxRegsSU.empty() || IdxRegsPred.empty())
+-          continue;
+-
+-        // Conservatively require every (idx, idx) pair to be provably
+-        // disjoint before removing the edge. Instructions with multiple
+-        // eI operands (e.g. MMAC with two indices) must agree on all
+-        // pairings.
+-        auto [IterSU, BaseSU] = IterAndBase(&SU);
+-        auto [IterPred, BasePred] = IterAndBase(PredSU);
+-        // Copy into plain variables so the lambda capture is C++17-legal
+-        // (capturing structured bindings requires C++20).
+-        const int ISU = IterSU;
+-        const int IPred = IterPred;
+-        const MachineInstr *BSU = BaseSU;
+-        const MachineInstr *BPred = BasePred;
+-        auto AllDisjoint = [&]() {
+-          for (MCRegister A : IdxRegsSU)
+-            for (MCRegister B : IdxRegsPred)
+-              if (!IdxAnalysis.areAccessesDisjoint(BSU, A, ISU, BPred, B, IPred,
+-                                                   IterationDomain))
+-                return false;
+-          return true;
+-        };
+-        if (!AllDisjoint())
++        if (!IdxAnalysis.isFalseAccumulatorDep(Dep, *SU.getInstr(), GetIter(SU),
++                                               GetIter(*PredSU),
++                                               IterationDomain))
+           continue;
+ 
+         LLVM_DEBUG(dbgs() << "RelaxedAccumulatorAntiDeps: removing "
+-                          << (K == SDep::Anti     ? "anti"
+-                              : K == SDep::Output ? "output"
+-                                                  : "data")
++                          << (Dep.getKind() == SDep::Anti     ? "anti"
++                              : Dep.getKind() == SDep::Output ? "output"
++                                                              : "data")
+                           << " dep SU" << PredSU->NodeNum << " -> SU"
+-                          << SU.NodeNum << " on " << printReg(Reg, TRI)
++                          << SU.NodeNum << " on "
++                          << printReg(Dep.getReg(), ST.getRegisterInfo())
+                           << "\n");
+         SU.removePred(Dep);
+       }
+@@ -1129,8 +1088,7 @@ AIEBaseSubtarget::getPostRAMutationsImpl(const Triple &TT, AAResults *AA) {
+     Mutations.emplace_back(std::make_unique<MachineSchedWAWEdges>());
+     Mutations.emplace_back(std::make_unique<BiasDepth>());
+     Mutations.emplace_back(std::make_unique<ZOLOrderingEdges>());
+-    if (EnableRelaxedAccMatrixDeps)
+-      Mutations.emplace_back(std::make_unique<RelaxedAccumulatorAntiDeps>());
++    Mutations.emplace_back(std::make_unique<RelaxedAccumulatorAntiDeps>());
+     Mutations.emplace_back(std::make_unique<EmitFixedSUnits>());
+     Mutations.emplace_back(std::make_unique<RegionStartEdges>());
+     Mutations.emplace_back(std::make_unique<RegionEndEdges>());
+diff --git a/llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.cpp b/llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.cpp
+index 39df36e5cce7..e5efec0aa2b4 100644
+--- a/llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.cpp
++++ b/llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.cpp
+@@ -18,9 +18,11 @@
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineInstr.h"
+ #include "llvm/CodeGen/MachineOperand.h"
++#include "llvm/CodeGen/ScheduleDAG.h"
+ #include "llvm/CodeGen/TargetRegisterInfo.h"
+ #include "llvm/CodeGen/TargetSubtargetInfo.h"
+ #include "llvm/Support/Casting.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/WithColor.h"
+ 
+@@ -29,6 +31,11 @@
+ using namespace llvm;
+ using namespace llvm::AIE;
+ 
++static cl::opt<bool> EnableRelaxedAccMatrixDeps(
++    "aie-relaxed-acc-matrix-deps", cl::Hidden, cl::init(true),
++    cl::desc("Remove false dependencies on accumulator matrix registers "
++             "when symbolic index analysis proves disjoint element access"));
++
+ // Local alias matching IndexRegAnalysis::MIRegKey for use in the
+ // file-scope helpers below.
+ using MIRegKey = std::pair<const MachineInstr *, MCRegister>;
+@@ -835,3 +842,35 @@ bool IndexRegAnalysis::areAccessesDisjoint(
+     return false;
+   return areDisjoint(*VA, *VB, Domain);
+ }
++
++bool IndexRegAnalysis::isFalseAccumulatorDep(
++    const SDep &Dep, const MachineInstr &MI, int Iter, int PredIter,
++    std::optional<IndexIterationDomain> Domain) const {
++  // Targets without index registers don't run the analysis.
++  if (!EnableRelaxedAccMatrixDeps || !TII)
++    return false;
++
++  const SDep::Kind K = Dep.getKind();
++  if (K != SDep::Anti && K != SDep::Output && K != SDep::Data)
++    return false;
++  const auto *TRI = MI.getMF()->getSubtarget().getRegisterInfo();
++  if (llvm::none_of(TII->getAccumulatorMatrixRegisters(), [&](MCPhysReg AR) {
++        return TRI->regsOverlap(Dep.getReg(), AR);
++      }))
++    return false;
++
++  const MachineInstr &PredMI = *Dep.getSUnit()->getInstr();
++  const auto IdxRegs = findIndexRegs(TII->getIndexRegisters(), MI);
++  const auto PredIdxRegs = findIndexRegs(TII->getIndexRegisters(), PredMI);
++  if (IdxRegs.empty() || PredIdxRegs.empty())
++    return false;
++
++  // Conservatively require every (idx, idx) pair to be provably disjoint.
++  // Instructions with multiple eI operands (e.g. MMAC with two indices) must
++  // agree on all pairings.
++  return llvm::all_of(IdxRegs, [&](MCRegister A) {
++    return llvm::all_of(PredIdxRegs, [&](MCRegister B) {
++      return areAccessesDisjoint(&MI, A, Iter, &PredMI, B, PredIter, Domain);
++    });
++  });
++}
+diff --git a/llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.h b/llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.h
+index d6f52607b3e2..98ec556ecdef 100644
+--- a/llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.h
++++ b/llvm/lib/Target/AIE/AIEIndexRegisterAnalysis.h
+@@ -34,6 +34,7 @@ struct AIEBaseInstrInfo;
+ class MachineBasicBlock;
+ class MachineFunction;
+ class MachineInstr;
++class SDep;
+ class TargetRegisterInfo;
+ } // namespace llvm
+ 
+@@ -180,6 +181,15 @@ public:
+       const MachineInstr *MIB, MCRegister IdxRegB, int IterB,
+       std::optional<IndexIterationDomain> Domain = std::nullopt) const;
+ 
++  /// Return true if the dependence \p Dep of \p MI is on an accumulator matrix
++  /// register and every index register of \p MI provably selects another
++  /// element than every index register of the predecessor. \p Iter and
++  /// \p PredIter are the loop iterations of the two instructions. Always false
++  /// with -aie-relaxed-acc-matrix-deps=0.
++  bool isFalseAccumulatorDep(
++      const SDep &Dep, const MachineInstr &MI, int Iter = 0, int PredIter = 0,
++      std::optional<IndexIterationDomain> Domain = std::nullopt) const;
++
+ private:
+   /// Mutable because const queries (getIndexValue) may allocate new
+   /// expressions. This is safe because the context only grows and never
+diff --git a/llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp b/llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp
+index 3e47c51dbb8e..63148a583afa 100644
+--- a/llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp
++++ b/llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp
+@@ -1551,6 +1551,7 @@ void InterBlockScheduling::updatePerSuccEdges(MachineBasicBlock *BB,
+ }
+ 
+ void InterBlockScheduling::recordPostDepths(MachineBasicBlock *BB) {
++  const MachineRegisterInfo &MRI = BB->getParent()->getRegInfo();
+   DEBUG_BLOCKS(dbgs() << format("recordPostDepth Pred=%d\n", BB->getNumber()));
+   for (const auto &SEPtr : getBlockState(BB).getPerSuccEdges()) {
+     InterBlockEdges &SE = *SEPtr;
+@@ -1566,11 +1567,22 @@ void InterBlockScheduling::recordPostDepths(MachineBasicBlock *BB) {
+       // Compute a static lower-bound on each instruction's cycle position
+       // within the successor block, using the inter-block DDG latencies.
+       DEBUG_BLOCKS(dbgs() << " Unscheduled\n");
++      const auto IterationDomain = IdxRegAnalysis.getIterationDomain(SuccBB);
+       for (auto &SU : SE.SUnits) {
+         if (!SE.isPostBoundaryNode(&SU))
+           continue;
+         int Depth = 0;
+         for (auto &Dep : SU.Preds) {
++          // Leave out the dependences that the successor's own DAG can drop:
++          // those between writes of a status register (WAWEdges,
++          // WAWStickyRegistersEdges), and those between different elements of
++          // an accumulator matrix register (RelaxedAccumulatorAntiDeps).
++          if (Dep.getKind() == SDep::Output && MRI.isReserved(Dep.getReg()))
++            continue;
++          if (IdxRegAnalysis.isFalseAccumulatorDep(Dep, *SU.getInstr(),
++                                                   /*Iter=*/0, /*PredIter=*/0,
++                                                   IterationDomain))
++            continue;
+           SUnit *PredSU = Dep.getSUnit();
+           if (SE.isPostBoundaryNode(PredSU)) {
+             const int NewDepth =
+diff --git a/llvm/lib/Target/AIE/AIEMachineScheduler.cpp b/llvm/lib/Target/AIE/AIEMachineScheduler.cpp
+index cceca34f02a2..2b94a59924d2 100644
+--- a/llvm/lib/Target/AIE/AIEMachineScheduler.cpp
++++ b/llvm/lib/Target/AIE/AIEMachineScheduler.cpp
+@@ -364,7 +364,8 @@ void AIEPostRASchedStrategy::initializeBotScoreBoard() {
+ 
+   // Populate the scoreboard from each successor block individually.
+   // Scheduled successors have their top-region bundles replayed.
+-  // unscheduled successors use the static depth of the successor nodes.
++  // unscheduled successors use the static depth of the successor nodes, up to
++  // the least number of cycles that the successor can take.
+   // Empty and unknown successors are treated conservatively
+   // (FirstBlockedCycle = 0).
+   // The pipeline depth is the starting supremum: it is reduced as we see
+@@ -395,6 +396,9 @@ void AIEPostRASchedStrategy::initializeBotScoreBoard() {
+         // possibly occupy (i.e., from its static depth to FirstBlockedCycle-1).
+         // InsertInCycle handles MultiSlotPseudo alternatives internally.
+         DEBUG_BLOCKS(dbgs() << " Unscheduled Successor\n");
++        // The successor can end right after its longest dependence chain and
++        // the delay slots. The cycles after that are unknown.
++        int MinLength = 0;
+         for (SUnit &SU : SE) {
+           if (!SE.isPostBoundaryNode(&SU))
+             continue;
+@@ -402,10 +406,15 @@ void AIEPostRASchedStrategy::initializeBotScoreBoard() {
+           if (!MI)
+             continue;
+           const int StaticDepth = SE.getPostDepths().getDistanceOr(&SU, 0);
++          if (!MachineBundle::isNoHazardMetaInstruction(MI->getOpcode())) {
++            const int DelaySlots = TheTII->getNumDelaySlots(*MI);
++            MinLength = std::max(MinLength, StaticDepth + 1 + DelaySlots);
++          }
+           // Insert at every cycle from StaticDepth to FirstBlockedCycle-1.
+           for (int C = StaticDepth; C < FirstBlockedCycle; C++)
+             InsertInCycle(*MI, C);
+         }
++        FirstBlockedCycle = std::min(FirstBlockedCycle, MinLength);
+         continue;
+       }
+       DEBUG_BLOCKS(dbgs() << " Replay bundles\n");
+diff --git a/llvm/test/CodeGen/AIE/aie2/schedule/interblock/exit-latency.mir b/llvm/test/CodeGen/AIE/aie2/schedule/interblock/exit-latency.mir
+index 94211f616346..afbee393e15e 100644
+--- a/llvm/test/CodeGen/AIE/aie2/schedule/interblock/exit-latency.mir
++++ b/llvm/test/CodeGen/AIE/aie2/schedule/interblock/exit-latency.mir
+@@ -9,16 +9,17 @@
+ 
+ # Latency of the ExitSU edges of inter-block DAGs. Each function is a two-block
+ # loop. Post-order schedules the latch bb.2 before the header bb.1, so the
+-# scoreboard of the latch only reserves the header's instructions, and the
+-# ExitSU edge of the bb.2 -> bb.1 DAG decides how close the instruction at the
+-# end of the latch may get to the branch. The exit bb.3 starts with a delay
+-# chain, so the bb.2 -> bb.3 edge doesn't constrain it.
++# scoreboard of the latch reserves the header's instructions and every cycle
++# after the header. That and the ExitSU edge of the bb.2 -> bb.1 DAG decide how
++# close the instruction at the end of the latch may get to the branch. The exit
++# bb.3 starts with a delay chain, so the bb.2 -> bb.3 edge doesn't constrain it.
+ #
+ # In vmacLive the VMAC accumulates onto cm0, which is live around the loop. The
+ # VMAC writes cm0 in cycle 5, the length of its pipeline.
+ #
+ # In acqLatch the latch ends with an ACQ. It has no result and reads its
+-# operand in cycle 1, but its pipeline is 5 cycles long. In acqLatchAcqHeader
++# operand in cycle 1, but its pipeline is 5 cycles long. The header takes one
++# cycle, so 3 cycles have to follow the ACQ. In acqLatchAcqHeader
+ # the header starts with another ACQ, and both hold the semaphore interface in
+ # cycles 2 to 5, so the ACQ of the latch must leave it before the header
+ # takes it.
+@@ -128,10 +129,10 @@ body:             |
+   ; CHECK-NEXT:   renamable $r3 = GE renamable $r0, renamable $r2
+   ; CHECK-NEXT:   JNZ killed renamable $r3, %bb.1
+   ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   ACQ_mLockId_imm 0, $r1
+   ; CHECK-NEXT:   NOP
+   ; CHECK-NEXT:   NOP
+   ; CHECK-NEXT:   NOP
+-  ; CHECK-NEXT:   ACQ_mLockId_imm 0, $r1
+   ; CHECK-NEXT:   DelayedSchedBarrier
+   ; CHECK-NEXT: {{  $}}
+   ; CHECK-NEXT: bb.3:
+diff --git a/llvm/test/CodeGen/AIE/aie2p/schedule/interblock/short-successor-status-reg.mir b/llvm/test/CodeGen/AIE/aie2p/schedule/interblock/short-successor-status-reg.mir
+new file mode 100644
+index 000000000000..ce2966105de8
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/schedule/interblock/short-successor-status-reg.mir
+@@ -0,0 +1,89 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++# RUN: llc -mtriple=aie2p -run-pass=postmisched %s -o - \
++# RUN:   | FileCheck %s
++
++# The latch bb.3 is scheduled before the header bb.1, and the ACQ behind the
++# header has to start at least 4 cycles after the REL. In program order, the
++# second ADD depends on the first one because both write $srcarry. Nobody reads
++# it, so the scheduler drops that dependence, and the header takes two cycles,
++# not three. The latch has to end one cycle after the REL.
++
++---
++name:            status_chain_header
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: status_chain_header
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $r4 = ADD_add_r_ri killed $r4, 1, implicit-def $srcarry
++  ; CHECK-NEXT:   BUNDLE implicit-def $r2, implicit-def $srcarry, implicit-def $dj0, implicit killed $r2, implicit $r4 {
++  ; CHECK-NEXT:     $r2 = ADD_add_r_ri killed $r2, 1, implicit-def $srcarry
++  ; CHECK-NEXT:     $dj0 = MOV_alu_mv_mv_mv_scl $r4
++  ; CHECK-NEXT:   }
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   successors: %bb.3(0x80000000)
++  ; CHECK-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; CHECK-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   JNZ $r0, %bb.1
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   REL_mLockId_imm 50, $r1
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   DelayedSchedBarrier
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   RET implicit $lr
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   DelayedSchedBarrier
++  bb.0:
++    successors: %bb.1
++    liveins: $r0, $r1, $r2, $r4
++
++  bb.1:
++    successors: %bb.2
++    liveins: $r0, $r1, $r2, $r4
++    $r2 = ADD_add_r_ri $r2, 1, implicit-def $srcarry
++    $r4 = ADD_add_r_ri $r4, 1, implicit-def $srcarry
++    $dj0 = MOV_scalar_pseudo $r4
++
++  bb.2:
++    successors: %bb.3
++    liveins: $r0, $r1, $r2, $r4
++    ACQ_mLockId_imm 51, $r1
++
++  bb.3:
++    successors: %bb.1, %bb.4
++    liveins: $r0, $r1, $r2, $r4
++    REL_mLockId_imm 50, $r1
++    JNZ $r0, %bb.1
++    DelayedSchedBarrier
++
++  bb.4:
++    RET implicit $lr
++    DelayedSchedBarrier
++...
+diff --git a/llvm/test/CodeGen/AIE/aie2ps/schedule/interblock/exit-latency.mir b/llvm/test/CodeGen/AIE/aie2ps/schedule/interblock/exit-latency.mir
+index 96b1865b9c33..d83591275d3b 100644
+--- a/llvm/test/CodeGen/AIE/aie2ps/schedule/interblock/exit-latency.mir
++++ b/llvm/test/CodeGen/AIE/aie2ps/schedule/interblock/exit-latency.mir
+@@ -9,10 +9,10 @@
+ 
+ # Latency of the ExitSU edges of inter-block DAGs. Each function is a two-block
+ # loop. Post-order schedules the latch bb.2 before the header bb.1, so the
+-# scoreboard of the latch only reserves the header's instructions, and the
+-# ExitSU edge of the bb.2 -> bb.1 DAG decides how close the instruction at the
+-# end of the latch may get to the branch. The exit bb.3 starts with a delay
+-# chain, so the bb.2 -> bb.3 edge doesn't constrain it.
++# scoreboard of the latch reserves the header's instructions and every cycle
++# after the header. That and the ExitSU edge of the bb.2 -> bb.1 DAG decide how
++# close the instruction at the end of the latch may get to the branch. The exit
++# bb.3 starts with a delay chain, so the bb.2 -> bb.3 edge doesn't constrain it.
+ #
+ # In vmacIntLive and vmacBf16Live the VMAC accumulates onto dm0, which is live
+ # around the loop. The integer VMAC writes dm0 in cycle 6 and has 6 stages. The
+@@ -20,7 +20,8 @@
+ # the length of its pipeline.
+ #
+ # In acqLatch the latch ends with an ACQ. It has no result and reads its
+-# operand in cycle 1, but its pipeline is 4 cycles long.
++# operand in cycle 1, but its pipeline is 4 cycles long. The header takes one
++# cycle, so 2 cycles have to follow the ACQ.
+ 
+ ---
+ name:            vmacIntLive
+@@ -227,9 +228,9 @@ body:             |
+   ; CHECK-NEXT:   JNZ $r0, %bb.1
+   ; CHECK-NEXT:   NOP
+   ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   ACQ_mLockId_imm 0, $r1
+   ; CHECK-NEXT:   NOP
+   ; CHECK-NEXT:   NOP
+-  ; CHECK-NEXT:   ACQ_mLockId_imm 0, $r1
+   ; CHECK-NEXT:   DelayedSchedBarrier
+   ; CHECK-NEXT: {{  $}}
+   ; CHECK-NEXT: bb.3:
+diff --git a/llvm/test/CodeGen/AIE/aie4/schedule/interblock/short-successor-acc-matrix.mir b/llvm/test/CodeGen/AIE/aie4/schedule/interblock/short-successor-acc-matrix.mir
+new file mode 100644
+index 000000000000..46cc381c629e
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie4/schedule/interblock/short-successor-acc-matrix.mir
+@@ -0,0 +1,102 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++# RUN: llc -mtriple=aie4 -run-pass=postmisched %s -o - \
++# RUN:   | FileCheck %s
++
++# The latch bb.3 is scheduled before the header bb.1, and the ACQ behind the
++# header has to start at least 4 cycles after the REL. In program order, the
++# VCONV depends on the MMAC because both use $dma. They access different
++# elements, so the scheduler drops that dependence, and the header takes one
++# cycle. The REL has to leave the last delay slots free. The distance is 5 then,
++# as the lock instructions use the unit from their second cycle on.
++
++---
++name:            acc_matrix_header
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: acc_matrix_header
++  ; CHECK: bb.0.entry:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT:   liveins: $y2, $r8, $p0, $r0, $r1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $idx0 = MOV_alu_mv_mv_mv_idx_cg 0
++  ; CHECK-NEXT:   $idx1 = MOV_alu_mv_mv_mv_idx_cg 4
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT:   liveins: $idx0, $idx1, $y2, $r8, $p0, $r0, $r1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   BUNDLE implicit-def $y3, implicit-def $srf2fflags, implicit-def $dma, implicit $idx1, implicit killed $dma, implicit $crf2fmask, implicit $crfpconvsat, implicit $crrnd, implicit $idx0, implicit $y2, implicit $r8, implicit $zb, implicit $zqb {
++  ; CHECK-NEXT:     $y3 = VCONV_bf16_fp32_mv_y_srs_bf16_idx_mDM_idx_mI_idx_raw_ID $idx1, killed $dma, implicit-def $srf2fflags, implicit $crf2fmask, implicit $crfpconvsat, implicit $crrnd
++  ; CHECK-NEXT:     $dma = MMAC_i_mmac_i_Y_QZ_idx_idx_mDM_idx_mI_idx_raw_E3 $idx0, $idx0, $y2, $r8, undef $dma, undef $dma, implicit $zb, implicit $zqb
++  ; CHECK-NEXT:   }
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   successors: %bb.3(0x80000000)
++  ; CHECK-NEXT:   liveins: $idx0, $idx1, $y2, $r8, $p0, $r0, $r1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; CHECK-NEXT:   $r1 = ADD_add_r_ri killed $r1, 1, implicit-def dead $srcarry
++  ; CHECK-NEXT:   $r1 = ADD_add_r_ri killed $r1, 1, implicit-def dead $srcarry
++  ; CHECK-NEXT:   $r1 = ADD_add_r_ri killed $r1, 1, implicit-def dead $srcarry
++  ; CHECK-NEXT:   $r1 = ADD_add_r_ri killed $r1, 1, implicit-def dead $srcarry
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; CHECK-NEXT:   liveins: $idx0, $idx1, $y2, $r8, $p0, $r0, $r1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   JNZ_lng_jumpc_imm $r0, %bb.1
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   REL_mLockId_imm 50, $r1
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   DelayedSchedBarrier
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   RET implicit $lr
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   DelayedSchedBarrier
++  bb.0.entry:
++    successors: %bb.1
++    liveins: $y2, $r8, $p0, $r0, $r1
++    $idx0 = MOV_alu_mv_mv_mv_idx_cg 0
++    $idx1 = MOV_alu_mv_mv_mv_idx_cg 4
++
++  bb.1:
++    successors: %bb.2
++    liveins: $idx0, $idx1, $y2, $r8, $p0, $r0, $r1
++    $dma = MMAC_i_mmac_i_Y_QZ_idx_idx_mDM_idx_mI_idx_raw_E3 $idx0, $idx0, $y2, $r8, undef $dma, undef $dma, implicit $zb, implicit $zqb
++    $y3 = VCONV_bf16_fp32_mv_y_srs_bf16_idx_mDM_idx_mI_idx_raw_ID $idx1, $dma, implicit-def $srf2fflags, implicit $crf2fmask, implicit $crfpconvsat, implicit $crrnd
++
++  bb.2:
++    successors: %bb.3
++    liveins: $idx0, $idx1, $y2, $r8, $p0, $r0, $r1
++    ACQ_mLockId_imm 51, $r1
++    $r1 = ADD_add_r_ri $r1, 1, implicit-def dead $srcarry
++    $r1 = ADD_add_r_ri $r1, 1, implicit-def dead $srcarry
++    $r1 = ADD_add_r_ri $r1, 1, implicit-def dead $srcarry
++    $r1 = ADD_add_r_ri $r1, 1, implicit-def dead $srcarry
++
++  bb.3:
++    successors: %bb.1, %bb.4
++    liveins: $idx0, $idx1, $y2, $r8, $p0, $r0, $r1
++    REL_mLockId_imm 50, $r1
++    JNZ_lng_jumpc_imm $r0, %bb.1
++    DelayedSchedBarrier
++
++  bb.4:
++    RET implicit $lr
++    DelayedSchedBarrier
++...
+diff --git a/llvm/test/CodeGen/AIE/schedule/short-successor.mir b/llvm/test/CodeGen/AIE/schedule/short-successor.mir
+new file mode 100644
+index 000000000000..3f0d3e55258f
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/schedule/short-successor.mir
+@@ -0,0 +1,668 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++# RUN: llc -mtriple=aie2 -run-pass=postmisched %s -o - \
++# RUN:   | FileCheck --check-prefix=AIE2 %s
++# RUN: llc -mtriple=aie2p -run-pass=postmisched %s -o - \
++# RUN:   | FileCheck --check-prefix=AIE2P %s
++# RUN: llc -mtriple=aie2ps -run-pass=postmisched %s -o - \
++# RUN:   | FileCheck --check-prefix=AIE2PS %s
++
++# A lock instruction holds its unit for 4 cycles, so another one can start 4
++# cycles after it at the earliest. In each loop, the latch bb.3 with the REL is
++# scheduled before the header bb.1. The ACQ is in bb.2, behind the header, where
++# the latch can't see it. So the cycles after the header have to count as taken,
++# and the shorter the header is, the earlier the REL has to start.
++#
++# On AIE2, the lock instructions use the unit from their second cycle on. With
++# the first cycle after the header taken, the distance there is 5 cycles.
++
++---
++# The header has no instructions.
++name:            empty_header
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  ; AIE2-LABEL: name: empty_header
++  ; AIE2: bb.0:
++  ; AIE2-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.1:
++  ; AIE2-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.2:
++  ; AIE2-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.3:
++  ; AIE2-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   JNZ $r0, %bb.1
++  ; AIE2-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.4:
++  ; AIE2-NEXT:   RET implicit $lr
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ;
++  ; AIE2P-LABEL: name: empty_header
++  ; AIE2P: bb.0:
++  ; AIE2P-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.1:
++  ; AIE2P-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.2:
++  ; AIE2P-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.3:
++  ; AIE2P-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   JNZ $r0, %bb.1
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.4:
++  ; AIE2P-NEXT:   RET implicit $lr
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ;
++  ; AIE2PS-LABEL: name: empty_header
++  ; AIE2PS: bb.0:
++  ; AIE2PS-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.1:
++  ; AIE2PS-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.2:
++  ; AIE2PS-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.3:
++  ; AIE2PS-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   JNZ $r0, %bb.1
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.4:
++  ; AIE2PS-NEXT:   RET implicit $lr
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  bb.0:
++    successors: %bb.1
++    liveins: $r0, $r1, $r2, $r4
++
++  bb.1:
++    successors: %bb.2
++    liveins: $r0, $r1, $r2, $r4
++
++  bb.2:
++    successors: %bb.3
++    liveins: $r0, $r1, $r2, $r4
++    ACQ_mLockId_imm 51, $r1
++
++  bb.3:
++    successors: %bb.1, %bb.4
++    liveins: $r0, $r1, $r2, $r4
++    REL_mLockId_imm 50, $r1
++    JNZ $r0, %bb.1
++    DelayedSchedBarrier
++
++  bb.4:
++    RET implicit $lr
++    DelayedSchedBarrier
++...
++---
++# The header takes one cycle.
++name:            one_cycle_header
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  ; AIE2-LABEL: name: one_cycle_header
++  ; AIE2: bb.0:
++  ; AIE2-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.1:
++  ; AIE2-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.2:
++  ; AIE2-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.3:
++  ; AIE2-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   JNZ $r0, %bb.1
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.4:
++  ; AIE2-NEXT:   RET implicit $lr
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ;
++  ; AIE2P-LABEL: name: one_cycle_header
++  ; AIE2P: bb.0:
++  ; AIE2P-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.1:
++  ; AIE2P-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.2:
++  ; AIE2P-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.3:
++  ; AIE2P-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   JNZ $r0, %bb.1
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.4:
++  ; AIE2P-NEXT:   RET implicit $lr
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ;
++  ; AIE2PS-LABEL: name: one_cycle_header
++  ; AIE2PS: bb.0:
++  ; AIE2PS-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.1:
++  ; AIE2PS-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.2:
++  ; AIE2PS-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.3:
++  ; AIE2PS-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   JNZ $r0, %bb.1
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.4:
++  ; AIE2PS-NEXT:   RET implicit $lr
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  bb.0:
++    successors: %bb.1
++    liveins: $r0, $r1, $r2, $r4
++
++  bb.1:
++    successors: %bb.2
++    liveins: $r0, $r1, $r2, $r4
++    $r2 = ADD_add_r_ri $r2, 1, implicit-def dead $srcarry
++
++  bb.2:
++    successors: %bb.3
++    liveins: $r0, $r1, $r2, $r4
++    ACQ_mLockId_imm 51, $r1
++
++  bb.3:
++    successors: %bb.1, %bb.4
++    liveins: $r0, $r1, $r2, $r4
++    REL_mLockId_imm 50, $r1
++    JNZ $r0, %bb.1
++    DelayedSchedBarrier
++
++  bb.4:
++    RET implicit $lr
++    DelayedSchedBarrier
++...
++---
++# The header takes three cycles. On AIE2P and AIE2PS, this is just enough for
++# the REL to stay in the last delay slot.
++name:            three_cycle_header
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  ; AIE2-LABEL: name: three_cycle_header
++  ; AIE2: bb.0:
++  ; AIE2-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.1:
++  ; AIE2-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.2:
++  ; AIE2-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.3:
++  ; AIE2-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   JNZ $r0, %bb.1
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.4:
++  ; AIE2-NEXT:   RET implicit $lr
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ;
++  ; AIE2P-LABEL: name: three_cycle_header
++  ; AIE2P: bb.0:
++  ; AIE2P-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.1:
++  ; AIE2P-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2P-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2P-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.2:
++  ; AIE2P-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.3:
++  ; AIE2P-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   JNZ $r0, %bb.1
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.4:
++  ; AIE2P-NEXT:   RET implicit $lr
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ;
++  ; AIE2PS-LABEL: name: three_cycle_header
++  ; AIE2PS: bb.0:
++  ; AIE2PS-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.1:
++  ; AIE2PS-NEXT:   successors: %bb.2(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2PS-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2PS-NEXT:   $r2 = ADD_add_r_ri killed $r2, 1, implicit-def dead $srcarry
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.2:
++  ; AIE2PS-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.3:
++  ; AIE2PS-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   JNZ $r0, %bb.1
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.4:
++  ; AIE2PS-NEXT:   RET implicit $lr
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  bb.0:
++    successors: %bb.1
++    liveins: $r0, $r1, $r2, $r4
++
++  bb.1:
++    successors: %bb.2
++    liveins: $r0, $r1, $r2, $r4
++    $r2 = ADD_add_r_ri $r2, 1, implicit-def dead $srcarry
++    $r2 = ADD_add_r_ri $r2, 1, implicit-def dead $srcarry
++    $r2 = ADD_add_r_ri $r2, 1, implicit-def dead $srcarry
++
++  bb.2:
++    successors: %bb.3
++    liveins: $r0, $r1, $r2, $r4
++    ACQ_mLockId_imm 51, $r1
++
++  bb.3:
++    successors: %bb.1, %bb.4
++    liveins: $r0, $r1, $r2, $r4
++    REL_mLockId_imm 50, $r1
++    JNZ $r0, %bb.1
++    DelayedSchedBarrier
++
++  bb.4:
++    RET implicit $lr
++    DelayedSchedBarrier
++...
++---
++# The delay slots of its branch make the header long enough.
++name:            branch_in_header
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  ; AIE2-LABEL: name: branch_in_header
++  ; AIE2: bb.0:
++  ; AIE2-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.1:
++  ; AIE2-NEXT:   successors: %bb.2(0x40000000), %bb.4(0x40000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   JNZ $r4, %bb.4
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.2:
++  ; AIE2-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.3:
++  ; AIE2-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT:   JNZ $r0, %bb.1
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ; AIE2-NEXT: {{  $}}
++  ; AIE2-NEXT: bb.4:
++  ; AIE2-NEXT:   RET implicit $lr
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   NOP
++  ; AIE2-NEXT:   DelayedSchedBarrier
++  ;
++  ; AIE2P-LABEL: name: branch_in_header
++  ; AIE2P: bb.0:
++  ; AIE2P-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.1:
++  ; AIE2P-NEXT:   successors: %bb.2(0x40000000), %bb.4(0x40000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   JNZ $r4, %bb.4
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.2:
++  ; AIE2P-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.3:
++  ; AIE2P-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2P-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT:   JNZ $r0, %bb.1
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ; AIE2P-NEXT: {{  $}}
++  ; AIE2P-NEXT: bb.4:
++  ; AIE2P-NEXT:   RET implicit $lr
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   NOP
++  ; AIE2P-NEXT:   DelayedSchedBarrier
++  ;
++  ; AIE2PS-LABEL: name: branch_in_header
++  ; AIE2PS: bb.0:
++  ; AIE2PS-NEXT:   successors: %bb.1(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.1:
++  ; AIE2PS-NEXT:   successors: %bb.2(0x40000000), %bb.4(0x40000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   JNZ $r4, %bb.4
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.2:
++  ; AIE2PS-NEXT:   successors: %bb.3(0x80000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.3:
++  ; AIE2PS-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; AIE2PS-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT:   JNZ $r0, %bb.1
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   REL_mLockId_imm 50, $r1
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  ; AIE2PS-NEXT: {{  $}}
++  ; AIE2PS-NEXT: bb.4:
++  ; AIE2PS-NEXT:   RET implicit $lr
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   NOP
++  ; AIE2PS-NEXT:   DelayedSchedBarrier
++  ; CHECK-LABEL: name: branch_in_header
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.2(0x40000000), %bb.4(0x40000000)
++  ; CHECK-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   JNZ $r4, %bb.4
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   DelayedSchedBarrier
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   successors: %bb.3(0x80000000)
++  ; CHECK-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   ACQ_mLockId_imm 51, $r1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
++  ; CHECK-NEXT:   liveins: $r0, $r1, $r2, $r4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   JNZ $r0, %bb.1
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   REL_mLockId_imm 50, $r1
++  ; CHECK-NEXT:   DelayedSchedBarrier
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   RET implicit $lr
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   DelayedSchedBarrier
++  bb.0:
++    successors: %bb.1
++    liveins: $r0, $r1, $r2, $r4
++
++  bb.1:
++    successors: %bb.2, %bb.4
++    liveins: $r0, $r1, $r2, $r4
++    JNZ $r4, %bb.4
++    DelayedSchedBarrier
++
++  bb.2:
++    successors: %bb.3
++    liveins: $r0, $r1, $r2, $r4
++    ACQ_mLockId_imm 51, $r1
++
++  bb.3:
++    successors: %bb.1, %bb.4
++    liveins: $r0, $r1, $r2, $r4
++    REL_mLockId_imm 50, $r1
++    JNZ $r0, %bb.1
++    DelayedSchedBarrier
++
++  bb.4:
++    RET implicit $lr
++    DelayedSchedBarrier
++...

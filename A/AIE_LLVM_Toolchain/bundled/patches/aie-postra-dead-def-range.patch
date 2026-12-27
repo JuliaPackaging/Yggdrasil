@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Sun, 27 Dec 2026 23:07:42 +0000
+Subject: [PATCH] [AIE] Give dead defs a live range of their own
+
+The register allocation of the post-pipeliner aborted with "Dead defs should
+have no uses" on a loop like this one, where the read of `$x4` reaches back to
+the dead def, because only the low half is written in between:
+
+  dead $x4, $r16 = VMIN_GE_32 ...  ; only the mask is used
+  $wl4 = VLD ...                   ; the high half stays undefined
+  $x6 = VSEL_32 killed $x4, ...
+
+`RegLiveRangeTracker` put the dead def and the read into one live range. After
+the change to virtual registers, a dead def then had a use.
+
+A read never observes a dead def, so end the liveness of the lanes that an
+instruction defines dead before its defs are added to live ranges.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1670
+
+ llvm/lib/Target/AIE/AIERegDefUseTracker.cpp        | 28 ++++++++++
+ .../regalloc/regdefuse-tracker-dead-def.mir        | 60 ++++++++++++++++++++++
+ 2 files changed, 88 insertions(+)
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/schedule/postpipeliner/regalloc/regdefuse-tracker-dead-def.mir
+
+diff --git a/llvm/lib/Target/AIE/AIERegDefUseTracker.cpp b/llvm/lib/Target/AIE/AIERegDefUseTracker.cpp
+index c5bbf2ed85eb..f544f760df07 100644
+--- a/llvm/lib/Target/AIE/AIERegDefUseTracker.cpp
++++ b/llvm/lib/Target/AIE/AIERegDefUseTracker.cpp
+@@ -1170,6 +1170,34 @@ bool RegLiveRangeTracker::areLanesDefinedBefore(
+ 
+ void RegLiveRangeTracker::processDefsInInstruction(MachineInstr &MI,
+                                                    LivenessScanState &State) {
++  // A later read of lanes that MI defines dead observes an undefined value.
++  // The dead def must not join the live range of that read.
++  for (const MachineOperand &MO : MI.all_defs()) {
++    if (!MO.getReg().isPhysical() || !MO.isDead() ||
++        llvm::any_of(MI.all_defs(), [&](const MachineOperand &Other) {
++          return !Other.isDead() &&
++                 TRI->regsOverlap(Other.getReg(), MO.getReg());
++        }))
++      continue;
++    const MCRegister Reg = MO.getReg().asMCReg();
++    SmallVector<MCRegister, 4> KilledRegs;
++    for (auto &[LiveReg, Info] : State.LiveRegs) {
++      // A register that is live out of the block stays reserved.
++      if (Info.first == RegLiveRange::NoLiveRange)
++        continue;
++      if (TRI->isSubRegisterEq(Reg, LiveReg))
++        Info.second = LaneBitmask::getNone();
++      else if (const unsigned SubRegIdx = getSubRegIndex(Reg, LiveReg))
++        Info.second &= ~TRI->getSubRegIndexLaneMask(SubRegIdx);
++      else
++        continue;
++      if (Info.second.none())
++        KilledRegs.push_back(LiveReg);
++    }
++    for (MCRegister KilledReg : KilledRegs)
++      State.LiveRegs.erase(KilledReg);
++  }
++
+   // Process all def operands — both explicit and implicit. Implicit defs
+   // produce non-virtualizable live ranges used for scheduling relaxation.
+   for (MachineOperand &MO : MI.operands()) {
+diff --git a/llvm/test/CodeGen/AIE/aie2p/schedule/postpipeliner/regalloc/regdefuse-tracker-dead-def.mir b/llvm/test/CodeGen/AIE/aie2p/schedule/postpipeliner/regalloc/regdefuse-tracker-dead-def.mir
+new file mode 100644
+index 000000000000..32df7775f051
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/schedule/postpipeliner/regalloc/regdefuse-tracker-dead-def.mir
+@@ -0,0 +1,60 @@
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++# RUN: llc -verify-machineinstrs -mtriple=aie2p -O2 \
++# RUN:   --start-before=postmisched %s \
++# RUN:   --debug-only=aie-reg-liverange \
++# RUN:   --aie-test-regdefuse-tracker \
++# RUN:   -o /dev/null 2>&1 | FileCheck %s
++# RUN: llc -verify-machineinstrs -mtriple=aie2p -O2 \
++# RUN:   --start-before=postmisched %s -o /dev/null
++# REQUIRES: asserts
++
++# A read never observes a dead def. If only a part of the register is written
++# in between, the rest of what the read observes is undefined:
++#   dead $x4, $r16 = VMIN_GE_32 ... ; only the mask is used
++#   $wl4 = VLD ...                  ; low half only
++#   $x6 = VSEL_32 killed $x4, ...   ; reads $wl4 and an undefined $wh4
++# The dead def must have a live range of its own. In one range with the read,
++# llc aborted with "Dead defs should have no uses".
++
++# CHECK: FINAL LIVE RANGES
++# CHECK:      Live Range #{{[0-9]+}} for x4:
++# CHECK-NEXT:   Definitions (1):
++# CHECK-NEXT:     [0] Register: x4 dead $x4, $r16 = VMIN_GE_32_vaddSign1
++# CHECK-NEXT:   Uses (0):
++# CHECK:      Live Range #{{[0-9]+}} for x4:
++# CHECK-NEXT:   Definitions (1):
++# CHECK-NEXT:     [0] Register: wl4 (SubRegIdx: {{[0-9]+}}) {{.*}}VLD
++# CHECK-NEXT:   Uses (1):
++# CHECK-NEXT:     [0] Register: x4 $x6 = VSEL_32 killed $x4, $x0, killed $r16
++
++---
++name:            dead_def_then_subreg_def
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1
++    liveins: $p0, $p1, $r0, $x0, $x2
++
++    $lc = ADD_NC_mv_add_ri $r0, 0
++    $ls = MOVXM %bb.1
++    $le = MOVXM <mcsymbol .L_LEnd0>
++
++  bb.1 (align 16):
++    successors: %bb.1, %bb.2
++    liveins: $p0, $p1, $x0, $x2
++
++    dead $x4, $r16 = VMIN_GE_32_vaddSign1 $x0, $x2, implicit $vaddsign1
++    $wl4 = VLD_w_idx_imm_pseudo $p0, 0 :: (load (<8 x s32>))
++    $x6 = VSEL_32 killed $x4, $x0, killed $r16
++    VST_dmx_sts_x_idx_imm killed $x6, $p1, 0 :: (store (<16 x s32>))
++    PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++
++  bb.2:
++    DelayedSchedBarrier implicit $lr
++...

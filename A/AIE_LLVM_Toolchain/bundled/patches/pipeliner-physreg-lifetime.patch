@@ -1,0 +1,899 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Sun, 27 Dec 2026 23:07:41 +0000
+Subject: [PATCH] [MachinePipeliner] Reject clobbered physregs
+
+In a pipelined loop, an instruction of another iteration could write a
+physical register between a definition of it and its use. The dependences
+in the DAG only order the instructions of one iteration, and
+`isValidSchedule` only checked that a definition and its use are in the
+same stage and in order.
+
+On AIE2P, a loop with SRS intrinsics of both accumulator lane widths
+writes `$crsrsmode` twice per iteration. The write of the next iteration
+could land between the second write and its `VSRS`, which then ran in the
+wrong mode.
+
+Check in `isValidSchedule` that no other definition falls between a
+definition and its use, in any iteration, and that a use that reads the
+value of the previous iteration comes after its definition. The
+pipeliner then goes on with the next II. In the same cycle, only an edge
+of the DAG orders two instructions: AIE drops the output dependences of
+definitions that nothing reads.
+
+A write of the same constant does no harm, so loops that only use one
+mode keep their schedule. It does if the use reads the value from before
+the loop, in the first iteration.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1667
+
+ llvm/include/llvm/CodeGen/MachinePipeliner.h       |   1 +
+ llvm/lib/CodeGen/MachinePipeliner.cpp              |  98 ++-
+ .../AIE/aie2p/schedule/swp-physreg-lifetime.mir    | 729 +++++++++++++++++++++
+ 3 files changed, 827 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/AIE/aie2p/schedule/swp-physreg-lifetime.mir
+
+diff --git a/llvm/include/llvm/CodeGen/MachinePipeliner.h b/llvm/include/llvm/CodeGen/MachinePipeliner.h
+index c5520840a28e..a483aae2ac5f 100644
+--- a/llvm/include/llvm/CodeGen/MachinePipeliner.h
++++ b/llvm/include/llvm/CodeGen/MachinePipeliner.h
+@@ -849,6 +849,7 @@ public:
+   normalizeNonPipelinedInstructions(SwingSchedulerDAG *SSD,
+                                     TargetInstrInfo::PipelinerLoopInfo *PLI);
+   bool isValidSchedule(SwingSchedulerDAG *SSD);
++  bool isPhysRegClobbered(const SwingSchedulerDAG *SSD) const;
+   void finalizeSchedule(SwingSchedulerDAG *SSD);
+   void orderDependence(const SwingSchedulerDAG *SSD, SUnit *SU,
+                        std::deque<SUnit *> &Insts) const;
+diff --git a/llvm/lib/CodeGen/MachinePipeliner.cpp b/llvm/lib/CodeGen/MachinePipeliner.cpp
+index 3ee1199e6e9f..7a848fe27a83 100644
+--- a/llvm/lib/CodeGen/MachinePipeliner.cpp
++++ b/llvm/lib/CodeGen/MachinePipeliner.cpp
+@@ -3773,6 +3773,102 @@ bool SMSchedule::normalizeNonPipelinedInstructions(
+   return true;
+ }
+ 
++/// Return true if \p A and \p B load the same constant into a register.
++static bool writeSameConstant(const MachineInstr &A, const MachineInstr &B) {
++  return A.isMoveImmediate() && A.all_uses().empty() && A.isIdenticalTo(B);
++}
++
++/// Return true if a physical register is overwritten between a definition and
++/// its use by an instruction of any iteration, or if a use comes before the
++/// definition in the previous iteration that it reads. The dependences in the
++/// DAG only cover instructions of the same iteration, and a target can drop
++/// those of a definition without a use.
++bool SMSchedule::isPhysRegClobbered(const SwingSchedulerDAG *SSD) const {
++  const TargetRegisterInfo *TRI = SSD->TRI;
++  const int II = InitiationInterval;
++
++  // The definitions of each register unit, in program order.
++  DenseMap<MCRegUnit, SmallVector<const SUnit *, 4>> UnitDefs;
++  for (const SUnit &SU : SSD->SUnits)
++    for (const MachineOperand &MO : SU.getInstr()->all_defs())
++      if (MO.getReg().isPhysical())
++        for (MCRegUnit Unit : TRI->regunits(MO.getReg()))
++          UnitDefs[Unit].push_back(&SU);
++
++  auto GetCycle = [&](const SUnit *SU) {
++    return InstrToCycle.at(const_cast<SUnit *>(SU));
++  };
++
++  // orderDependence only sorts the instructions of a cycle along edges.
++  auto HasEdge = [&](const SUnit *Src, const SUnit *Dst) {
++    return any_of(SSD->getDDG()->getOutEdges(Src),
++                  [&](const SwingSchedulerDDGEdge &Edge) {
++                    return Edge.getDst() == Dst && Edge.getDistance() == 0;
++                  });
++  };
++
++  auto IsClobbered = [&](const SUnit &Use, ArrayRef<const SUnit *> Defs) {
++    // The value comes from the last definition before the use. Without one, it
++    // comes from the last definition of the previous iteration, and in the
++    // first iteration from before the loop.
++    ArrayRef<const SUnit *> Before = Defs.take_while(
++        [&](const SUnit *Def) { return Def->NodeNum < Use.NodeNum; });
++    const bool IsLoopCarried = Before.empty();
++    const SUnit *Def = IsLoopCarried ? Defs.back() : Before.back();
++    const int DefIteration = IsLoopCarried ? -1 : 0;
++    const int Start = GetCycle(Def) + DefIteration * II;
++    const int End = GetCycle(&Use);
++    if (Start >= End) {
++      LLVM_DEBUG(dbgs() << "SU(" << Use.NodeNum
++                        << ") reads a physical register before SU("
++                        << Def->NodeNum << ") writes it\n");
++      return true;
++    }
++
++    for (const SUnit *Other : Defs) {
++      const bool IsSameValue =
++          writeSameConstant(*Other->getInstr(), *Def->getInstr());
++      // Visit the iterations in which Other is in a cycle from Start to End. In
++      // the first iteration, a value from before the loop must also survive the
++      // cycles before Start.
++      int Iteration = divideCeilSigned(Start - GetCycle(Other), II);
++      if (IsLoopCarried)
++        Iteration = std::min(Iteration, 0);
++      for (int Cycle = GetCycle(Other) + Iteration * II; Cycle <= End;
++           Cycle += II, ++Iteration) {
++        if (Iteration == DefIteration &&
++            (Other == Def || (Cycle == Start && HasEdge(Other, Def))))
++          continue;
++        // An instruction reads a register before it writes it.
++        if (Iteration == 0 && Cycle == End &&
++            (Other == &Use || HasEdge(&Use, Other)))
++          continue;
++        // A constant that is written again does no harm, but it is not the
++        // value from before the loop.
++        if (IsSameValue && !(IsLoopCarried && Iteration >= 0))
++          continue;
++        LLVM_DEBUG(dbgs() << "SU(" << Other->NodeNum
++                          << ") overwrites a physical register between SU("
++                          << Def->NodeNum << ") and SU(" << Use.NodeNum
++                          << ")\n");
++        return true;
++      }
++    }
++    return false;
++  };
++
++  for (const SUnit &SU : SSD->SUnits)
++    for (const MachineOperand &MO : SU.getInstr()->all_uses())
++      // A write of a constant register, such as a zero register, has no effect.
++      if (MO.getReg().isPhysical() && MO.readsReg() &&
++          !MRI.isConstantPhysReg(MO.getReg()))
++        for (MCRegUnit Unit : TRI->regunits(MO.getReg()))
++          if (auto Defs = UnitDefs.find(Unit);
++              Defs != UnitDefs.end() && IsClobbered(SU, Defs->second))
++            return true;
++  return false;
++}
++
+ // Check if the generated schedule is valid. This function checks if
+ // an instruction that uses a physical register is scheduled in a
+ // different stage than the definition. The pipeliner does not handle
+@@ -3799,7 +3895,7 @@ bool SMSchedule::isValidSchedule(SwingSchedulerDAG *SSD) {
+         }
+     }
+   }
+-  return true;
++  return !isPhysRegClobbered(SSD);
+ }
+ 
+ /// A property of the node order in swing-modulo-scheduling is
+diff --git a/llvm/test/CodeGen/AIE/aie2p/schedule/swp-physreg-lifetime.mir b/llvm/test/CodeGen/AIE/aie2p/schedule/swp-physreg-lifetime.mir
+new file mode 100644
+index 000000000000..f9acabdf942a
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/aie2p/schedule/swp-physreg-lifetime.mir
+@@ -0,0 +1,729 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++#
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++# RUN: llc --mtriple=aie2p --run-pass=pipeliner --verify-machineinstrs \
++# RUN:     --aie-loop-min-tripcount=16 --aie-pipeliner-max-stagecount=16 \
++# RUN:     --aie-postpipeliner-cutoff=0 --aie-postpipeliner-limit=0 %s -o - | FileCheck %s
++
++# A physical register must not be written by an instruction of another iteration
++# between a write and its read.
++
++--- |
++  define void @two_values(ptr noalias %a, ptr noalias %b, ptr noalias %c) {
++    ret void
++  }
++
++  define void @same_value(ptr noalias %a, ptr noalias %b, ptr noalias %c) {
++    ret void
++  }
++
++  define void @from_previous_iteration(ptr noalias %a, ptr noalias %b) {
++    ret void
++  }
++
++  define void @unread_writes(ptr noalias %a, ptr noalias %b) {
++    ret void
++  }
++
++  define void @from_before_loop(ptr noalias %a, ptr noalias %b) {
++    ret void
++  }
++
++  define void @read_and_write(ptr noalias %a, ptr noalias %b) {
++    ret void
++  }
++...
++---
++# The second write of $crsrsmode and VST_SRS_4x are far apart. The first write of
++# the next iteration must not be scheduled between them.
++name:            two_values
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: two_values
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.3(0x80000000)
++  ; CHECK-NEXT:   liveins: $p0, $p1, $p2, $r0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY:%[0-9]+]]:ep = COPY $p0
++  ; CHECK-NEXT:   [[COPY1:%[0-9]+]]:ep = COPY $p1
++  ; CHECK-NEXT:   [[COPY2:%[0-9]+]]:ep = COPY $p2
++  ; CHECK-NEXT:   [[COPY3:%[0-9]+]]:es = COPY $r0
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 64
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo1:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 0
++  ; CHECK-NEXT:   LoopStart [[MOV_RLC_imm11_pseudo]], -1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.4(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY4:%[0-9]+]]:edj = COPY [[MOV_RLC_imm11_pseudo1]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY4]] :: (load (<16 x s32>) from %ir.a)
++  ; CHECK-NEXT:   [[VADD_32_:%[0-9]+]]:vec512 = VADD_32 [[VLD_x_idx_pseudo]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VADD_32_1:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VADD_32_2:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_1]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VADD_32_3:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_2]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VADD_32_4:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_3]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VADD_32_4]], [[COPY3]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   [[COPY5:%[0-9]+]]:mwbfsrs = COPY [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[ADD_add_r_ri:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[MOV_RLC_imm11_pseudo1]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   successors: %bb.4(0x40000000), %bb.5(0x40000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI:%[0-9]+]]:er = PHI [[ADD_add_r_ri]], %bb.3, %32, %bb.4
++  ; CHECK-NEXT:   [[PHI1:%[0-9]+]]:edj = PHI [[COPY4]], %bb.3, %31, %bb.4
++  ; CHECK-NEXT:   [[PHI2:%[0-9]+]]:acc1024 = PHI [[VUPS_2x_mv_ups_x2c_upsSign1_]], %bb.3, %44, %bb.4
++  ; CHECK-NEXT:   [[PHI3:%[0-9]+]]:mwbfsrs = PHI [[COPY5]], %bb.3, %34, %bb.4
++  ; CHECK-NEXT:   [[COPY6:%[0-9]+]]:edj = COPY [[PHI]]
++  ; CHECK-NEXT:   [[ADD_add_r_ri1:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[PHI]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo1:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY6]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   [[COPY7:%[0-9]+]]:mwbfsrs = COPY [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[PHI2]], [[COPY3]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 0
++  ; CHECK-NEXT:   [[VADD_32_5:%[0-9]+]]:vec512 = VADD_32 [[VSRS_2x_mv_x_srs_cm_srsSign1_]], [[VSRS_2x_mv_x_srs_cm_srsSign1_]]
++  ; CHECK-NEXT:   [[COPY8:%[0-9]+]]:mwbfsrs = COPY [[VADD_32_5]]
++  ; CHECK-NEXT:   [[REG_SEQUENCE:%[0-9]+]]:acc1024 = REG_SEQUENCE [[COPY8]], %subreg.sub_512_acc_lo, [[PHI3]], %subreg.sub_512_acc_hi
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[VSRS_2x_mv_x_srs_cm_srsSign1_]], [[COPY2]], [[PHI1]] :: (store (<16 x s32>) into %ir.c)
++  ; CHECK-NEXT:   [[VADD_32_6:%[0-9]+]]:vec512 = VADD_32 [[VLD_x_idx_pseudo1]], [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   VST_SRS_4x_dm_sts_srs_cm_idx_imm_srsSign1 [[REG_SEQUENCE]], [[COPY3]], [[COPY1]], 32, implicit-def $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1 :: (store (<32 x s8>) into %ir.b)
++  ; CHECK-NEXT:   [[VADD_32_7:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_6]], [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   [[VADD_32_8:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_7]], [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   [[VADD_32_9:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_8]], [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   [[VADD_32_10:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_9]], [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_1:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VADD_32_10]], [[COPY3]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.4
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.5
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.5:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI4:%[0-9]+]]:edj = PHI [[COPY6]], %bb.4
++  ; CHECK-NEXT:   [[PHI5:%[0-9]+]]:acc1024 = PHI [[VUPS_2x_mv_ups_x2c_upsSign1_1]], %bb.4
++  ; CHECK-NEXT:   [[PHI6:%[0-9]+]]:mwbfsrs = PHI [[COPY7]], %bb.4
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_1:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[PHI5]], [[COPY3]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   [[VADD_32_11:%[0-9]+]]:vec512 = VADD_32 [[VSRS_2x_mv_x_srs_cm_srsSign1_1]], [[VSRS_2x_mv_x_srs_cm_srsSign1_1]]
++  ; CHECK-NEXT:   [[COPY9:%[0-9]+]]:mwbfsrs = COPY [[VADD_32_11]]
++  ; CHECK-NEXT:   [[REG_SEQUENCE1:%[0-9]+]]:acc1024 = REG_SEQUENCE [[COPY9]], %subreg.sub_512_acc_lo, [[PHI6]], %subreg.sub_512_acc_hi
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 0
++  ; CHECK-NEXT:   VST_SRS_4x_dm_sts_srs_cm_idx_imm_srsSign1 [[REG_SEQUENCE1]], [[COPY3]], [[COPY1]], 32, implicit-def $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1 :: (store unknown-size into %ir.b, align 32)
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[VSRS_2x_mv_x_srs_cm_srsSign1_1]], [[COPY2]], [[PHI4]] :: (store unknown-size into %ir.c, align 64)
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   PseudoRET implicit $lr
++  bb.0:
++    liveins: $p0, $p1, $p2, $r0
++
++    %0:ep = COPY $p0
++    %1:ep = COPY $p1
++    %2:ep = COPY $p2
++    %3:es = COPY $r0
++    %4:er = MOV_RLC_imm11_pseudo 64
++    %5:er = MOV_RLC_imm11_pseudo 0
++    LoopStart %4, 0
++
++  bb.1:
++    successors: %bb.1, %bb.2
++
++    %6:er = PHI %5, %bb.0, %7, %bb.1
++    %8:edj = COPY %6
++    %9:vec512 = VLD_x_idx_pseudo %0, %8 :: (load (<16 x s32>) from %ir.a)
++    %10:vec512 = VADD_32 %9, %9
++    %11:vec512 = VADD_32 %10, %9
++    %12:vec512 = VADD_32 %11, %9
++    %13:vec512 = VADD_32 %12, %9
++    %14:vec512 = VADD_32 %13, %9
++    %15:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 %14, %3, implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++    $crsrsmode = MOV_scalar_imm11_pseudo 1
++    %16:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 %15, %3, implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++    %17:vec512 = VADD_32 %16, %16
++    %18:mwbfsrs = COPY %17
++    %19:mwbfsrs = COPY %9
++    %20:acc1024 = REG_SEQUENCE %18, %subreg.sub_512_acc_lo, %19, %subreg.sub_512_acc_hi
++    $crsrsmode = MOV_scalar_imm11_pseudo 0
++    VST_SRS_4x_dm_sts_srs_cm_idx_imm_srsSign1 %20, %3, %1, 32, implicit-def $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1 :: (store (<32 x s8>) into %ir.b)
++    VST_dmx_sts_x_idx %16, %2, %8 :: (store (<16 x s32>) into %ir.c)
++    %7:er = nuw nsw ADD_add_r_ri %6, 64, implicit-def dead $srcarry
++    PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++    PseudoJ_jump_imm %bb.2
++
++  bb.2:
++    PseudoRET implicit $lr
++...
++---
++# Both writes have the same value, so their order with the reads does not matter:
++# the initiation interval stays 9.
++name:            same_value
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: same_value
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.3(0x80000000)
++  ; CHECK-NEXT:   liveins: $p0, $p1, $p2, $r0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY:%[0-9]+]]:ep = COPY $p0
++  ; CHECK-NEXT:   [[COPY1:%[0-9]+]]:ep = COPY $p1
++  ; CHECK-NEXT:   [[COPY2:%[0-9]+]]:ep = COPY $p2
++  ; CHECK-NEXT:   [[COPY3:%[0-9]+]]:es = COPY $r0
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 64
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo1:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 0
++  ; CHECK-NEXT:   LoopStart [[MOV_RLC_imm11_pseudo]], -2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.4(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY4:%[0-9]+]]:edj = COPY [[MOV_RLC_imm11_pseudo1]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY4]] :: (load (<16 x s32>) from %ir.a)
++  ; CHECK-NEXT:   [[VADD_32_:%[0-9]+]]:vec512 = VADD_32 [[VLD_x_idx_pseudo]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VADD_32_1:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[COPY5:%[0-9]+]]:mwbfsrs = COPY [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[ADD_add_r_ri:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[MOV_RLC_imm11_pseudo1]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   successors: %bb.5(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[VADD_32_2:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_1]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VADD_32_3:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_2]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VADD_32_4:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_3]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VADD_32_4]], [[COPY3]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[VUPS_2x_mv_ups_x2c_upsSign1_]], [[COPY3]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   [[COPY6:%[0-9]+]]:edj = COPY [[ADD_add_r_ri]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo1:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY6]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   [[VADD_32_5:%[0-9]+]]:vec512 = VADD_32 [[VLD_x_idx_pseudo1]], [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   [[VADD_32_6:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_5]], [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   [[COPY7:%[0-9]+]]:mwbfsrs = COPY [[VLD_x_idx_pseudo1]]
++  ; CHECK-NEXT:   [[ADD_add_r_ri1:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[ADD_add_r_ri]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.5
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.5:
++  ; CHECK-NEXT:   successors: %bb.5(0x40000000), %bb.6(0x40000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI:%[0-9]+]]:er = PHI [[ADD_add_r_ri1]], %bb.4, %40, %bb.5
++  ; CHECK-NEXT:   [[PHI1:%[0-9]+]]:edj = PHI [[COPY6]], %bb.4, %38, %bb.5
++  ; CHECK-NEXT:   [[PHI2:%[0-9]+]]:edj = PHI [[COPY4]], %bb.4, [[PHI1]], %bb.5
++  ; CHECK-NEXT:   [[PHI3:%[0-9]+]]:vec512 = PHI [[VLD_x_idx_pseudo1]], %bb.4, %41, %bb.5
++  ; CHECK-NEXT:   [[PHI4:%[0-9]+]]:vec512 = PHI [[VADD_32_6]], %bb.4, %51, %bb.5
++  ; CHECK-NEXT:   [[PHI5:%[0-9]+]]:vec512 = PHI [[VSRS_2x_mv_x_srs_cm_srsSign1_]], %bb.4, %49, %bb.5
++  ; CHECK-NEXT:   [[PHI6:%[0-9]+]]:mwbfsrs = PHI [[COPY7]], %bb.4, %42, %bb.5
++  ; CHECK-NEXT:   [[PHI7:%[0-9]+]]:mwbfsrs = PHI [[COPY5]], %bb.4, [[PHI6]], %bb.5
++  ; CHECK-NEXT:   [[COPY8:%[0-9]+]]:edj = COPY [[PHI]]
++  ; CHECK-NEXT:   [[VADD_32_7:%[0-9]+]]:vec512 = VADD_32 [[PHI4]], [[PHI3]]
++  ; CHECK-NEXT:   [[ADD_add_r_ri2:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[PHI]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo2:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY8]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   [[COPY9:%[0-9]+]]:mwbfsrs = COPY [[VLD_x_idx_pseudo2]]
++  ; CHECK-NEXT:   [[VADD_32_8:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_7]], [[PHI3]]
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[PHI5]], [[COPY2]], [[PHI2]] :: (store (<16 x s32>) into %ir.c)
++  ; CHECK-NEXT:   [[VADD_32_9:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_8]], [[PHI3]]
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_1:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VADD_32_9]], [[COPY3]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   [[VADD_32_10:%[0-9]+]]:vec512 = VADD_32 [[PHI5]], [[PHI5]]
++  ; CHECK-NEXT:   [[COPY10:%[0-9]+]]:mwbfsrs = COPY [[VADD_32_10]]
++  ; CHECK-NEXT:   [[REG_SEQUENCE:%[0-9]+]]:acc1024 = REG_SEQUENCE [[COPY10]], %subreg.sub_512_acc_lo, [[PHI7]], %subreg.sub_512_acc_hi
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_1:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[VUPS_2x_mv_ups_x2c_upsSign1_1]], [[COPY3]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   [[VADD_32_11:%[0-9]+]]:vec512 = VADD_32 [[VLD_x_idx_pseudo2]], [[VLD_x_idx_pseudo2]]
++  ; CHECK-NEXT:   VST_SRS_4x_dm_sts_srs_cm_idx_imm_srsSign1 [[REG_SEQUENCE]], [[COPY3]], [[COPY1]], 32, implicit-def $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1 :: (store (<32 x s8>) into %ir.b)
++  ; CHECK-NEXT:   [[VADD_32_12:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_11]], [[VLD_x_idx_pseudo2]]
++  ; CHECK-NEXT:   PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.5
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.6
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.6:
++  ; CHECK-NEXT:   successors: %bb.7(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI8:%[0-9]+]]:edj = PHI [[COPY8]], %bb.5
++  ; CHECK-NEXT:   [[PHI9:%[0-9]+]]:edj = PHI [[PHI1]], %bb.5
++  ; CHECK-NEXT:   [[PHI10:%[0-9]+]]:vec512 = PHI [[VLD_x_idx_pseudo2]], %bb.5
++  ; CHECK-NEXT:   [[PHI11:%[0-9]+]]:vec512 = PHI [[VADD_32_12]], %bb.5
++  ; CHECK-NEXT:   [[PHI12:%[0-9]+]]:vec512 = PHI [[VSRS_2x_mv_x_srs_cm_srsSign1_1]], %bb.5
++  ; CHECK-NEXT:   [[PHI13:%[0-9]+]]:mwbfsrs = PHI [[COPY9]], %bb.5
++  ; CHECK-NEXT:   [[PHI14:%[0-9]+]]:mwbfsrs = PHI [[PHI6]], %bb.5
++  ; CHECK-NEXT:   [[VADD_32_13:%[0-9]+]]:vec512 = VADD_32 [[PHI12]], [[PHI12]]
++  ; CHECK-NEXT:   [[COPY11:%[0-9]+]]:mwbfsrs = COPY [[VADD_32_13]]
++  ; CHECK-NEXT:   [[REG_SEQUENCE1:%[0-9]+]]:acc1024 = REG_SEQUENCE [[COPY11]], %subreg.sub_512_acc_lo, [[PHI14]], %subreg.sub_512_acc_hi
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   VST_SRS_4x_dm_sts_srs_cm_idx_imm_srsSign1 [[REG_SEQUENCE1]], [[COPY3]], [[COPY1]], 32, implicit-def $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1 :: (store unknown-size into %ir.b, align 32)
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[PHI12]], [[COPY2]], [[PHI9]] :: (store unknown-size into %ir.c, align 64)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.7:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI15:%[0-9]+]]:edj = PHI [[PHI8]], %bb.6
++  ; CHECK-NEXT:   [[PHI16:%[0-9]+]]:vec512 = PHI [[PHI10]], %bb.6
++  ; CHECK-NEXT:   [[PHI17:%[0-9]+]]:vec512 = PHI [[PHI11]], %bb.6
++  ; CHECK-NEXT:   [[PHI18:%[0-9]+]]:mwbfsrs = PHI [[PHI13]], %bb.6
++  ; CHECK-NEXT:   [[VADD_32_14:%[0-9]+]]:vec512 = VADD_32 [[PHI17]], [[PHI16]]
++  ; CHECK-NEXT:   [[VADD_32_15:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_14]], [[PHI16]]
++  ; CHECK-NEXT:   [[VADD_32_16:%[0-9]+]]:vec512 = VADD_32 [[VADD_32_15]], [[PHI16]]
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_2:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VADD_32_16]], [[COPY3]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_2:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[VUPS_2x_mv_ups_x2c_upsSign1_2]], [[COPY3]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   [[VADD_32_17:%[0-9]+]]:vec512 = VADD_32 [[VSRS_2x_mv_x_srs_cm_srsSign1_2]], [[VSRS_2x_mv_x_srs_cm_srsSign1_2]]
++  ; CHECK-NEXT:   [[COPY12:%[0-9]+]]:mwbfsrs = COPY [[VADD_32_17]]
++  ; CHECK-NEXT:   [[REG_SEQUENCE2:%[0-9]+]]:acc1024 = REG_SEQUENCE [[COPY12]], %subreg.sub_512_acc_lo, [[PHI18]], %subreg.sub_512_acc_hi
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   VST_SRS_4x_dm_sts_srs_cm_idx_imm_srsSign1 [[REG_SEQUENCE2]], [[COPY3]], [[COPY1]], 32, implicit-def $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1 :: (store unknown-size into %ir.b, align 32)
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[VSRS_2x_mv_x_srs_cm_srsSign1_2]], [[COPY2]], [[PHI15]] :: (store unknown-size into %ir.c, align 64)
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   PseudoRET implicit $lr
++  bb.0:
++    liveins: $p0, $p1, $p2, $r0
++
++    %0:ep = COPY $p0
++    %1:ep = COPY $p1
++    %2:ep = COPY $p2
++    %3:es = COPY $r0
++    %4:er = MOV_RLC_imm11_pseudo 64
++    %5:er = MOV_RLC_imm11_pseudo 0
++    LoopStart %4, 0
++
++  bb.1:
++    successors: %bb.1, %bb.2
++
++    %6:er = PHI %5, %bb.0, %7, %bb.1
++    %8:edj = COPY %6
++    %9:vec512 = VLD_x_idx_pseudo %0, %8 :: (load (<16 x s32>) from %ir.a)
++    %10:vec512 = VADD_32 %9, %9
++    %11:vec512 = VADD_32 %10, %9
++    %12:vec512 = VADD_32 %11, %9
++    %13:vec512 = VADD_32 %12, %9
++    %14:vec512 = VADD_32 %13, %9
++    %15:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 %14, %3, implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++    $crsrsmode = MOV_scalar_imm11_pseudo 1
++    %16:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 %15, %3, implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++    %17:vec512 = VADD_32 %16, %16
++    %18:mwbfsrs = COPY %17
++    %19:mwbfsrs = COPY %9
++    %20:acc1024 = REG_SEQUENCE %18, %subreg.sub_512_acc_lo, %19, %subreg.sub_512_acc_hi
++    $crsrsmode = MOV_scalar_imm11_pseudo 1
++    VST_SRS_4x_dm_sts_srs_cm_idx_imm_srsSign1 %20, %3, %1, 32, implicit-def $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1 :: (store (<32 x s8>) into %ir.b)
++    VST_dmx_sts_x_idx %16, %2, %8 :: (store (<16 x s32>) into %ir.c)
++    %7:er = nuw nsw ADD_add_r_ri %6, 64, implicit-def dead $srcarry
++    PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++    PseudoJ_jump_imm %bb.2
++
++  bb.2:
++    PseudoRET implicit $lr
++...
++---
++# VSRS_2x reads the value written in the previous iteration, which must be there
++# in time.
++name:            from_previous_iteration
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: from_previous_iteration
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.3(0x80000000)
++  ; CHECK-NEXT:   liveins: $p0, $p1, $r0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY:%[0-9]+]]:ep = COPY $p0
++  ; CHECK-NEXT:   [[COPY1:%[0-9]+]]:ep = COPY $p1
++  ; CHECK-NEXT:   [[COPY2:%[0-9]+]]:es = COPY $r0
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 64
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo1:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 0
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 0
++  ; CHECK-NEXT:   LoopStart [[MOV_RLC_imm11_pseudo]], -2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.4(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY3:%[0-9]+]]:edj = COPY [[MOV_RLC_imm11_pseudo1]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY3]] :: (load (<16 x s32>) from %ir.a)
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VLD_x_idx_pseudo]], [[COPY2]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   [[ADD_add_r_ri:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[MOV_RLC_imm11_pseudo1]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   successors: %bb.5(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[VUPS_2x_mv_ups_x2c_upsSign1_]], [[COPY2]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[VSRS_2x_mv_x_srs_cm_srsSign1_]], [[COPY1]], [[COPY3]] :: (store (<16 x s32>) into %ir.b)
++  ; CHECK-NEXT:   [[VEXTRACT_32_vec_extract_imm_vaddSign1_:%[0-9]+]]:er = VEXTRACT_32_vec_extract_imm_vaddSign1 [[VSRS_2x_mv_x_srs_cm_srsSign1_]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   [[COPY4:%[0-9]+]]:edj = COPY [[ADD_add_r_ri]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo1:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY4]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_1:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VLD_x_idx_pseudo1]], [[COPY2]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   [[ADD_add_r_ri1:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[ADD_add_r_ri]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.5
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.5:
++  ; CHECK-NEXT:   successors: %bb.5(0x40000000), %bb.6(0x40000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI:%[0-9]+]]:er = PHI [[ADD_add_r_ri1]], %bb.4, %23, %bb.5
++  ; CHECK-NEXT:   [[PHI1:%[0-9]+]]:edj = PHI [[COPY4]], %bb.4, %22, %bb.5
++  ; CHECK-NEXT:   [[PHI2:%[0-9]+]]:acc1024 = PHI [[VUPS_2x_mv_ups_x2c_upsSign1_1]], %bb.4, %27, %bb.5
++  ; CHECK-NEXT:   [[PHI3:%[0-9]+]]:er = PHI [[VEXTRACT_32_vec_extract_imm_vaddSign1_]], %bb.4, %26, %bb.5
++  ; CHECK-NEXT:   [[COPY5:%[0-9]+]]:edj = COPY [[PHI]]
++  ; CHECK-NEXT:   $crsrsmode = COPY [[PHI3]]
++  ; CHECK-NEXT:   [[ADD_add_r_ri2:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[PHI]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo2:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY5]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_1:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[PHI2]], [[COPY2]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   [[VEXTRACT_32_vec_extract_imm_vaddSign1_1:%[0-9]+]]:er = VEXTRACT_32_vec_extract_imm_vaddSign1 [[VSRS_2x_mv_x_srs_cm_srsSign1_1]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[VSRS_2x_mv_x_srs_cm_srsSign1_1]], [[COPY1]], [[PHI1]] :: (store unknown-size into %ir.b, align 64)
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_2:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VLD_x_idx_pseudo2]], [[COPY2]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.5
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.6
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.6:
++  ; CHECK-NEXT:   successors: %bb.7(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI4:%[0-9]+]]:edj = PHI [[COPY5]], %bb.5
++  ; CHECK-NEXT:   [[PHI5:%[0-9]+]]:acc1024 = PHI [[VUPS_2x_mv_ups_x2c_upsSign1_2]], %bb.5
++  ; CHECK-NEXT:   [[PHI6:%[0-9]+]]:er = PHI [[VEXTRACT_32_vec_extract_imm_vaddSign1_1]], %bb.5
++  ; CHECK-NEXT:   $crsrsmode = COPY [[PHI6]]
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.7:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI7:%[0-9]+]]:edj = PHI [[PHI4]], %bb.6
++  ; CHECK-NEXT:   [[PHI8:%[0-9]+]]:acc1024 = PHI [[PHI5]], %bb.6
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_2:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[PHI8]], [[COPY2]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[VSRS_2x_mv_x_srs_cm_srsSign1_2]], [[COPY1]], [[PHI7]] :: (store unknown-size into %ir.b, align 64)
++  ; CHECK-NEXT:   [[VEXTRACT_32_vec_extract_imm_vaddSign1_2:%[0-9]+]]:er = VEXTRACT_32_vec_extract_imm_vaddSign1 [[VSRS_2x_mv_x_srs_cm_srsSign1_2]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   $crsrsmode = COPY [[VEXTRACT_32_vec_extract_imm_vaddSign1_2]]
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   PseudoRET implicit $lr
++  bb.0:
++    liveins: $p0, $p1, $r0
++
++    %0:ep = COPY $p0
++    %1:ep = COPY $p1
++    %2:es = COPY $r0
++    %3:er = MOV_RLC_imm11_pseudo 64
++    %4:er = MOV_RLC_imm11_pseudo 0
++    $crsrsmode = MOV_scalar_imm11_pseudo 0
++    LoopStart %3, 0
++
++  bb.1:
++    successors: %bb.1, %bb.2
++
++    %5:er = PHI %4, %bb.0, %6, %bb.1
++    %7:edj = COPY %5
++    %8:vec512 = VLD_x_idx_pseudo %0, %7 :: (load (<16 x s32>) from %ir.a)
++    %9:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 %8, %2, implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++    %10:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 %9, %2, implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++    VST_dmx_sts_x_idx %10, %1, %7 :: (store (<16 x s32>) into %ir.b)
++    %11:er = VEXTRACT_32_vec_extract_imm_vaddSign1 %10, 0, implicit $vaddsign1
++    $crsrsmode = COPY %11
++    %6:er = nuw nsw ADD_add_r_ri %5, 64, implicit-def dead $srcarry
++    PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++    PseudoJ_jump_imm %bb.2
++
++  bb.2:
++    PseudoRET implicit $lr
++...
++---
++# Nothing reads the write of $crsrsmode after VSRS_2x, so no edge orders it. It
++# must not end up between VSRS_2x and the write before it.
++name:            unread_writes
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: unread_writes
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT:   liveins: $p0, $p1, $p2, $r0, $r1, $r2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY:%[0-9]+]]:ep = COPY $p0
++  ; CHECK-NEXT:   [[COPY1:%[0-9]+]]:ep = COPY $p1
++  ; CHECK-NEXT:   dead [[COPY2:%[0-9]+]]:ep = COPY $p2
++  ; CHECK-NEXT:   [[COPY3:%[0-9]+]]:es = COPY $r0
++  ; CHECK-NEXT:   [[COPY4:%[0-9]+]]:es = COPY $r1
++  ; CHECK-NEXT:   dead [[COPY5:%[0-9]+]]:es = COPY $r2
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 24
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo1:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 0
++  ; CHECK-NEXT:   LoopStart [[MOV_RLC_imm11_pseudo]], 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI:%[0-9]+]]:er = PHI [[MOV_RLC_imm11_pseudo1]], %bb.0, %9, %bb.1
++  ; CHECK-NEXT:   [[COPY6:%[0-9]+]]:edj = COPY [[PHI]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY6]] :: (load (<16 x s32>) from %ir.a)
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 2
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VLD_x_idx_pseudo]], [[COPY3]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 2
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[VUPS_2x_mv_ups_x2c_upsSign1_]], [[COPY3]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 0
++  ; CHECK-NEXT:   $crsrsmode = COPY [[COPY3]]
++  ; CHECK-NEXT:   $crupsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   $crsrsmode = COPY [[COPY4]]
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[VSRS_2x_mv_x_srs_cm_srsSign1_]], [[COPY1]], [[COPY6]] :: (store (<16 x s32>) into %ir.b)
++  ; CHECK-NEXT:   [[ADD_add_r_ri:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[PHI]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   PseudoRET implicit $lr
++  bb.0:
++    liveins: $p0, $p1, $p2, $r0, $r1, $r2
++
++    %0:ep = COPY $p0
++    %1:ep = COPY $p1
++    %2:ep = COPY $p2
++    %3:es = COPY $r0
++    %18:es = COPY $r1
++    %19:es = COPY $r2
++    %4:er = MOV_RLC_imm11_pseudo 24
++    %5:er = MOV_RLC_imm11_pseudo 0
++    LoopStart %4, 0
++
++  bb.1:
++    successors: %bb.1, %bb.2
++
++    %6:er = PHI %5, %bb.0, %7, %bb.1
++    %8:edj = COPY %6
++    %21:vec512 = VLD_x_idx_pseudo %0, %8 :: (load (<16 x s32>) from %ir.a)
++    $crsrsmode = MOV_scalar_imm11_pseudo 2
++    %23:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 %21, %3, implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++    $crsrsmode = MOV_scalar_imm11_pseudo 2
++    %24:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 %23, %3, implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++    $crsrsmode = MOV_scalar_imm11_pseudo 0
++    $crsrsmode = COPY %3
++    $crupsmode = MOV_scalar_imm11_pseudo 1
++    $crsrsmode = COPY %18
++    VST_dmx_sts_x_idx %24, %1, %8 :: (store (<16 x s32>) into %ir.b)
++    %7:er = nuw nsw ADD_add_r_ri %6, 64, implicit-def dead $srcarry
++    PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++    PseudoJ_jump_imm %bb.2
++
++  bb.2:
++    PseudoRET implicit $lr
++...
++---
++# In the first iteration, VSRS_2x reads the value from before the loop. No write
++# may come before it, although the loop writes the same constant twice.
++name:            from_before_loop
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: from_before_loop
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT:   liveins: $p0, $p1, $p2, $r0, $r1, $r2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY:%[0-9]+]]:ep = COPY $p0
++  ; CHECK-NEXT:   [[COPY1:%[0-9]+]]:ep = COPY $p1
++  ; CHECK-NEXT:   dead [[COPY2:%[0-9]+]]:ep = COPY $p2
++  ; CHECK-NEXT:   [[COPY3:%[0-9]+]]:es = COPY $r0
++  ; CHECK-NEXT:   dead [[COPY4:%[0-9]+]]:es = COPY $r1
++  ; CHECK-NEXT:   dead [[COPY5:%[0-9]+]]:es = COPY $r2
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 24
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo1:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 0
++  ; CHECK-NEXT:   LoopStart [[MOV_RLC_imm11_pseudo]], 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI:%[0-9]+]]:er = PHI [[MOV_RLC_imm11_pseudo1]], %bb.0, %9, %bb.1
++  ; CHECK-NEXT:   [[COPY6:%[0-9]+]]:edj = COPY [[PHI]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY6]] :: (load (<16 x s32>) from %ir.a)
++  ; CHECK-NEXT:   [[VUPS_2x_mv_ups_x2c_upsSign1_:%[0-9]+]]:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 [[VLD_x_idx_pseudo]], [[COPY3]], implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++  ; CHECK-NEXT:   [[VSRS_2x_mv_x_srs_cm_srsSign1_:%[0-9]+]]:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 [[VUPS_2x_mv_ups_x2c_upsSign1_]], [[COPY3]], implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 2
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   dead [[VEXTRACT_32_vec_extract_imm_vaddSign1_:%[0-9]+]]:er = VEXTRACT_32_vec_extract_imm_vaddSign1 [[VSRS_2x_mv_x_srs_cm_srsSign1_]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   $crsrsmode = MOV_scalar_imm11_pseudo 1
++  ; CHECK-NEXT:   VST_dmx_sts_x_idx [[VSRS_2x_mv_x_srs_cm_srsSign1_]], [[COPY1]], [[COPY6]] :: (store (<16 x s32>) into %ir.b)
++  ; CHECK-NEXT:   [[ADD_add_r_ri:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[PHI]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   PseudoRET implicit $lr
++  bb.0:
++    liveins: $p0, $p1, $p2, $r0, $r1, $r2
++
++    %0:ep = COPY $p0
++    %1:ep = COPY $p1
++    %2:ep = COPY $p2
++    %3:es = COPY $r0
++    %18:es = COPY $r1
++    %19:es = COPY $r2
++    %4:er = MOV_RLC_imm11_pseudo 24
++    %5:er = MOV_RLC_imm11_pseudo 0
++    LoopStart %4, 0
++
++  bb.1:
++    successors: %bb.1, %bb.2
++
++    %6:er = PHI %5, %bb.0, %7, %bb.1
++    %8:edj = COPY %6
++    %21:vec512 = VLD_x_idx_pseudo %0, %8 :: (load (<16 x s32>) from %ir.a)
++    %23:acc1024 = VUPS_2x_mv_ups_x2c_upsSign1 %21, %3, implicit-def dead $srups_of, implicit $crsat, implicit $crupsmode, implicit $upssign1
++    %24:vec512 = VSRS_2x_mv_x_srs_cm_srsSign1 %23, %3, implicit-def dead $srsrs_of, implicit $crrnd, implicit $crsrsmode, implicit $crsat, implicit $srssign1
++    $crsrsmode = MOV_scalar_imm11_pseudo 2
++    $crsrsmode = MOV_scalar_imm11_pseudo 1
++    %25:er = VEXTRACT_32_vec_extract_imm_vaddSign1 %24, 0, implicit $vaddsign1
++    $crsrsmode = MOV_scalar_imm11_pseudo 1
++    VST_dmx_sts_x_idx %24, %1, %8 :: (store (<16 x s32>) into %ir.b)
++    %7:er = nuw nsw ADD_add_r_ri %6, 64, implicit-def dead $srcarry
++    PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++    PseudoJ_jump_imm %bb.2
++
++  bb.2:
++    PseudoRET implicit $lr
++...
++---
++# The store reads the $pe2_ads of the previous iteration and then writes it. This
++# must not keep the loop from being pipelined.
++name:            read_and_write
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: read_and_write
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.3(0x80000000)
++  ; CHECK-NEXT:   liveins: $p0, $p1, $p2, $r0, $r1, $r2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY:%[0-9]+]]:ep = COPY $p0
++  ; CHECK-NEXT:   [[COPY1:%[0-9]+]]:ep = COPY $p1
++  ; CHECK-NEXT:   dead [[COPY2:%[0-9]+]]:ep = COPY $p2
++  ; CHECK-NEXT:   dead [[COPY3:%[0-9]+]]:es = COPY $r0
++  ; CHECK-NEXT:   dead [[COPY4:%[0-9]+]]:es = COPY $r1
++  ; CHECK-NEXT:   dead [[COPY5:%[0-9]+]]:es = COPY $r2
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 24
++  ; CHECK-NEXT:   [[MOV_RLC_imm11_pseudo1:%[0-9]+]]:er = MOV_RLC_imm11_pseudo 0
++  ; CHECK-NEXT:   LoopStart [[MOV_RLC_imm11_pseudo]], -4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.4(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY6:%[0-9]+]]:edj = COPY [[MOV_RLC_imm11_pseudo1]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY6]] :: (load (<16 x s32>) from %ir.a)
++  ; CHECK-NEXT:   [[ADD_add_r_ri:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[MOV_RLC_imm11_pseudo1]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   successors: %bb.5(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY7:%[0-9]+]]:edj = COPY [[ADD_add_r_ri]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo1:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY7]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   [[ADD_add_r_ri1:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[ADD_add_r_ri]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.5
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.5:
++  ; CHECK-NEXT:   successors: %bb.6(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[COPY8:%[0-9]+]]:edj = COPY [[ADD_add_r_ri1]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo2:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY8]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   [[ADD_add_r_ri2:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[ADD_add_r_ri1]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.6
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.6:
++  ; CHECK-NEXT:   successors: %bb.7(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[VADD_32_:%[0-9]+]]:vec512 = VADD_32 [[VLD_x_idx_pseudo]], [[VLD_x_idx_pseudo]]
++  ; CHECK-NEXT:   [[COPY9:%[0-9]+]]:edj = COPY [[ADD_add_r_ri2]]
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo3:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY9]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   [[ADD_add_r_ri3:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[ADD_add_r_ri2]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.7
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.7:
++  ; CHECK-NEXT:   successors: %bb.7(0x40000000), %bb.8(0x40000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI:%[0-9]+]]:er = PHI [[ADD_add_r_ri3]], %bb.6, %29, %bb.7
++  ; CHECK-NEXT:   [[PHI1:%[0-9]+]]:edj = PHI [[COPY9]], %bb.6, %27, %bb.7
++  ; CHECK-NEXT:   [[PHI2:%[0-9]+]]:edj = PHI [[COPY8]], %bb.6, [[PHI1]], %bb.7
++  ; CHECK-NEXT:   [[PHI3:%[0-9]+]]:edj = PHI [[COPY7]], %bb.6, [[PHI2]], %bb.7
++  ; CHECK-NEXT:   [[PHI4:%[0-9]+]]:edj = PHI [[COPY6]], %bb.6, [[PHI3]], %bb.7
++  ; CHECK-NEXT:   [[PHI5:%[0-9]+]]:vec512 = PHI [[VLD_x_idx_pseudo3]], %bb.6, %30, %bb.7
++  ; CHECK-NEXT:   [[PHI6:%[0-9]+]]:vec512 = PHI [[VLD_x_idx_pseudo2]], %bb.6, [[PHI5]], %bb.7
++  ; CHECK-NEXT:   [[PHI7:%[0-9]+]]:vec512 = PHI [[VLD_x_idx_pseudo1]], %bb.6, [[PHI6]], %bb.7
++  ; CHECK-NEXT:   [[PHI8:%[0-9]+]]:vec512 = PHI [[VADD_32_]], %bb.6, %31, %bb.7
++  ; CHECK-NEXT:   [[COPY10:%[0-9]+]]:edj = COPY [[PHI]]
++  ; CHECK-NEXT:   [[VEXTRACT_16_vec_extract_imm_vaddSign1_:%[0-9]+]]:er = VEXTRACT_16_vec_extract_imm_vaddSign1 [[PHI8]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   [[ADD_add_r_ri4:%[0-9]+]]:er = nuw nsw ADD_add_r_ri [[PHI]], 64, implicit-def dead $srcarry
++  ; CHECK-NEXT:   [[VLD_x_idx_pseudo4:%[0-9]+]]:vec512 = VLD_x_idx_pseudo [[COPY]], [[COPY10]] :: (load unknown-size from %ir.a, align 64)
++  ; CHECK-NEXT:   ST_s16_idx [[VEXTRACT_16_vec_extract_imm_vaddSign1_]], [[COPY1]], [[PHI4]], implicit-def $pe2_ads, implicit $pe2_ads :: (store (s16) into %ir.b)
++  ; CHECK-NEXT:   [[VADD_32_1:%[0-9]+]]:vec512 = VADD_32 [[PHI7]], [[PHI7]]
++  ; CHECK-NEXT:   PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.7
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.8
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.8:
++  ; CHECK-NEXT:   successors: %bb.9(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI9:%[0-9]+]]:edj = PHI [[COPY10]], %bb.7
++  ; CHECK-NEXT:   [[PHI10:%[0-9]+]]:edj = PHI [[PHI1]], %bb.7
++  ; CHECK-NEXT:   [[PHI11:%[0-9]+]]:edj = PHI [[PHI2]], %bb.7
++  ; CHECK-NEXT:   [[PHI12:%[0-9]+]]:edj = PHI [[PHI3]], %bb.7
++  ; CHECK-NEXT:   [[PHI13:%[0-9]+]]:vec512 = PHI [[VLD_x_idx_pseudo4]], %bb.7
++  ; CHECK-NEXT:   [[PHI14:%[0-9]+]]:vec512 = PHI [[PHI5]], %bb.7
++  ; CHECK-NEXT:   [[PHI15:%[0-9]+]]:vec512 = PHI [[PHI6]], %bb.7
++  ; CHECK-NEXT:   [[PHI16:%[0-9]+]]:vec512 = PHI [[VADD_32_1]], %bb.7
++  ; CHECK-NEXT:   [[VEXTRACT_16_vec_extract_imm_vaddSign1_1:%[0-9]+]]:er = VEXTRACT_16_vec_extract_imm_vaddSign1 [[PHI16]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   ST_s16_idx [[VEXTRACT_16_vec_extract_imm_vaddSign1_1]], [[COPY1]], [[PHI12]], implicit-def $pe2_ads, implicit $pe2_ads :: (store unknown-size into %ir.b, align 2)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.9:
++  ; CHECK-NEXT:   successors: %bb.10(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI17:%[0-9]+]]:edj = PHI [[PHI9]], %bb.8
++  ; CHECK-NEXT:   [[PHI18:%[0-9]+]]:edj = PHI [[PHI10]], %bb.8
++  ; CHECK-NEXT:   [[PHI19:%[0-9]+]]:edj = PHI [[PHI11]], %bb.8
++  ; CHECK-NEXT:   [[PHI20:%[0-9]+]]:vec512 = PHI [[PHI13]], %bb.8
++  ; CHECK-NEXT:   [[PHI21:%[0-9]+]]:vec512 = PHI [[PHI14]], %bb.8
++  ; CHECK-NEXT:   [[PHI22:%[0-9]+]]:vec512 = PHI [[PHI15]], %bb.8
++  ; CHECK-NEXT:   [[VADD_32_2:%[0-9]+]]:vec512 = VADD_32 [[PHI22]], [[PHI22]]
++  ; CHECK-NEXT:   [[VEXTRACT_16_vec_extract_imm_vaddSign1_2:%[0-9]+]]:er = VEXTRACT_16_vec_extract_imm_vaddSign1 [[VADD_32_2]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   ST_s16_idx [[VEXTRACT_16_vec_extract_imm_vaddSign1_2]], [[COPY1]], [[PHI19]], implicit-def $pe2_ads, implicit $pe2_ads :: (store unknown-size into %ir.b, align 2)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.10:
++  ; CHECK-NEXT:   successors: %bb.11(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI23:%[0-9]+]]:edj = PHI [[PHI17]], %bb.9
++  ; CHECK-NEXT:   [[PHI24:%[0-9]+]]:edj = PHI [[PHI18]], %bb.9
++  ; CHECK-NEXT:   [[PHI25:%[0-9]+]]:vec512 = PHI [[PHI20]], %bb.9
++  ; CHECK-NEXT:   [[PHI26:%[0-9]+]]:vec512 = PHI [[PHI21]], %bb.9
++  ; CHECK-NEXT:   [[VADD_32_3:%[0-9]+]]:vec512 = VADD_32 [[PHI26]], [[PHI26]]
++  ; CHECK-NEXT:   [[VEXTRACT_16_vec_extract_imm_vaddSign1_3:%[0-9]+]]:er = VEXTRACT_16_vec_extract_imm_vaddSign1 [[VADD_32_3]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   ST_s16_idx [[VEXTRACT_16_vec_extract_imm_vaddSign1_3]], [[COPY1]], [[PHI24]], implicit-def $pe2_ads, implicit $pe2_ads :: (store unknown-size into %ir.b, align 2)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.11:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   [[PHI27:%[0-9]+]]:edj = PHI [[PHI23]], %bb.10
++  ; CHECK-NEXT:   [[PHI28:%[0-9]+]]:vec512 = PHI [[PHI25]], %bb.10
++  ; CHECK-NEXT:   [[VADD_32_4:%[0-9]+]]:vec512 = VADD_32 [[PHI28]], [[PHI28]]
++  ; CHECK-NEXT:   [[VEXTRACT_16_vec_extract_imm_vaddSign1_4:%[0-9]+]]:er = VEXTRACT_16_vec_extract_imm_vaddSign1 [[VADD_32_4]], 0, implicit $vaddsign1
++  ; CHECK-NEXT:   ST_s16_idx [[VEXTRACT_16_vec_extract_imm_vaddSign1_4]], [[COPY1]], [[PHI27]], implicit-def $pe2_ads, implicit $pe2_ads :: (store unknown-size into %ir.b, align 2)
++  ; CHECK-NEXT:   PseudoJ_jump_imm %bb.2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   PseudoRET implicit $lr
++  bb.0:
++    liveins: $p0, $p1, $p2, $r0, $r1, $r2
++
++    %0:ep = COPY $p0
++    %1:ep = COPY $p1
++    %2:ep = COPY $p2
++    %3:es = COPY $r0
++    %18:es = COPY $r1
++    %19:es = COPY $r2
++    %4:er = MOV_RLC_imm11_pseudo 24
++    %5:er = MOV_RLC_imm11_pseudo 0
++    LoopStart %4, 0
++
++  bb.1:
++    successors: %bb.1, %bb.2
++
++    %6:er = PHI %5, %bb.0, %7, %bb.1
++    %8:edj = COPY %6
++    %21:vec512 = VLD_x_idx_pseudo %0, %8 :: (load (<16 x s32>) from %ir.a)
++    %22:vec512 = VADD_32 %21, %21
++    %23:er = VEXTRACT_16_vec_extract_imm_vaddSign1 %22, 0, implicit $vaddsign1
++    ST_s16_idx %23, %1, %8, implicit-def $pe2_ads, implicit $pe2_ads :: (store (s16) into %ir.b)
++    %7:er = nuw nsw ADD_add_r_ri %6, 64, implicit-def dead $srcarry
++    PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++    PseudoJ_jump_imm %bb.2
++
++  bb.2:
++    PseudoRET implicit $lr
++...

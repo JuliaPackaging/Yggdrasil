@@ -1,0 +1,743 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 24 Dec 2026 10:09:38 +0000
+Subject: [PATCH] [AIE] Schedule SWP fragments next to a scheduling boundary
+
+The regions of a block are gathered before any loop is pipelined. An empty
+region, before a boundary that starts the block or after one that ends it, is
+skipped. When the post-pipeliner then puts an epilogue or a prologue there,
+the region is no longer empty and the machine scheduler visits it, but the
+BlockState has no entry for it. llc aborted, for example on a loop followed by
+a read of the cycle counter.
+
+Remember these empty regions, and add them to the block when the
+post-pipeliner fills them. That is before the edges between the loop and the
+block are built, so that the instructions beyond the boundary are not taken
+for part of the same region.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1662
+
+ llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp    |  60 ++-
+ llvm/lib/Target/AIE/AIEInterBlockScheduling.h      |  14 +
+ .../CodeGen/AIE/schedule/postpipeliner-boundary.ll | 436 +++++++++++++++++++++
+ .../AIE/schedule/postpipeliner-boundary.mir        | 129 ++++++
+ 4 files changed, 630 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AIE/schedule/postpipeliner-boundary.ll
+ create mode 100644 llvm/test/CodeGen/AIE/schedule/postpipeliner-boundary.mir
+
+diff --git a/llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp b/llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp
+index d6ed583f3847..3e47c51dbb8e 100644
+--- a/llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp
++++ b/llvm/lib/Target/AIE/AIEInterBlockScheduling.cpp
+@@ -627,6 +627,8 @@ class PipelineExtractor : public PipelineScheduleVisitor {
+         Prologue->BottomInsert.Clones.push_back(It->second);
+     }
+     Prologue->BottomInsert.rebuildCycleMapFromEnd();
++    if (!CopyTo.empty())
++      Prologue->addBottomInsertRegion();
+ 
+     InPrologue = false;
+     InLoop = true;
+@@ -660,6 +662,10 @@ class PipelineExtractor : public PipelineScheduleVisitor {
+         Epilogue->TopInsert.Clones.push_back(It->second);
+     }
+     Epilogue->TopInsert.rebuildCycleMapFromStart();
++    // A block with other predecessors does not keep the SWP epilogue, see
++    // makeDedicatedLoopExit.
++    if (!CopyTo.empty() && Epilogue->TheBlock->pred_size() == 1)
++      Epilogue->addTopInsertRegion();
+   }
+   void startBundle() override { CurrentBundle.clear(); }
+   void addToBundle(MachineInstr *MI) override {
+@@ -739,13 +745,7 @@ bool InterBlockScheduling::leaveBlock() {
+     // This is the first visit to this block. The region decomposition has been
+     // gathered. Now transition to Scheduling so the next pass actually
+     // schedules the gathered regions.
+-    //
+-    // The machine scheduler may skip enterRegion entirely for blocks that have
+-    // no schedulable region (empty blocks or single-instruction blocks). Ensure
+-    // the invariant that every block has at least one region by creating one
+-    // that covers the full block content.
+-    if (BS.getRegions().empty())
+-      BS.addRegion(BS.TheBlock, BS.TheBlock->begin(), BS.TheBlock->end());
++    BS.finishGathering();
+     if (BS.Kind == BlockType::Loop) {
+       // For loops, also create the interblock edges between the top and the
+       // bottom region.
+@@ -1422,8 +1422,9 @@ void InterBlockScheduling::buildGraph(InterBlockEdges &DAG) {
+ 
+   // After the boundary. Epilogue clones as TopFixed. A pipelined successor
+   // contributes its last-stage kernel head as TopFixed with an empty free
+-  // range; otherwise the successor's top-region free instructions. An empty
+-  // region is an empty block, so it contributes no free nodes.
++  // range; otherwise the successor's top-region free instructions. The top
++  // region of an empty block, or of one that starts with a scheduling boundary,
++  // may be empty and then contributes no free nodes.
+   addFixedInstrs(Succ.TopInsert, DAG, SuccBB);
+   if (Succ.isPipelined()) {
+     addLoopHeadBundles(DAG, Succ.getTop().Bundles, HR->getConflictHorizon(),
+@@ -2107,6 +2108,47 @@ void BlockState::restorePipelining() {
+   }
+ }
+ 
++void BlockState::finishGathering() {
++  // The machine scheduler may skip enterRegion entirely for blocks that have
++  // no schedulable region (empty blocks or single-instruction blocks). Ensure
++  // the invariant that every block has at least one region by creating one
++  // that covers the full block content.
++  if (Regions.empty())
++    addRegion(TheBlock, TheBlock->begin(), TheBlock->end());
++
++  // In a block without free instructions, the one region also takes the SWP
++  // fragments.
++  if (getTop().getFreeInstructions().empty())
++    return;
++
++  // The first and the last instruction are in the top and the bottom region,
++  // unless they are scheduling boundaries.
++  auto IsReal = [](const MachineInstr &MI) {
++    return !MI.isDebugOrPseudoInstr();
++  };
++  const auto First = find_if(*TheBlock, IsReal);
++  if (First == TheBlock->end())
++    return;
++  if (!is_contained(getTop().getFreeInstructions(), &*First))
++    EmptyTop.emplace(TheBlock, TheBlock->begin(), First);
++  const MachineBasicBlock::iterator Last = *find_if(reverse(*TheBlock), IsReal);
++  if (!is_contained(getBottom().getFreeInstructions(), &*Last))
++    EmptyBottom.emplace(TheBlock, std::next(Last), TheBlock->end());
++}
++
++// Regions are ordered bottom-up.
++void BlockState::addTopInsertRegion() {
++  if (EmptyTop)
++    Regions.push_back(std::move(*EmptyTop));
++  EmptyTop.reset();
++}
++
++void BlockState::addBottomInsertRegion() {
++  if (EmptyBottom)
++    Regions.insert(Regions.begin(), std::move(*EmptyBottom));
++  EmptyBottom.reset();
++}
++
+ int BlockState::getScheduleLength() const {
+   int Length = 0;
+   for (auto &R : Regions) {
+diff --git a/llvm/lib/Target/AIE/AIEInterBlockScheduling.h b/llvm/lib/Target/AIE/AIEInterBlockScheduling.h
+index a8bfe633b3d4..5774e3e23a4b 100644
+--- a/llvm/lib/Target/AIE/AIEInterBlockScheduling.h
++++ b/llvm/lib/Target/AIE/AIEInterBlockScheduling.h
+@@ -32,6 +32,7 @@
+ #include "llvm/CodeGen/MachineScheduler.h"
+ #include "llvm/CodeGen/ScheduleHazardRecognizer.h"
+ #include <memory>
++#include <optional>
+ 
+ namespace llvm::AIE {
+ 
+@@ -275,6 +276,12 @@ class BlockState {
+   /// Maintain the index of the region that is currently being updated.
+   unsigned CurrentRegion = 0;
+ 
++  /// The empty regions before a scheduling boundary that starts the block and
++  /// after one that ends it. The machine scheduler skips them, unless the
++  /// post-pipeliner puts a SWP epilogue or prologue there.
++  std::optional<Region> EmptyTop;
++  std::optional<Region> EmptyBottom;
++
+   /// Per-CFG-successor inter-block DDG edges. One entry per successor.
+   /// An edge spans the predecessor's bottom region and the successor's top
+   /// region. TopInsert and BottomInsert are both in that region only when
+@@ -342,6 +349,13 @@ public:
+     CurrentRegion = Regions.size();
+     Regions.emplace_back(BB, RegionBegin, RegionEnd);
+   }
++  /// Complete the regions once all of them are gathered: every block gets at
++  /// least one, and the skipped ones at its ends are remembered.
++  void finishGathering();
++  /// Called when the post-pipeliner has filled TopInsert or BottomInsert, so
++  /// that the region it will be scheduled in exists.
++  void addTopInsertRegion();
++  void addBottomInsertRegion();
+   auto &getCurrentRegion() const { return Regions.at(CurrentRegion); }
+   auto &getCurrentRegion() { return Regions[CurrentRegion]; }
+   auto &getPostSWP() const { return *PostSWP; }
+diff --git a/llvm/test/CodeGen/AIE/schedule/postpipeliner-boundary.ll b/llvm/test/CodeGen/AIE/schedule/postpipeliner-boundary.ll
+new file mode 100644
+index 000000000000..c8cbc1e76c7a
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/schedule/postpipeliner-boundary.ll
+@@ -0,0 +1,436 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++; RUN: llc -O2 -mtriple=aie2 -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE2
++; RUN: llc -O2 -mtriple=aie2p -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE2P
++; RUN: llc -O2 -mtriple=aie2ps -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=AIE2PS
++
++; A read of the cycle counter is a scheduling boundary. If a block starts with
++; one, the epilogue of the postpipelined loop before it forms a scheduling
++; region of its own.
++
++declare i64 @llvm.readcyclecounter()
++
++; The counter is read after the epilogue.
++define i64 @after(ptr noalias %a, ptr noalias %b) {
++; AIE2-LABEL: after:
++; AIE2:       // %bb.0: // %entry
++; AIE2-NEXT:    mova r1, #64; nopb ; nopx
++; AIE2-NEXT:    mova r1, #6; movx r0, #0; add.nc lc, r1, #-1
++; AIE2-NEXT:    lshl r2, r0, r1
++; AIE2-NEXT:    add r0, r0, #1; mov m0, r2
++; AIE2-NEXT:    mov p2, p0
++; AIE2-NEXT:    paddb [p2], m0
++; AIE2-NEXT:    vlda wh0, [p2, #32]
++; AIE2-NEXT:    vlda wl0, [p2, #0]; mov p2, p1
++; AIE2-NEXT:    paddb [p2], m0
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    movxm ls, #.LBB0_1
++; AIE2-NEXT:    nopb ; nopa ; nops ; movxm le, #.L_LEnd0; nopv
++; AIE2-NEXT:    nopb ; nopa ; nops ; nopx ; vadd.32 x2, x0, x0; nopv
++; AIE2-NEXT:  .LBB0_1: // %loop
++; AIE2-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2-NEXT:    nopb ; nopa ; nops ; lshl r2, r0, r1; nopm ; nopv
++; AIE2-NEXT:    nopb ; nopa ; vst wh2, [p2, #32]; add r0, r0, #1; mov m0, r2; nopv
++; AIE2-NEXT:    nopb ; nopa ; vst wl2, [p2, #0]; nopx ; mov p2, p0; nopv
++; AIE2-NEXT:    nopa ; paddb [p2], m0; nopx
++; AIE2-NEXT:    vlda wh0, [p2, #32]
++; AIE2-NEXT:    vlda wl0, [p2, #0]; mov p2, p1
++; AIE2-NEXT:    paddb [p2], m0
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:  .L_LEnd0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; nopx ; vadd.32 x2, x0, x0; nopv
++; AIE2-NEXT:  // %bb.2: // %done
++; AIE2-NEXT:    nopa ; nopb ; nopxm ; nops
++; AIE2-NEXT:    vst wh2, [p2, #32]
++; AIE2-NEXT:    vst wl2, [p2, #0]
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    mov r25:r24, cntr
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    nop // Delay Slot 5
++; AIE2-NEXT:    nop // Delay Slot 4
++; AIE2-NEXT:    nop // Delay Slot 3
++; AIE2-NEXT:    nop // Delay Slot 2
++; AIE2-NEXT:    or r0, r24, r24; mov r1, r25 // Delay Slot 1
++;
++; AIE2P-LABEL: after:
++; AIE2P:       // %bb.0: // %entry
++; AIE2P-NEXT:    mova r1, #64
++; AIE2P-NEXT:    mova r1, #6; movx r0, #0; add.nc lc, r1, #-1
++; AIE2P-NEXT:    lshl r2, r0, r1
++; AIE2P-NEXT:    movs dj0, r2; add r0, r0, #1
++; AIE2P-NEXT:    vldb x4, [p0, dj0]
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    movxm ls, #.LBB0_1
++; AIE2P-NEXT:    vadd.32 x6, x4, x4
++; AIE2P-NEXT:    nopa ; nopb ; nops ; movxm le, #.L_LEnd0; nopv
++; AIE2P-NEXT:  .LBB0_1: // %loop
++; AIE2P-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2P-NEXT:    nopa ; nopb ; vst x6, [p1, dj0]; lshl r2, r0, r1; nopm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; movs dj0, r2; add r0, r0, #1; nopm ; nopv
++; AIE2P-NEXT:    nopa ; vldb x4, [p0, dj0]; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopx
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    vadd.32 x6, x4, x4
++; AIE2P-NEXT:  .L_LEnd0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:  // %bb.2: // %done
++; AIE2P-NEXT:    nopa ; nopb ; nopx ; vst x6, [p1, dj0]
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    mov r1:r0, cntr
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    nop // Delay Slot 2
++; AIE2P-NEXT:    nop // Delay Slot 1
++;
++; AIE2PS-LABEL: after:
++; AIE2PS:       // %bb.0: // %entry
++; AIE2PS-NEXT:    mova r2, #6; nopb ; movx r0, #0; nopm ; nops
++; AIE2PS-NEXT:    lshl r4, r0, r2
++; AIE2PS-NEXT:    add r0, r0, #1; mov dj0, r4
++; AIE2PS-NEXT:    vldb x0, [p0, dj0]
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    mova r1, #64; add.nc le, pc, #.L_LEnd0; addm.nc ls, pc, #.LBB0_1
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; add.nc lc, r1, #-1; vadd.32 x2, x0, x0; nopv
++; AIE2PS-NEXT:  .LBB0_1: // %loop
++; AIE2PS-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; lshl r4, r0, r2; nopm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; vst x2, [p1, dj0]; add r0, r0, #1; mov dj0, r4; nopv
++; AIE2PS-NEXT:    nopa ; vldb x0, [p0, dj0]; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopxm
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:  .L_LEnd0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopx ; vadd.32 x2, x0, x0; nopv
++; AIE2PS-NEXT:  // %bb.2: // %done
++; AIE2PS-NEXT:    nopa ; nopb ; nopx
++; AIE2PS-NEXT:    vst x2, [p1, dj0]
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    mov r1:r0, cntr
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    nop // Delay Slot 2
++; AIE2PS-NEXT:    nop // Delay Slot 1
++entry:
++  br label %loop
++
++loop:
++  %i = phi i32 [ 0, %entry ], [ %n, %loop ]
++  %o = trunc i32 %i to i20
++  %p = getelementptr <16 x i32>, ptr %a, i20 %o
++  %q = getelementptr <16 x i32>, ptr %b, i20 %o
++  %x = load <16 x i32>, ptr %p
++  %y = add <16 x i32> %x, %x
++  store <16 x i32> %y, ptr %q
++  %n = add nuw nsw i32 %i, 1
++  %c = icmp eq i32 %n, 64
++  br i1 %c, label %done, label %loop
++
++done:
++  %t = call i64 @llvm.readcyclecounter()
++  ret i64 %t
++}
++
++; The counter is read before the first loop, between the epilogue of the first
++; and the prologue of the second loop, and after the second one.
++define i64 @between(ptr noalias %a, ptr noalias %b, ptr noalias %r) {
++; AIE2-LABEL: between:
++; AIE2:       // %bb.0: // %entry
++; AIE2-NEXT:    mova r0, #0; movx r1, #64
++; AIE2-NEXT:    mov r25:r24, cntr
++; AIE2-NEXT:    mova r3, #0; movx r2, #6
++; AIE2-NEXT:    lshl r4, r3, r2
++; AIE2-NEXT:    add r3, r3, #1; mov m0, r4
++; AIE2-NEXT:    mov p3, p0
++; AIE2-NEXT:    paddb [p3], m0
++; AIE2-NEXT:    vlda wh0, [p3, #32]
++; AIE2-NEXT:    vlda wl0, [p3, #0]; mov p3, p1
++; AIE2-NEXT:    paddb [p3], m0
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    add.nc lc, r1, #-1
++; AIE2-NEXT:    movxm ls, #.LBB1_1
++; AIE2-NEXT:    nopb ; nopa ; nops ; movxm le, #.L_LEnd2; nopv
++; AIE2-NEXT:    nopb ; nopa ; nops ; nopx ; vadd.32 x2, x0, x0; nopv
++; AIE2-NEXT:  .LBB1_1: // %loop1
++; AIE2-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2-NEXT:    nopb ; nopa ; nops ; lshl r4, r3, r2; nopm ; nopv
++; AIE2-NEXT:    nopb ; nopa ; vst wh2, [p3, #32]; add r3, r3, #1; mov m0, r4; nopv
++; AIE2-NEXT:    nopb ; nopa ; vst wl2, [p3, #0]; nopx ; mov p3, p0; nopv
++; AIE2-NEXT:    nopa ; paddb [p3], m0; nopx
++; AIE2-NEXT:    vlda wh0, [p3, #32]
++; AIE2-NEXT:    vlda wl0, [p3, #0]; mov p3, p1
++; AIE2-NEXT:    paddb [p3], m0
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:  .L_LEnd2:
++; AIE2-NEXT:    nopb ; nopa ; nops ; nopx ; vadd.32 x2, x0, x0; nopv
++; AIE2-NEXT:  // %bb.2: // %mid
++; AIE2-NEXT:    nopa ; nopb ; nopxm ; nops
++; AIE2-NEXT:    vst wh2, [p3, #32]
++; AIE2-NEXT:    vst wl2, [p3, #0]
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    mov r27:r26, cntr
++; AIE2-NEXT:    mova r1, #6; add.nc lc, r1, #-1
++; AIE2-NEXT:    lshl r2, r0, r1
++; AIE2-NEXT:    add r0, r0, #1; mov m0, r2
++; AIE2-NEXT:    mov p3, p1
++; AIE2-NEXT:    paddb [p3], m0
++; AIE2-NEXT:    vlda wh0, [p3, #32]
++; AIE2-NEXT:    vlda wl0, [p3, #0]; mov p3, p0
++; AIE2-NEXT:    paddb [p3], m0
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    movxm ls, #.LBB1_3
++; AIE2-NEXT:    nopb ; nopa ; nops ; movxm le, #.L_LEnd1; nopv
++; AIE2-NEXT:    nopb ; nopa ; nops ; nopx ; vadd.32 x2, x0, x0; nopv
++; AIE2-NEXT:  .LBB1_3: // %loop2
++; AIE2-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2-NEXT:    nopb ; nopa ; nops ; lshl r2, r0, r1; nopm ; nopv
++; AIE2-NEXT:    nopb ; nopa ; vst wh2, [p3, #32]; add r0, r0, #1; mov m0, r2; nopv
++; AIE2-NEXT:    nopb ; nopa ; vst wl2, [p3, #0]; nopx ; mov p3, p1; nopv
++; AIE2-NEXT:    nopa ; paddb [p3], m0; nopx
++; AIE2-NEXT:    vlda wh0, [p3, #32]
++; AIE2-NEXT:    vlda wl0, [p3, #0]; mov p3, p0
++; AIE2-NEXT:    paddb [p3], m0
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    nop
++; AIE2-NEXT:  .L_LEnd1:
++; AIE2-NEXT:    nopb ; nopa ; nops ; nopx ; vadd.32 x2, x0, x0; nopv
++; AIE2-NEXT:  // %bb.4: // %done
++; AIE2-NEXT:    nopa ; nopxm
++; AIE2-NEXT:    vst wh2, [p3, #32]
++; AIE2-NEXT:    vst wl2, [p3, #0]
++; AIE2-NEXT:    nop
++; AIE2-NEXT:    mov r29:r28, cntr
++; AIE2-NEXT:    sub r1, r26, r24
++; AIE2-NEXT:    ltu r0, r26, r24
++; AIE2-NEXT:    sub r2, r27, r25
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    ltu r3, r28, r26 // Delay Slot 5
++; AIE2-NEXT:    sub r4, r29, r27 // Delay Slot 4
++; AIE2-NEXT:    st r1, [p2, #0]; sub r2, r2, r0 // Delay Slot 3
++; AIE2-NEXT:    st r2, [p2, #4]; sub r0, r28, r26 // Delay Slot 2
++; AIE2-NEXT:    sub r1, r4, r3 // Delay Slot 1
++;
++; AIE2P-LABEL: between:
++; AIE2P:       // %bb.0: // %entry
++; AIE2P-NEXT:    mova r2, #0; nopb ; nops ; movx r3, #64; nopm ; nopv
++; AIE2P-NEXT:    nopx ; mov r1:r0, cntr
++; AIE2P-NEXT:    mova r5, #0; movx r4, #6
++; AIE2P-NEXT:    lshl r6, r5, r4
++; AIE2P-NEXT:    movs dj0, r6; add r5, r5, #1
++; AIE2P-NEXT:    vldb x4, [p0, dj0]
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    add.nc lc, r3, #-1
++; AIE2P-NEXT:    movxm ls, #.LBB1_1
++; AIE2P-NEXT:    vadd.32 x6, x4, x4
++; AIE2P-NEXT:    nopa ; nopb ; nops ; movxm le, #.L_LEnd2; nopv
++; AIE2P-NEXT:  .LBB1_1: // %loop1
++; AIE2P-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2P-NEXT:    nopa ; nopb ; vst x6, [p1, dj0]; lshl r6, r5, r4; nopm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; movs dj0, r6; add r5, r5, #1; nopm ; nopv
++; AIE2P-NEXT:    nopa ; vldb x4, [p0, dj0]; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopx
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    vadd.32 x6, x4, x4
++; AIE2P-NEXT:  .L_LEnd2:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:  // %bb.2: // %mid
++; AIE2P-NEXT:    nopa ; nopb ; vst x6, [p1, dj0]; nopxm ; nopv
++; AIE2P-NEXT:    nopx
++; AIE2P-NEXT:    mov r5:r4, cntr
++; AIE2P-NEXT:    mova r3, #6; add.nc lc, r3, #-1
++; AIE2P-NEXT:    lshl r6, r2, r3
++; AIE2P-NEXT:    movs dj0, r6; add r2, r2, #1
++; AIE2P-NEXT:    vldb x4, [p1, dj0]
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    movxm ls, #.LBB1_3
++; AIE2P-NEXT:    vadd.32 x6, x4, x4
++; AIE2P-NEXT:    nopa ; nopb ; nops ; movxm le, #.L_LEnd1; nopv
++; AIE2P-NEXT:  .LBB1_3: // %loop2
++; AIE2P-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2P-NEXT:    nopa ; nopb ; vst x6, [p0, dj0]; lshl r6, r2, r3; nopm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; movs dj0, r6; add r2, r2, #1; nopm ; nopv
++; AIE2P-NEXT:    nopa ; vldb x4, [p1, dj0]; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; nopx
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    nop
++; AIE2P-NEXT:    vadd.32 x6, x4, x4
++; AIE2P-NEXT:  .L_LEnd1:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:  // %bb.4: // %done
++; AIE2P-NEXT:    nopa ; nopb ; vst x6, [p0, dj0]; nopxm ; nopv
++; AIE2P-NEXT:    nopx
++; AIE2P-NEXT:    mov r3:r2, cntr
++; AIE2P-NEXT:    sub r6, r4, r0
++; AIE2P-NEXT:    ltu r0, r4, r0
++; AIE2P-NEXT:    sub r1, r5, r1
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    sub r7, r1, r0 // Delay Slot 5
++; AIE2P-NEXT:    sub r0, r2, r4 // Delay Slot 4
++; AIE2P-NEXT:    st r6, [p2, #0]; ltu r1, r2, r4 // Delay Slot 3
++; AIE2P-NEXT:    st r7, [p2, #4]; sub r2, r3, r5 // Delay Slot 2
++; AIE2P-NEXT:    sub r1, r2, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: between:
++; AIE2PS:       // %bb.0: // %entry
++; AIE2PS-NEXT:    mova r2, #0; movx r3, #64
++; AIE2PS-NEXT:    mov r1:r0, cntr
++; AIE2PS-NEXT:    mova r6, #0; mov r4, #6
++; AIE2PS-NEXT:    lshl r16, r6, r4
++; AIE2PS-NEXT:    movs dj0, r16; add r6, r6, #1
++; AIE2PS-NEXT:    vldb x0, [p0, dj0]
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    add.nc lc, r3, #-1; vadd.32 x2, x0, x0
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; add.nc ls, pc, #.LBB1_1; addm.nc le, pc, #.L_LEnd2; nopv
++; AIE2PS-NEXT:  .LBB1_1: // %loop1
++; AIE2PS-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2PS-NEXT:    nopa ; nopb ; vst x2, [p1, dj0]; lshl r16, r6, r4; nopm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; movs dj0, r16; add r6, r6, #1; nopm ; nopv
++; AIE2PS-NEXT:    nopa ; vldb x0, [p0, dj0]; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopx
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    vadd.32 x2, x0, x0
++; AIE2PS-NEXT:  .L_LEnd2:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:  // %bb.2: // %mid
++; AIE2PS-NEXT:    vst x2, [p1, dj0]; nopx
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    mov r5:r4, cntr
++; AIE2PS-NEXT:    mova r6, #6
++; AIE2PS-NEXT:    lshl r16, r2, r6
++; AIE2PS-NEXT:    movs dj0, r16; add r2, r2, #1
++; AIE2PS-NEXT:    vldb x0, [p1, dj0]
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    add.nc lc, r3, #-1; vadd.32 x2, x0, x0
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; add.nc ls, pc, #.LBB1_3; addm.nc le, pc, #.L_LEnd1; nopv
++; AIE2PS-NEXT:  .LBB1_3: // %loop2
++; AIE2PS-NEXT:    // =>This Inner Loop Header: Depth=1
++; AIE2PS-NEXT:    nopa ; nopb ; vst x2, [p0, dj0]; lshl r16, r2, r6; nopm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; movs dj0, r16; add r2, r2, #1; nopm ; nopv
++; AIE2PS-NEXT:    nopa ; vldb x0, [p1, dj0]; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; nopx
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    nop
++; AIE2PS-NEXT:    vadd.32 x2, x0, x0
++; AIE2PS-NEXT:  .L_LEnd1:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:  // %bb.4: // %done
++; AIE2PS-NEXT:    nopa ; nopb ; vst x2, [p0, dj0]; nopxm ; nopv
++; AIE2PS-NEXT:    nopx
++; AIE2PS-NEXT:    mov r3:r2, cntr
++; AIE2PS-NEXT:    sub r6, r4, r0
++; AIE2PS-NEXT:    ltu r0, r4, r0
++; AIE2PS-NEXT:    sub r16, r5, r1
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    sub r16, r16, r0 // Delay Slot 5
++; AIE2PS-NEXT:    sub r0, r2, r4 // Delay Slot 4
++; AIE2PS-NEXT:    st r6, [p2, #0]; ltu r2, r2, r4 // Delay Slot 3
++; AIE2PS-NEXT:    st r16, [p2, #4]; sub r4, r3, r5 // Delay Slot 2
++; AIE2PS-NEXT:    sub r1, r4, r2 // Delay Slot 1
++entry:
++  %t0 = call i64 @llvm.readcyclecounter()
++  br label %loop1
++
++loop1:
++  %i1 = phi i32 [ 0, %entry ], [ %n1, %loop1 ]
++  %o1 = trunc i32 %i1 to i20
++  %p1 = getelementptr <16 x i32>, ptr %a, i20 %o1
++  %q1 = getelementptr <16 x i32>, ptr %b, i20 %o1
++  %x1 = load <16 x i32>, ptr %p1
++  %y1 = add <16 x i32> %x1, %x1
++  store <16 x i32> %y1, ptr %q1
++  %n1 = add nuw nsw i32 %i1, 1
++  %c1 = icmp eq i32 %n1, 64
++  br i1 %c1, label %mid, label %loop1
++
++mid:
++  %t1 = call i64 @llvm.readcyclecounter()
++  br label %loop2
++
++loop2:
++  %i2 = phi i32 [ 0, %mid ], [ %n2, %loop2 ]
++  %o2 = trunc i32 %i2 to i20
++  %p2 = getelementptr <16 x i32>, ptr %b, i20 %o2
++  %q2 = getelementptr <16 x i32>, ptr %a, i20 %o2
++  %x2 = load <16 x i32>, ptr %p2
++  %y2 = add <16 x i32> %x2, %x2
++  store <16 x i32> %y2, ptr %q2
++  %n2 = add nuw nsw i32 %i2, 1
++  %c2 = icmp eq i32 %n2, 64
++  br i1 %c2, label %done, label %loop2
++
++done:
++  %t2 = call i64 @llvm.readcyclecounter()
++  %d1 = sub i64 %t1, %t0
++  store i64 %d1, ptr %r
++  %d2 = sub i64 %t2, %t1
++  ret i64 %d2
++}
+diff --git a/llvm/test/CodeGen/AIE/schedule/postpipeliner-boundary.mir b/llvm/test/CodeGen/AIE/schedule/postpipeliner-boundary.mir
+new file mode 100644
+index 000000000000..0e87f99e4abc
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/schedule/postpipeliner-boundary.mir
+@@ -0,0 +1,129 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++# RUN: llc -mtriple=aie2p -verify-machineinstrs -run-pass=postmisched %s -o - | FileCheck %s
++
++# A preheader that ends with a scheduling boundary, here a read of the cycle
++# counter. The prologue of the postpipelined loop comes after it, in a
++# scheduling region of its own.
++
++--- |
++  define void @bottom(ptr noalias %a, ptr noalias %b) {
++  entry:
++    br label %loop
++  loop:
++    br i1 poison, label %loop, label %done, !llvm.loop !0
++  done:
++    ret void
++  }
++
++  !0 = distinct !{!0, !1}
++  !1 = !{!"llvm.loop.itercount.range", i32 64, i32 64}
++...
++---
++name:            bottom
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: bottom
++  ; CHECK: bb.0.entry:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT:   liveins: $p0, $p1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $ls = MOVXM %bb.1
++  ; CHECK-NEXT:   BUNDLE implicit-def $r1, implicit-def $le {
++  ; CHECK-NEXT:     renamable $r1 = MOVA 64
++  ; CHECK-NEXT:     $le = MOVXM <mcsymbol .L_LEnd0>
++  ; CHECK-NEXT:   }
++  ; CHECK-NEXT:   BUNDLE implicit-def $r1, implicit-def $r0, implicit-def $lc {
++  ; CHECK-NEXT:     renamable $r1 = MOVA 6
++  ; CHECK-NEXT:     renamable $r0 = MOVX_alu_cg 0
++  ; CHECK-NEXT:     $lc = ADD_NC_mv_add_ri internal $r1, -1
++  ; CHECK-NEXT:   }
++  ; CHECK-NEXT:   renamable $l2 = MOV_alu_mv_mv_mv_cntr2l
++  ; CHECK-NEXT:   $r2 = LSHL renamable $r0, renamable $r1
++  ; CHECK-NEXT:   BUNDLE implicit-def $dj0, implicit-def $r0, implicit-def dead $srcarry, implicit killed $r2, implicit killed $r0 {
++  ; CHECK-NEXT:     $dj0 = MOVS killed $r2
++  ; CHECK-NEXT:     renamable $r0 = nuw nsw ADD_add_r_ri killed renamable $r0, 1, implicit-def dead $srcarry
++  ; CHECK-NEXT:   }
++  ; CHECK-NEXT:   $x4 = VLDB_dmx_ldb_x_idx renamable $p0, killed $dj0 :: (load (<16 x s32>) from %ir.a)
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   $x6 = VADD_32 killed $x4, $x4
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1.loop:
++  ; CHECK-NEXT:   successors: %bb.1(0x7c000000), %bb.2(0x04000000)
++  ; CHECK-NEXT:   liveins: $p0, $p1, $r0, $r1, $l2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   BUNDLE implicit-def $r2, implicit killed $x6, implicit $p1, implicit killed $dj0, implicit $r0, implicit $r1 :: (store (<16 x s32>) into %ir.b) {
++  ; CHECK-NEXT:     VST_dmx_sts_x_idx killed $x6, renamable $p1, killed $dj0 :: (store (<16 x s32>) into %ir.b)
++  ; CHECK-NEXT:     $r2 = LSHL renamable $r0, renamable $r1
++  ; CHECK-NEXT:   }
++  ; CHECK-NEXT:   BUNDLE implicit-def $dj0, implicit-def $r0, implicit-def dead $srcarry, implicit killed $r2, implicit killed $r0 {
++  ; CHECK-NEXT:     $dj0 = MOVS killed $r2
++  ; CHECK-NEXT:     renamable $r0 = nuw nsw ADD_add_r_ri killed renamable $r0, 1, implicit-def dead $srcarry
++  ; CHECK-NEXT:   }
++  ; CHECK-NEXT:   $x4 = VLDB_dmx_ldb_x_idx renamable $p0, killed $dj0 :: (load (<16 x s32>) from %ir.a)
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   $x6 = VADD_32 killed $x4, $x4
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2.done:
++  ; CHECK-NEXT:   liveins: $l2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   BUNDLE implicit-def $r0, implicit killed $x6, implicit killed $p1, implicit killed $dj0, implicit $lr :: (store (<16 x s32>) into %ir.b) {
++  ; CHECK-NEXT:     $r0 = MOVA 1
++  ; CHECK-NEXT:     VST_dmx_sts_x_idx killed $x6, killed renamable $p1, killed $dj0 :: (store (<16 x s32>) into %ir.b)
++  ; CHECK-NEXT:     RET implicit $lr
++  ; CHECK-NEXT:   }
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   NOP
++  ; CHECK-NEXT:   DelayedSchedBarrier implicit killed $r0, implicit killed $l2
++  bb.0.entry:
++    successors: %bb.1(0x80000000)
++    liveins: $p0, $p1
++
++    renamable $r1 = MOV_RLC_imm11_pseudo 64
++    renamable $r0 = MOV_RLC_imm11_pseudo 0
++    $lc = ADD_NC_mv_add_ri $r1, 0
++    $ls = MOVXM %bb.1
++    $le = MOVXM <mcsymbol .L_LEnd0>
++    renamable $r1 = MOV_RLC_imm11_pseudo 6
++    renamable $l2 = MOV_alu_mv_mv_mv_cntr2l
++
++  bb.1.loop:
++    successors: %bb.1(0x7c000000), %bb.2(0x04000000)
++    liveins: $p0, $p1, $r0, $r1, $l2
++
++    renamable $r2 = LSHL renamable $r0, renamable $r1
++    $dj0 = MOV_scalar_pseudo killed $r2
++    renamable $x4 = VLD_x_idx_pseudo renamable $p0, renamable $dj0 :: (load (<16 x s32>) from %ir.a)
++    renamable $x6 = VADD_32 killed renamable $x4, renamable $x4
++    VST_dmx_sts_x_idx killed renamable $x6, renamable $p1, killed renamable $dj0 :: (store (<16 x s32>) into %ir.b)
++    renamable $r0 = nuw nsw ADD_add_r_ri killed renamable $r0, 1, implicit-def dead $srcarry
++    PseudoLoopEnd <mcsymbol .L_LEnd0>, %bb.1
++
++  bb.2.done:
++    liveins: $l2
++
++    $r0 = MOV_RLC_imm11_pseudo 1
++    RET implicit $lr
++    DelayedSchedBarrier implicit $r0, implicit $l2
++...
