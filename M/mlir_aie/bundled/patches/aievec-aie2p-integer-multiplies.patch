@@ -1,4 +1,4 @@
-From f0a97010beaf6f13e438743880a6caa1d3d49211 Mon Sep 17 00:00:00 2001
+From 3ff45ad7021a7c7de775b93847b26f10f74efca5 Mon Sep 17 00:00:00 2001
 From: Simeon David Schaub <simeon@schaub.rocks>
 Date: Wed, 23 Dec 2026 19:54:05 +0000
 Subject: [PATCH] [AIEVec] AIE2P: lower integer multiplies of 32 x i8, 32 x i16
@@ -15,10 +15,14 @@ i16 halves. Wider i32 multiplies are split into 16 lanes, except that 32 lanes
 sign-extended from i8 or i16 are multiplied as those. A multiply whose result
 is added is converted too, as AIE2P has no integer `aievec.mac_elem`.
 
+Shuffles take the low bits of the products, as `arith.muli` wraps around. An
+`aievec.srs` would clamp them in a core that saturates, which one other `srs`
+in it can ask for. This also covers `vector<64xi16>`, which clamped before.
+
 The conversion on AIE2P is now a pattern of its own. Unlike the AIE2 one, it
 does not look through `arith.extui`, since the multiply is signed.
 
-Backport of mlir-aie 46057a08f (#4275) to v1.5.0, where
+Backport of mlir-aie 46057a08f and e66f3a31e (#4275) to v1.5.0, where
 `padVectorWithPoison` and `extractLowerLanes` move up in the file, to
 before their first use now.
 

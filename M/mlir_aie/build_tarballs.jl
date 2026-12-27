@@ -106,6 +106,10 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-keep-srs-before-ups.patch
 # upstream after v1.5.0.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-srs-by-zero-rounding.patch
 
+# On AIE2P, products of 32 x i8, 32 x i16 and i32 vectors did not compile; from an
+# open upstream PR.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-aie2p-integer-multiplies.patch
+
 CMAKE_FLAGS=()
 CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
 CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN})
