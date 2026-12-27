@@ -3,57 +3,54 @@
 using BinaryBuilder
 
 name = "Fontconfig"
-version = v"2.18.4"
+version = v"2.19.0"
 
 # Collection of sources required to build FriBidi
 sources = [
     ArchiveSource("https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/$(version)/fontconfig-$(version).tar.xz",
-                  "95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794bee3"),
-    DirectorySource("bundled"),
+                  "726aa8ef573c08ae3a721ed537dea45070bd23f531b369a5b65034f4e3553227"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd $WORKSPACE/srcdir/fontconfig-*
 
-FLAGS=()
-if [[ "${target}" == *-linux-* ]] || [[ "${target}" == *-freebsd* ]]; then
-    FLAGS+=(--with-add-fonts="/usr/local/share/fonts")
-    if [[ "${target}" == *-linux-* ]]; then
-        FLAGS+=(--with-cache-dir="/var/cache/fontconfig")
-    elif [[ "${target}" == *-freebsd* ]]; then
-        FLAGS+=(--with-cache-dir="/var/db/fontconfig")
-    fi
-elif [[ "${target}" == *-apple-* ]]; then
-    FLAGS+=(--with-add-fonts="/System/Library/Fonts,/Library/Fonts,~/Library/Fonts,/System/Library/Assets/com_apple_MobileAsset_Font4,/System/Library/Assets/com_apple_MobileAsset_Font5")
+if [[ "${target}" == "${MACHTYPE}" ]]; then
+    # When building for the host platform, the system libexpat is picked up
+    rm -f /usr/lib/libexpat.so*
 fi
 
-# Apply MinGW patches: https://github.com/msys2/MINGW-packages/tree/33f847297fe429d145cd9d72cb1fbbc574431cc5/mingw-w64-fontconfig
-atomic_patch -p1 "${WORKSPACE}/srcdir/patches/0002-fix-mkdir.mingw.patch"
-atomic_patch -p1 "${WORKSPACE}/srcdir/patches/0004-fix-mkdtemp.mingw.patch"
-atomic_patch -p1 "${WORKSPACE}/srcdir/patches/0005-fix-setenv.mingw.patch"
+# Fontconfig requires meson >= 1.11.0. Install it into a private directory; see the Pango recipe.
+python3 -m pip install --ignore-installed --target=/tmp/meson meson==1.11.2
+export PYTHONPATH="/tmp/meson${PYTHONPATH:+:${PYTHONPATH}}"
+export PATH="/tmp/meson/bin:${PATH}"
 
-# The Autotools build of 2.18.x was not kept in sync with the Meson build:
-# `configure.ac` is missing the `xlocale.h` check that `src/fcint.h` needs for
-# `locale_t` and the `LC_*_MASK` constants on macOS and FreeBSD, it is missing
-# the `_vsnprintf_l` check that keeps Windows out of the `FcLocaleSetCurrent`
-# code path, and the `Makefile.am`s never picked up `fcconffile.c`/`fc-genconf`.
-# Reported as <https://gitlab.freedesktop.org/fontconfig/fontconfig/-/work_items/561>
-atomic_patch -p1 "${WORKSPACE}/srcdir/patches/0006-configure-check-xlocale.patch"
-atomic_patch -p1 "${WORKSPACE}/srcdir/patches/0007-configure-check-vsnprintf_l.patch"
-atomic_patch -p1 "${WORKSPACE}/srcdir/patches/0008-build-fcconffile-and-fc-genconf.patch"
+FLAGS=()
+if [[ "${target}" == *-linux-* ]]; then
+    FLAGS+=(-Dcache-dir="/var/cache/fontconfig")
+elif [[ "${target}" == *-freebsd* ]]; then
+    FLAGS+=(-Dcache-dir="/var/db/fontconfig")
+fi
 
-autoreconf
-# The `va_copy` check in `m4/va_copy.m4` uses `AC_RUN_IFELSE` without a
-# cross-compiling fallback, so preseed its cache variable: all our compilers
-# provide the C99 `va_copy` macro.
-./configure --prefix=$prefix --build=${MACHTYPE} --host=$target --disable-docs "${FLAGS[@]}" ac_cv_va_copy=C99
+# The default font directories already cover everything we need. Do not
+# look for additional ones, since this would probe the build environment.
+#
+# Do not fall back to the bundled subprojects (e.g. a stub `libintl`).
+meson setup builddir \
+    --cross-file="${MESON_TARGET_TOOLCHAIN}" \
+    --buildtype=release \
+    --wrap-mode=nofallback \
+    -Dadditional-fonts-dirs=no \
+    -Dcache-build=disabled \
+    -Ddoc=disabled \
+    -Dtests=disabled \
+    -Dtools=enabled \
+    -Dxml-backend=expat \
+    "${FLAGS[@]}"
+meson compile -C builddir -j${nproc}
+meson install -C builddir
 
-# Disable tests
-sed -i 's,all-am: Makefile $(PROGRAMS),all-am:,' test/Makefile
-
-make -j${nproc}
-make install
+install_license COPYING
 """
 
 # These are the platforms we will build for by default, unless further
@@ -94,4 +91,4 @@ get!(ENV, "FONTCONFIG_FILE", fonts_conf)
 
 # Build the tarballs, and possibly a `build.jl` as well.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               init_block=init_block, julia_compat="1.6", preferred_gcc_version=v"6")
+               clang_use_lld=false, init_block=init_block, julia_compat="1.6", preferred_gcc_version=v"6")
