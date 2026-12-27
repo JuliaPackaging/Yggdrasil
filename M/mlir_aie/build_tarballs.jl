@@ -102,6 +102,10 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-bfp16-load-stream-fills.patc
 # widening again gave the wide value; from an open upstream PR and a merged one.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-keep-srs-before-ups.patch
 
+# An integer srs that shifts by 0 changed how its core rounds floats; merged
+# upstream after v1.5.0.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-srs-by-zero-rounding.patch
+
 CMAKE_FLAGS=()
 CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
 CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN})
