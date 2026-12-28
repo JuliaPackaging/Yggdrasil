@@ -84,6 +84,13 @@ in the trusted registration job.
   is at most the Julia that runs BinaryBuilder here.  x86_64 Linux (glibc)
   also checks the `any` JLLs.  There is no check for a
   `[skip build]` commit, or for the projects in `REUSE_TARBALLS`.
+* **Standard library and LLVM JLLs:** a JLL is not load-checked on a Julia version
+  that ships it as a standard library (according to
+  [HistoricalStdlibVersions](https://github.com/JuliaPackaging/HistoricalStdlibVersions.jl)),
+  as that Julia pins its own version of it.  The JLLs that need the
+  `libLLVM_jll` of their own LLVM version (`LLVM_JLLS` in
+  [`utils.jl`](./utils.jl)) are not load-checked at all, as they load only on a
+  Julia that ships that LLVM, if there is one.
 * **Platform comparison:** on pull requests, for each project, the platforms that the build
   provides are compared with those of the JLL's previous release, the highest
   registered version that is not above the one being built (see
