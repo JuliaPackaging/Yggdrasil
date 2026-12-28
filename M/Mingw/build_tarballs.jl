@@ -8,11 +8,15 @@ version = v"11.0.1"
 sources = [
     ArchiveSource("https://sourceforge.net/projects/mingw-w64/files/mingw-w64/mingw-w64-release/mingw-w64-v$(version).tar.bz2",
                   "3f66bce069ee8bed7439a1a13da7cb91a5e67ea6170f21317ac7f5794625ee10"),
+    DirectorySource("./bundled"),
 ]
 
 # Bash recipe for building across all platforms
 script = raw"""
 cd ${WORKSPACE}/srcdir/mingw-*/
+
+# Without this, concurrent first uses of a `std::shared_mutex` can fail to lock it
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/winpthreads-rwlock-static-init-race.patch
 
 # Install licenses
 install_license ${WORKSPACE}/srcdir/mingw-*/COPYING
