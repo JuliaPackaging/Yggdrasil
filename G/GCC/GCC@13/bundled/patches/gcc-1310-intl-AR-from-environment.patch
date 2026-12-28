@@ -1,0 +1,20 @@
+intl: Take `ar` from the environment
+
+The in-tree libintl, which is built for hosts whose C library has none, hardcodes
+`AR = ar`, and our build environment has only prefixed tools (`x86_64-linux-gnu-ar`, ...).
+Use `?=` so that the `AR` the top-level Makefile exports wins.  GCC 14 replaced intl with an
+external gettext.  Our GCC 9 recipe has the same change (gcc-902).
+
+diff --git a/intl/Makefile.in b/intl/Makefile.in
+index 5beebdc..d1c74ba 100644
+--- a/intl/Makefile.in
++++ b/intl/Makefile.in
+@@ -36,7 +36,7 @@ datadir = @datadir@
+ localedir = $(datadir)/locale
+ aliaspath = $(localedir)
+ 
+-AR = ar
++AR ?= ar
+ ACLOCAL = @ACLOCAL@
+ AUTOCONF = @AUTOCONF@
+ AUTOHEADER = @AUTOHEADER@
