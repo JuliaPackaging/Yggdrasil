@@ -26,6 +26,8 @@ function get_script(; debug::Bool)
         atomic_patch -p0 ./patches/page_fault_handler_thread_local.patch
         # Forget freed shared USM that was made resident (intel/compute-runtime@1390935)
         atomic_patch -p0 ./patches/drop_freed_shared_make_resident.patch
+        # Keep heaps replaced during an append resident for the submission that uses them
+        atomic_patch -p0 ./patches/keep_replaced_heaps_resident.patch
         mkdir -p tmpdir
         export TMPDIR=$(pwd)/tmpdir
         export CCACHE_TEMPDIR=$(pwd)/tmpdir
