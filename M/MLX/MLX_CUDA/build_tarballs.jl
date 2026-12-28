@@ -57,3 +57,5 @@ for platform in platforms
                    preferred_gcc_version,
                    augment_platform_block=CUDA.augment)
 end
+
+# Build trigger: 1
