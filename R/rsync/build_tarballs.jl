@@ -58,4 +58,7 @@ dependencies = [
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
-build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies; julia_compat="1.6")
+# Note: On x86_64, Lz4_jll, Zstd_jll, and Libiconv_jll (via libidn2_jll) need `memcpy@GLIBC_2.14`.
+# GCC 4.8 links against glibc 2.12, we need at least GCC 5 to have glibc 2.17.
+build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
+               julia_compat="1.6", preferred_gcc_version=v"5")
