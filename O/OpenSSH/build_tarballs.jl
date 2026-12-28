@@ -73,7 +73,7 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("Zlib_jll"; platforms=filter(!Sys.iswindows, platforms)),
+    Dependency("Zlib_jll"; compat="1.2.12", platforms=filter(!Sys.iswindows, platforms)),
     Dependency("OpenSSL_jll"; compat="3.0.16", platforms=filter(!Sys.iswindows, platforms)),
 ]
 
