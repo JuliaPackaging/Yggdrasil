@@ -1,12 +1,12 @@
 using BinaryBuilder
 
 name = "OpenSSH"
-version = v"10.6.2"
+version = v"10.7.1"
 
 # Collection of sources required to complete build
 sources = [
-    ArchiveSource("https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p2.tar.gz",
-                  "9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b"),
+    ArchiveSource("https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.7p1.tar.gz",
+                  "16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460"),
     ArchiveSource("https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win32.zip",
                   "4f7218ec8f1df9217ed17fbfaf16057d7d40559a04eeae710ce234feabbd618b"; unpack_target = "i686-w64-mingw32"),
     ArchiveSource("https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip",
@@ -73,7 +73,7 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("Zlib_jll"; platforms=filter(!Sys.iswindows, platforms)),
+    Dependency("Zlib_jll"; compat="1.2.12", platforms=filter(!Sys.iswindows, platforms)),
     Dependency("OpenSSL_jll"; compat="3.0.16", platforms=filter(!Sys.iswindows, platforms)),
 ]
 
