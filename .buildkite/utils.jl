@@ -16,6 +16,7 @@ function check_pkgserver_latency(; tolerance = Hour(1))
     catch e
         # Let us know the download of the registry went wrong, but do not hard fail
         @error "Could not download the registry" exception=(e, catch_backtrace())
+        return
     end
 
     last_mod_idx = findfirst(h -> first(h) == "last-modified", resp.headers)
@@ -71,7 +72,7 @@ function annotate(annotation; context="default", style="info", append=true)
             write(io, annotation)
         end
     catch err
-        @error("Unable to annotate", err)
+        @error("Unable to annotate", annotation, err)
     end
 end
 
@@ -529,7 +530,7 @@ function bb1_load_check_step(ps::BB1PackageStep, julia_version)
     )
 end
 
-exec(cmd; stdout=Base.stdout, stderr=Base.stderr) = @assert success(pipeline(cmd; stderr, stdout))
+exec(cmd; stdout=Base.stdout, stderr=Base.stderr) = run(pipeline(cmd; stderr, stdout))
 
 YGGDRASIL_BASE = dirname(@__DIR__)
 YGGDRASIL_COMMIT = get(ENV, "BUILDKITE_COMMIT", "1a2b3c")[1:6]
