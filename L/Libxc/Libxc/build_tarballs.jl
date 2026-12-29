@@ -38,7 +38,6 @@ make install
 # platforms are passed in on the command line
 platforms = supported_platforms()
 platforms = expand_gfortran_versions(platforms)
-platforms = remove_unsupported_platforms(platforms)
 
 # The products that we will ensure are always built
 products = [
