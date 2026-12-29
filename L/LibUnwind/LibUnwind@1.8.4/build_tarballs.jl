@@ -27,6 +27,21 @@ if [[ ${target} == aarch64-linux-musl ]]; then
 fi
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/libunwind-disable-initial-exec-tls.patch
 
+# Security and memory-safety fixes from libunwind 1.10.0 that are missing from 1.8.4.
+# The order matters, several of these change the same files.
+for fix in \
+    minidebuginfo-allocator \
+    section-table-overflow \
+    dwarf-getfp \
+    debuglink-crc \
+    debug-frame-bounds \
+    dynamic-symbol-bounds \
+    coredump-note-bounds \
+    coredump-empty-filename
+do
+    atomic_patch -p1 ${WORKSPACE}/srcdir/patches/libunwind-${fix}.patch
+done
+
 if [[ ${bb_full_target} == *-sanitize+memory* ]]; then
     # Install msan runtime (for clang)
     cp -rL ${libdir}/linux/* /opt/x86_64-linux-musl/lib/clang/*/lib/linux/
