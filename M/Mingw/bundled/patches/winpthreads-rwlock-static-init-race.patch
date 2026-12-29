@@ -1,0 +1,60 @@
+winpthreads: fix concurrent first use of a PTHREAD_RWLOCK_INITIALIZER
+
+Backport of https://github.com/mingw-w64/mingw-w64/commit/fcc67d0d78970c7c670e3094026c048ad732b769
+(https://sourceforge.net/p/mingw-w64/bugs/883/), which is not in a release as of v14.0.0.
+In v11.0.1, rwl_ref() uses the INIT_RWLOCK macro for the code this replaces.
+
+--- a/mingw-w64-libraries/winpthreads/src/rwlock.c
++++ b/mingw-w64-libraries/winpthreads/src/rwlock.c
+@@ -44,13 +44,40 @@
+     return res;
+ }
+ 
++static pthread_spinlock_t cond_locked = PTHREAD_SPINLOCK_INITIALIZER;
++
+ static WINPTHREADS_ATTRIBUTE((noinline)) int rwl_ref(pthread_rwlock_t *rwl, int f )
+ {
+     int r = 0;
+-    INIT_RWLOCK(rwl);
++
++    if (!rwl)
++        return EINVAL;
++
++    if (STATIC_RWL_INITIALIZER(*rwl)) {
++        pthread_rwlock_t rw_;
++        pthread_spin_lock(&cond_locked);
++        rw_ = *rwl;
++
++        if (rw_ == PTHREAD_RWLOCK_INITIALIZER) {
++            /* we initialize rwlock on a local variable */
++            r = pthread_rwlock_init (&rw_, NULL);
++            if (r == 0) {
++                ((rwlock_t *)rw_)->busy ++;
++                /**
++                 * only at the end do we change the *rwl state from
++                 * PTHREAD_RWLOCK_INITIALIZER to a fully initialized rwlock
++                 */
++                InterlockedExchangePointer((void * volatile*)rwl, (void *)rw_);
++            }
++            pthread_spin_unlock(&cond_locked);
++            return r;
++        }
++        pthread_spin_unlock(&cond_locked);
++    }
++
+     pthread_spin_lock(&rwl_global);
+ 
+-    if (!rwl || !*rwl || ((rwlock_t *)*rwl)->valid != LIFE_RWLOCK) r = EINVAL;
++    if (!*rwl || ((rwlock_t *)*rwl)->valid != LIFE_RWLOCK) r = EINVAL;
+     else {
+         ((rwlock_t *)*rwl)->busy ++;
+     }
+@@ -148,8 +175,6 @@
+ }
+ #endif
+ 
+-static pthread_spinlock_t cond_locked = PTHREAD_SPINLOCK_INITIALIZER;
+-
+ static WINPTHREADS_ATTRIBUTE((noinline)) int rwlock_static_init(pthread_rwlock_t *rw)
+ {
+   int r;
