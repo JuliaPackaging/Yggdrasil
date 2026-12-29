@@ -3,8 +3,8 @@ using BinaryBuilderBase: sanitize
 
 name = "LibUnwind"
 version = v"1.8.4"
-# Raising julia_compat needs a new JLL version: compat bounds cannot tell build numbers apart
-ygg_version = v"1.8.5"
+# The JLL version is ahead of upstream: 1.8.5 raised julia_compat, 1.8.6 added the backported fixes
+ygg_version = v"1.8.6"
 
 # Collection of sources required to build libunwind
 sources = [
