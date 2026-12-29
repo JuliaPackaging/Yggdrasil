@@ -120,7 +120,7 @@ function bb1_build_steps!(group_steps, project)
             push!(steps, render(bs))
         end
     end
-    bb1_load_checked(project) && bb1_load_check_steps!(steps, project, builds)
+    bb1_load_checked(project) && bb1_load_check_steps!(steps, project, jll_name, builds)
 
     # If this is not a pull request, we're going to register this project
     if SHOULD_REGISTER
@@ -181,12 +181,13 @@ end
 # oldest and the newest Julia that its `julia` compat allows (see
 # `load_check_julia_versions()`).  The check of a platform waits only for its builds.
 # There is no check without builds, nor for the projects that reuse tarballs of their
-# previous release, whose builds may not include the ones to load.
+# previous release, whose builds may not include the ones to load, nor on a Julia that the
+# JLL cannot be checked on (see `is_load_checked()`).
 bb1_load_checked(project) =
     IS_PR && !contains(COMMIT_MSG, SKIP_BUILD_COOKIE) && project ∉ REUSE_TARBALLS
 bb1_julia_compat_path(project) = joinpath(YGGDRASIL_BASE, "$(basename(project)).julia_compat")
 
-function bb1_load_check_steps!(steps, project, build_steps)
+function bb1_load_check_steps!(steps, project, jll_name, build_steps)
     julia_compats = readlines(bb1_julia_compat_path(project))
     for (i, lp) in enumerate(BB1_LOAD_CHECK_PLATFORMS)
         # The first platform also checks the platform-independent JLLs
@@ -194,6 +195,7 @@ function bb1_load_check_steps!(steps, project, build_steps)
             is_build_for(lp.triplet, bs.platform) || (i == 1 && bs.platform == "any")
         end
         julia_versions = load_check_julia_versions(julia_compats, lp.oldest_julia)
+        filter!(v -> is_load_checked(jll_name, v), julia_versions)
         (isempty(loadable_builds) || isempty(julia_versions)) && continue
         println("[$(project)] $(lp.triplet): load check on Julia $(join(julia_versions, ", "))")
         ps = BB1PackageStep(project, lp, loadable_builds)
@@ -324,11 +326,27 @@ end
 # loaded.  These steps form the group "Package Tests".  The JLLs are registered with the
 # artifacts of the builds that the check needs alone (see `load_check_extractions()` in
 # `scheduler.jl`), selected by their hashes, so it waits only for those builds; if there
-# are none, e.g. for a Windows-only build, there are no such steps.
+# are none, e.g. for a Windows-only build, there are no such steps.  A JLL that
+# cannot be checked on a Julia version (see `is_load_checked()`) is not loaded on it, but
+# still packaged, as others may depend on it; if there is nothing to load on any version,
+# there are no such steps either.
 function bb2_load_check_steps!(group_steps, groups, build_steps, registry_hashes)
     packagings = [(group_name, p) for (group_name, group) in groups for p in group["packagings"]]
     checked = filter(((_, p),) -> p["load_check"], packagings)
     isempty(checked) && return
+
+    # Each JLL version is checked on the oldest Julia its `julia` compat allows, and every
+    # JLL version on the latest Julia release, which is taken to be of the minor version that
+    # runs BinaryBuilder (v1) here.
+    jlls_on(julia_version) =
+        [p for (_, p) in checked if is_load_checked(p["name"], julia_version)]
+    jll_args(ps) = ["$(p["name"])_jll@$(p["version"])" for p in ps]
+    oldest_julias = unique(
+        oldest_julia(p["julia_compat"]) for (_, p) in checked
+        if is_load_checked(p["name"], oldest_julia(p["julia_compat"]))
+    )
+    latest_jlls = jll_args(jlls_on(BB1_JULIA_VERSION))
+    isempty(oldest_julias) && isempty(latest_jlls) && return
 
     checked_projects = Set(project for (project, _) in checked)
     loadable_hashes = Set(b["build_hash"] for (_, group) in groups for b in group["builds"] if b["load_check"])
@@ -341,15 +359,11 @@ function bb2_load_check_steps!(group_steps, groups, build_steps, registry_hashes
         registry_hashes,
     )
     steps = [render(ps)]
-
-    # Each JLL version is checked on the oldest Julia its `julia` compat allows, and every
-    # JLL version on the latest Julia release.
-    jlls = ["$(p["name"])_jll@$(p["version"])" for (_, p) in checked]
-    oldest_julias = unique(oldest_julia(p["julia_compat"]) for (_, p) in checked)
     for julia_version in sort(oldest_julias; by=VersionNumber)
+        jlls = jll_args(jlls_on(julia_version))
         push!(steps, render(bb2_load_check_step(julia_version, true, jlls, step_key(ps))))
     end
-    push!(steps, render(bb2_load_check_step("1", false, jlls, step_key(ps))))
+    isempty(latest_jlls) || push!(steps, render(bb2_load_check_step("1", false, latest_jlls, step_key(ps))))
     push!(group_steps, group_step("Package Tests", steps))
 end
 

@@ -1,4 +1,6 @@
 import Downloads, Pkg, YAML
+# Tells Pkg which standard libraries each Julia version ships, see `is_stdlib_jll()`
+import HistoricalStdlibVersions
 using SHA: sha256
 using Dates
 
@@ -455,6 +457,24 @@ const BB1_LOAD_CHECK_PLATFORMS = [
 # possibly with an OS version, or one of its variants
 is_build_for(base::AbstractString, triplet::AbstractString) =
     startswith(triplet, base) && occursin(r"^[0-9.]*(-|$)", SubString(triplet, ncodeunits(base) + 1))
+
+# The JLLs that need the `libLLVM_jll` of their own LLVM version (see
+# `configure_extraction()` in `L/LLVM/common.jl`).  That is a standard library, so they load
+# only on a Julia that ships the same LLVM, and some LLVM versions are in no Julia release.
+const LLVM_JLLS = Set{String}(["Clang", "LLVM", "LLVM_utils", "MLIR"])
+
+# Whether the latest release of the Julia minor version `julia_version` (e.g. `1.12`) ships
+# the JLL `name` (without its `_jll` suffix) as a standard library
+function is_stdlib_jll(name::AbstractString, julia_version::AbstractString)
+    v = VersionNumber(julia_version)
+    stdlibs = Pkg.Types.get_last_stdlibs(VersionNumber(v.major, v.minor, typemax(v.patch)))
+    return any(info -> info.name == "$(name)_jll", values(stdlibs))
+end
+
+# Whether the load check can load the JLL `name` on Julia `julia_version`: a Julia pins the
+# JLLs that it ships as standard libraries to its own version, whichever one is asked for.
+is_load_checked(name::AbstractString, julia_version::AbstractString) =
+    name ∉ LLVM_JLLS && !is_stdlib_jll(name, julia_version)
 
 # The Julia versions to load a JLL on: the oldest and the newest minor version (as a version
 # for the `JuliaCI/julia` Buildkite plugin) that its `julia` compat allows, from

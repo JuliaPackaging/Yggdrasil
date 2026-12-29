@@ -2,7 +2,7 @@
 
 julia_version = "1.13.2"
 manifest_format = "2.1"
-project_hash = "5023fc07bb1b56800f97a2d66fbd8bd8c9c8d7a1"
+project_hash = "e57205d046b9b5ed391a062f53dde8a8c9942a35"
 
 [[deps.ArgTools]]
 uuid = "0dad84c5-d112-42e6-8d28-ef12dabb789f"
@@ -34,6 +34,13 @@ version = "1.7.0"
 [[deps.FileWatching]]
 uuid = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 version = "1.11.0"
+
+[[deps.HistoricalStdlibVersions]]
+deps = ["Pkg", "PrecompileTools"]
+git-tree-sha1 = "a9ee81389bf857e629a6b86bff1da9464b150ca5"
+registries = "General"
+uuid = "6df8b67a-e8a0-4029-b4b7-ac196fe72102"
+version = "2.0.14"
 
 [[deps.JLLWrappers]]
 deps = ["Artifacts", "Preferences"]
@@ -120,6 +127,13 @@ version = "1.13.0"
 
     [deps.Pkg.weakdeps]
     REPL = "3fa0cd96-eef1-5676-8a61-b3b8758bbffb"
+
+[[deps.PrecompileTools]]
+deps = ["Preferences"]
+git-tree-sha1 = "1e697ad6f68af89cd3651bbe9b4a7b5d800adf5a"
+registries = "General"
+uuid = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+version = "1.4.0"
 
 [[deps.Preferences]]
 deps = ["TOML"]
