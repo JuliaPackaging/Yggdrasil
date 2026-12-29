@@ -6,11 +6,11 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "Qiskit"
-version = v"2.6.2"
+version = v"2.6.3"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/Qiskit/qiskit.git", "0c26a5a158c4d62b2b303a8c2f3c6eb2b14653b4"; tag=string(version))
+    GitSource("https://github.com/Qiskit/qiskit.git", "5a77f22e10645b4fde542b670a4f5922929e3de2"; tag=string(version))
 ]
 
 # Bash recipe for building across all platforms
