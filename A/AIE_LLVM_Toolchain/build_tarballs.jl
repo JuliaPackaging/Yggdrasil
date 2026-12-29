@@ -49,6 +49,10 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-postra-boundary-after-loop.patc
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-postra-short-successor.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/pipeliner-physreg-lifetime.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-postra-dead-def-range.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-lower-copysign-fpclass.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-bf16-fcmp-signed-zero.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/compiler-rt-aie-float-to-int64.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-ptr-mod-opt-stores.patch
 
 # llvm-libc's header generator (libc/utils/hdrgen) runs under the build image's
 # Python and imports PyYAML, which the base image lacks.
