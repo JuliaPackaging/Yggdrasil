@@ -4,13 +4,13 @@ using BinaryBuilder, Pkg
 using Base.BinaryPlatforms
 
 name = "Netpbm"
-version_string = "10.86.51"
+version_string = "10.86.52"
 version = VersionNumber(version_string)
 
 # Collection of sources required to complete build
 sources = [
     ArchiveSource("https://sourceforge.net/projects/netpbm/files/super_stable/$(version_string)/netpbm-$(version_string).tgz",
-                  "17d41387e7343da10925690b813ba91c6bd901b417e51500ba4272556a4e5302"),
+                  "71a7a72ff121327d4de4dea96c6b20a8a6f784aee1d235eb71eb2d16cdbbf65a"),
     GitSource("https://github.com/win32ports/sys_wait_h", "229dee8de9cb4c29a3a31115112a4175df84a8eb"),
     DirectorySource("bundled"),
 ]
@@ -444,13 +444,13 @@ products = [
 dependencies = [
     BuildDependency("Xorg_kbproto_jll"), # compat="1.0.7"
     BuildDependency("Xorg_xproto_jll"),  # compat="7.0.31"
-    Dependency("JpegTurbo_jll"; compat="3.1.1"),
-    Dependency("Libtiff_jll"; compat="4.7.1"),
-    Dependency("XML2_jll"; compat="~2.13.6"),
-    Dependency("Xorg_libX11_jll"; compat="1.8.12"),
+    Dependency("JpegTurbo_jll"; compat="3.2.2"),
+    Dependency("Libtiff_jll"; compat="4.7.3"),
+    Dependency("XML2_jll"; compat="~2.15.4"),
+    Dependency("Xorg_libX11_jll"; compat="1.8.14"),
     Dependency("Zlib_jll"; compat="1.2.12"),
-    Dependency("libpng_jll"; compat="1.6.50"),
-    RuntimeDependency("Ghostscript_jll"; compat="9.55.0"),
+    Dependency("libpng_jll"; compat="1.6.59"),
+    RuntimeDependency("Ghostscript_jll"; compat="10.8.0"),
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
