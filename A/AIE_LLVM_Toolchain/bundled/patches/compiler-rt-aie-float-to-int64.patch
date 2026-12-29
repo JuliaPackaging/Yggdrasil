@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Tue, 29 Dec 2026 00:31:19 +0000
+Subject: [PATCH] [compiler-rt][AIE] Build float to int64 calls
+
+llc lowers a conversion of a float or double to a 64-bit integer to
+`__fixsfdi`, `__fixdfdi`, `__fixunssfdi` or `__fixunsdfdi`, but the
+library didn't have them, so linking failed with an undefined symbol.
+They were left out as they needed instructions that the backend couldn't
+select. It can now, on AIE2, AIE2P, AIE2PS and AIE4.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1674 (open)
+
+ compiler-rt/lib/builtins/CMakeLists.txt | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/compiler-rt/lib/builtins/CMakeLists.txt b/compiler-rt/lib/builtins/CMakeLists.txt
+index 83f92f591b9b054a17b6124e5bd8851693a39377..56523f2d77ec7eddb05104c26a9c0ff672083b89 100644
+--- a/compiler-rt/lib/builtins/CMakeLists.txt
++++ b/compiler-rt/lib/builtins/CMakeLists.txt
+@@ -440,10 +440,6 @@ list(REMOVE_ITEM aie2_GENERIC_SOURCES
+   divdc3.c      # unsupported instruction : G_FCOPYSIGN
+   ffssi2.c      # unsupported instruction : G_CTTZ_ZERO_UNDEF
+   ffsdi2.c      # unsupported instruction : G_CTTZ_ZERO_UNDEF
+-  fixsfdi.c     # unsupported instruction : G_FCMP
+-  fixdfdi.c     # unsupported instruction : G_FCMP
+-  fixunsdfdi.c  # unsupported instruction : G_FPTOUI
+-  fixunssfdi.c  # unsupported instruction : G_FPTOUI
+   muldc3.c      # unsupported instruction : G_FCOPYSIGN
+   mulsc3.c      # unsupported instruction : G_FCOPYSIGN
+   udivmoddi4.c  # unsupported instruction : G_CTTZ_ZERO_UNDEF

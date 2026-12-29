@@ -1,0 +1,537 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Tue, 29 Dec 2026 00:31:19 +0000
+Subject: [PATCH] [AIE] Compare bf16 zeros of either sign as equal
+
+A scalar bf16 `G_FCMP` is lowered to `vlt.bf16` or `vge.bf16`, which order
+-0.0 below +0.0. So `fcmp olt -0.0, 0.0` was true and `fcmp oeq` false.
+
+These instructions agree with fcmp if the first operand is not -0.0, or
+if the second is not +0.0. So give a constant zero the fitting sign,
+which costs nothing. Between two unknown values, replace -0.0 by +0.0 in
+the first operand. A compare with another constant is unchanged, and so
+are the unordered predicates, which use the fp32 library calls. AIE4
+compares as fp32 and was right already.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1673 (open)
+
+ llvm/lib/Target/AIE/AIELegalizerHelper.cpp         |  61 +++-
+ .../CodeGen/AIE/GlobalISel/legalize-fcmp-bf16.mir  | 361 +++++++++++++++++++--
+ 2 files changed, 379 insertions(+), 43 deletions(-)
+
+diff --git a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+index dd9fe3001c5d99b5edba25919174ad0b1a2b6143..0b8da240b780712d4406933b9724f594452775b8 100644
+--- a/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
++++ b/llvm/lib/Target/AIE/AIELegalizerHelper.cpp
+@@ -1709,6 +1709,28 @@ bool AIELegalizerHelper::legalizeG_FCMP(
+   const Register IdxReg = MRI.createGenericVirtualRegister(S32);
+   MIRBuilder.buildConstant(IdxReg, 0);
+ 
++  // The vector compare orders -0.0 below +0.0, but fcmp takes them for equal.
++  // Both agree if the first operand is not -0.0, or if the second is not +0.0.
++  // So a constant zero gets the fitting sign, at no cost. Between two unknown
++  // values, replace -0.0 by +0.0 in the first operand.
++  auto GetConstant = [&](Register Reg) {
++    return getAnyConstantVRegValWithLookThrough(Reg, MRI);
++  };
++  auto IsZero = [&](Register Reg) {
++    const auto Cst = GetConstant(Reg);
++    return Cst && (Cst->Value.isZero() || Cst->Value.isSignMask());
++  };
++  auto CanonicalizeZero = [&](Register SrcReg) {
++    auto Bits = MIRBuilder.buildShl(S32, MIRBuilder.buildAnyExt(S32, SrcReg),
++                                    MIRBuilder.buildConstant(S32, 16));
++    auto IsNegZero = MIRBuilder.buildICmp(
++        CmpInst::ICMP_EQ, S32, Bits,
++        MIRBuilder.buildConstant(S32, APInt::getSignMask(32)));
++    return MIRBuilder
++        .buildSelect(S16, IsNegZero, MIRBuilder.buildConstant(S16, 0), SrcReg)
++        .getReg(0);
++  };
++
+   auto CreateAndInsert = [&](const Register &SrcReg) {
+     Register Vec512Reg = MRI.createGenericVirtualRegister(V32S16);
+     MIRBuilder.buildInstr(TargetOpcode::G_INSERT_VECTOR_ELT, {Vec512Reg},
+@@ -1716,32 +1738,39 @@ bool AIELegalizerHelper::legalizeG_FCMP(
+     return Vec512Reg;
+   };
+ 
+-  Register Vec512LHS = CreateAndInsert(LHS);
+-  Register Vec512RHS = CreateAndInsert(RHS);
+-
+   const bool IsFCmpEq = FPred == CmpInst::FCMP_OEQ;
+   const bool IsFCmpNEq = FPred == CmpInst::FCMP_ONE;
++  const bool NeedsBothOrders = IsFCmpEq || IsFCmpNEq;
+ 
+-  if (SwapOperands) {
+-    std::swap(Vec512LHS, Vec512RHS);
++  Register First = SwapOperands ? RHS : LHS;
++  Register Second = SwapOperands ? LHS : RHS;
++  if (!GetConstant(First) && !GetConstant(Second)) {
++    First = CanonicalizeZero(First);
++    if (NeedsBothOrders)
++      Second = CanonicalizeZero(Second);
+   }
+ 
+-  Register TmpDstReg = DstReg;
+-  if (IsFCmpNEq || IsFCmpEq) {
+-    TmpDstReg = MRI.createGenericVirtualRegister(S32);
+-  }
++  auto Insert = [&](Register Reg, int64_t ZeroBits) {
++    return CreateAndInsert(
++        IsZero(Reg) ? MIRBuilder.buildConstant(S16, ZeroBits).getReg(0) : Reg);
++  };
++  auto BuildCompare = [&](Register Dst, Register A, Register B) {
++    const Register Vec512A = Insert(A, /*ZeroBits=*/0);
++    const Register Vec512B = Insert(B, /*ZeroBits=*/-0x8000);
++    MIRBuilder.buildIntrinsic(FCmpIntrID, Dst, false, false)
++        .addUse(Vec512A)
++        .addUse(Vec512B);
++  };
+ 
+-  MIRBuilder.buildIntrinsic(FCmpIntrID, TmpDstReg, false, false)
+-      .addUse(Vec512LHS)
+-      .addUse(Vec512RHS);
++  const Register TmpDstReg =
++      NeedsBothOrders ? MRI.createGenericVirtualRegister(S32) : DstReg;
++  BuildCompare(TmpDstReg, First, Second);
+ 
+   // a != b : a < b || a > b
+   // a == b : a >= b && b >= a
+-  if (IsFCmpNEq || IsFCmpEq) {
++  if (NeedsBothOrders) {
+     const Register TmpDstReg2 = MRI.createGenericVirtualRegister(S32);
+-    MIRBuilder.buildIntrinsic(FCmpIntrID, TmpDstReg2, false, false)
+-        .addUse(Vec512RHS)
+-        .addUse(Vec512LHS);
++    BuildCompare(TmpDstReg2, Second, First);
+     if (IsFCmpEq) {
+       MIRBuilder.buildAnd(DstReg, TmpDstReg, TmpDstReg2);
+     } else {
+diff --git a/llvm/test/CodeGen/AIE/GlobalISel/legalize-fcmp-bf16.mir b/llvm/test/CodeGen/AIE/GlobalISel/legalize-fcmp-bf16.mir
+index a5e1ca88569654055a0c1148484519b7f6fa0518..42ae080a3f5b4203237f2fbb0cda71ff13578387 100644
+--- a/llvm/test/CodeGen/AIE/GlobalISel/legalize-fcmp-bf16.mir
++++ b/llvm/test/CodeGen/AIE/GlobalISel/legalize-fcmp-bf16.mir
+@@ -71,11 +71,17 @@ body:             |
+     ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r2
+     ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
+     ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY1]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>)
+-    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
+-    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[C1]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY1]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 -2147483648
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[SHL]](s32), [[C2]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[C3]], [[COPY1]]
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[SELECT]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[C4]]
+     ; CHECK-NEXT: $r0 = COPY [[AND]](s32)
+     ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
+     ;
+@@ -111,11 +117,17 @@ body:             |
+     ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r2
+     ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
+     ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY1]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>)
+-    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
+-    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[C1]]
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY1]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 -2147483648
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[SHL]](s32), [[C2]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[C3]], [[COPY1]]
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[SELECT]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[C4]]
+     ; CHECK-NEXT: $r0 = COPY [[AND]](s32)
+     ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
+     ;
+@@ -151,11 +163,17 @@ body:             |
+     ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r2
+     ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
+     ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 -2147483648
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[SHL]](s32), [[C2]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[C3]], [[COPY]]
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[SELECT]](s32), [[C]](s32)
+     ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY1]](s32), [[C]](s32)
+     ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
+-    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
+-    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[C1]]
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[C4]]
+     ; CHECK-NEXT: $r0 = COPY [[AND]](s32)
+     ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
+     ;
+@@ -191,11 +209,17 @@ body:             |
+     ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r2
+     ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
+     ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 -2147483648
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[SHL]](s32), [[C2]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[C3]], [[COPY]]
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[SELECT]](s32), [[C]](s32)
+     ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY1]](s32), [[C]](s32)
+     ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
+-    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
+-    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[C1]]
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[C4]]
+     ; CHECK-NEXT: $r0 = COPY [[AND]](s32)
+     ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
+     ;
+@@ -231,13 +255,26 @@ body:             |
+     ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r2
+     ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
+     ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY1]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 -2147483648
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[SHL]](s32), [[C2]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[C3]], [[COPY]]
++    ; CHECK-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[COPY1]], [[C1]](s32)
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[SHL1]](s32), [[C2]]
++    ; CHECK-NEXT: [[SELECT1:%[0-9]+]]:_(s32) = G_SELECT [[ICMP1]](s32), [[C3]], [[COPY1]]
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(s32) = COPY [[SELECT]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY2]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[COPY3:%[0-9]+]]:_(s32) = COPY [[SELECT1]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY3]](s32), [[C]](s32)
+     ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
+-    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT2:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[SELECT1]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT3:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[SELECT]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT2]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT3]](<32 x s16>)
+     ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT]], [[INT1]]
+-    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
+-    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[OR]], [[C1]]
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[OR]], [[C4]]
+     ; CHECK-NEXT: $r0 = COPY [[AND]](s32)
+     ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
+     ;
+@@ -266,7 +303,7 @@ name:            fcmp_oeq
+ body:             |
+   bb.1.entry:
+     liveins: $r1, $r2
+-    
++
+     ; CHECK-LABEL: name: fcmp_oeq
+     ; CHECK: liveins: $r1, $r2
+     ; CHECK-NEXT: {{  $}}
+@@ -274,13 +311,26 @@ body:             |
+     ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY $r2
+     ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
+     ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
+-    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY1]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; CHECK-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 -2147483648
++    ; CHECK-NEXT: [[ICMP:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[SHL]](s32), [[C2]]
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[SELECT:%[0-9]+]]:_(s32) = G_SELECT [[ICMP]](s32), [[C3]], [[COPY]]
++    ; CHECK-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[COPY1]], [[C1]](s32)
++    ; CHECK-NEXT: [[ICMP1:%[0-9]+]]:_(s32) = G_ICMP intpred(eq), [[SHL1]](s32), [[C2]]
++    ; CHECK-NEXT: [[SELECT1:%[0-9]+]]:_(s32) = G_SELECT [[ICMP1]](s32), [[C3]], [[COPY1]]
++    ; CHECK-NEXT: [[COPY2:%[0-9]+]]:_(s32) = COPY [[SELECT]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY2]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[COPY3:%[0-9]+]]:_(s32) = COPY [[SELECT1]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY3]](s32), [[C]](s32)
+     ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
+-    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT2:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[SELECT1]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT3:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[SELECT]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT2]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT3]](<32 x s16>)
+     ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[INT1]]
+-    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
+-    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[AND]], [[C1]]
++    ; CHECK-NEXT: [[C4:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[AND]], [[C4]]
+     ; CHECK-NEXT: $r0 = COPY [[AND1]](s32)
+     ; CHECK-NEXT: PseudoRET implicit $lr, implicit $r0
+     ;
+@@ -600,3 +650,260 @@ body:             |
+     $r0 = COPY %5:_(s32)
+     PseudoRET implicit $lr, implicit $r0
+ ...
++---
++name:            fcmp_ogt_zero
++body:             |
++  bb.1.entry:
++    liveins: $r1
++    ; CHECK-LABEL: name: fcmp_ogt_zero
++    ; CHECK: liveins: $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[INT]](s32)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    ;
++    ; AIE4-LABEL: name: fcmp_ogt_zero
++    ; AIE4: liveins: $r1
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; AIE4-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; AIE4-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[C]], [[C1]](s32)
++    ; AIE4-NEXT: [[FCMP:%[0-9]+]]:_(s32) = G_FCMP floatpred(ogt), [[SHL]](s32), [[SHL1]]
++    ; AIE4-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[FCMP]](s32)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    %0:_(s32) = COPY $r1
++    %1:_(s16) = G_TRUNC %0:_(s32)
++    %3:_(s16) = G_CONSTANT i16 0
++    %4:_(s1) = G_FCMP floatpred(ogt), %1(s16), %3
++    PseudoRET implicit $lr, implicit %4
++...
++---
++name:            fcmp_ogt_negzero
++body:             |
++  bb.1.entry:
++    liveins: $r1
++    ; CHECK-LABEL: name: fcmp_ogt_negzero
++    ; CHECK: liveins: $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C1]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[INT]](s32)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    ;
++    ; AIE4-LABEL: name: fcmp_ogt_negzero
++    ; AIE4: liveins: $r1
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 -32768
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; AIE4-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; AIE4-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[C]], [[C1]](s32)
++    ; AIE4-NEXT: [[FCMP:%[0-9]+]]:_(s32) = G_FCMP floatpred(ogt), [[SHL]](s32), [[SHL1]]
++    ; AIE4-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[FCMP]](s32)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    %0:_(s32) = COPY $r1
++    %1:_(s16) = G_TRUNC %0:_(s32)
++    %3:_(s16) = G_CONSTANT i16 -32768
++    %4:_(s1) = G_FCMP floatpred(ogt), %1(s16), %3
++    PseudoRET implicit $lr, implicit %4
++...
++---
++name:            fcmp_ogt_one
++body:             |
++  bb.1.entry:
++    liveins: $r1
++    ; CHECK-LABEL: name: fcmp_ogt_one
++    ; CHECK: liveins: $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 16256
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[INT]](s32)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    ;
++    ; AIE4-LABEL: name: fcmp_ogt_one
++    ; AIE4: liveins: $r1
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 16256
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; AIE4-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; AIE4-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[C]], [[C1]](s32)
++    ; AIE4-NEXT: [[FCMP:%[0-9]+]]:_(s32) = G_FCMP floatpred(ogt), [[SHL]](s32), [[SHL1]]
++    ; AIE4-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[FCMP]](s32)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    %0:_(s32) = COPY $r1
++    %1:_(s16) = G_TRUNC %0:_(s32)
++    %3:_(s16) = G_CONSTANT i16 16256
++    %4:_(s1) = G_FCMP floatpred(ogt), %1(s16), %3
++    PseudoRET implicit $lr, implicit %4
++...
++---
++name:            fcmp_olt_zero
++body:             |
++  bb.1.entry:
++    liveins: $r1
++    ; CHECK-LABEL: name: fcmp_olt_zero
++    ; CHECK: liveins: $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 -32768
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C1]](s32), [[C]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[INT]](s32)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    ;
++    ; AIE4-LABEL: name: fcmp_olt_zero
++    ; AIE4: liveins: $r1
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; AIE4-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; AIE4-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[C]], [[C1]](s32)
++    ; AIE4-NEXT: [[FCMP:%[0-9]+]]:_(s32) = G_FCMP floatpred(olt), [[SHL]](s32), [[SHL1]]
++    ; AIE4-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[FCMP]](s32)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    %0:_(s32) = COPY $r1
++    %1:_(s16) = G_TRUNC %0:_(s32)
++    %3:_(s16) = G_CONSTANT i16 0
++    %4:_(s1) = G_FCMP floatpred(olt), %1(s16), %3
++    PseudoRET implicit $lr, implicit %4
++...
++---
++name:            fcmp_oge_zero_lhs
++body:             |
++  bb.1.entry:
++    liveins: $r1
++    ; CHECK-LABEL: name: fcmp_oge_zero_lhs
++    ; CHECK: liveins: $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[INT]](s32)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    ;
++    ; AIE4-LABEL: name: fcmp_oge_zero_lhs
++    ; AIE4: liveins: $r1
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; AIE4-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[C]], [[C1]](s32)
++    ; AIE4-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; AIE4-NEXT: [[FCMP:%[0-9]+]]:_(s32) = G_FCMP floatpred(oge), [[SHL]](s32), [[SHL1]]
++    ; AIE4-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[FCMP]](s32)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    %0:_(s32) = COPY $r1
++    %1:_(s16) = G_TRUNC %0:_(s32)
++    %3:_(s16) = G_CONSTANT i16 0
++    %4:_(s1) = G_FCMP floatpred(oge), %3(s16), %1
++    PseudoRET implicit $lr, implicit %4
++...
++---
++name:            fcmp_oeq_zero
++body:             |
++  bb.1.entry:
++    liveins: $r1
++    ; CHECK-LABEL: name: fcmp_oeq_zero
++    ; CHECK: liveins: $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY [[COPY]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY1]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 -32768
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C2]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT2:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT3:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vge[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT2]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT3]](<32 x s16>)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[INT]], [[INT1]]
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[AND]](s32)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    ;
++    ; AIE4-LABEL: name: fcmp_oeq_zero
++    ; AIE4: liveins: $r1
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; AIE4-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; AIE4-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[C]], [[C1]](s32)
++    ; AIE4-NEXT: [[FCMP:%[0-9]+]]:_(s32) = G_FCMP floatpred(oeq), [[SHL]](s32), [[SHL1]]
++    ; AIE4-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[FCMP]](s32)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    %0:_(s32) = COPY $r1
++    %1:_(s16) = G_TRUNC %0:_(s32)
++    %3:_(s16) = G_CONSTANT i16 0
++    %4:_(s1) = G_FCMP floatpred(oeq), %1(s16), %3
++    PseudoRET implicit $lr, implicit %4
++...
++---
++name:            fcmp_one_zero_lhs
++body:             |
++  bb.1.entry:
++    liveins: $r1
++    ; CHECK-LABEL: name: fcmp_one_zero_lhs
++    ; CHECK: liveins: $r1
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[DEF:%[0-9]+]]:_(<32 x s16>) = G_IMPLICIT_DEF
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(s32) = COPY [[COPY]](s32)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT1:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY1]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[INT:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT1]](<32 x s16>)
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT2:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[COPY]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 -32768
++    ; CHECK-NEXT: [[AIE_INSERT_VECTOR_ELT3:%[0-9]+]]:_(<32 x s16>) = G_AIE_INSERT_VECTOR_ELT [[DEF]], [[C2]](s32), [[C1]](s32)
++    ; CHECK-NEXT: [[INT1:%[0-9]+]]:_(s32) = G_INTRINSIC intrinsic(@llvm.aie[[VER]].vlt[[INTR_SUFFIX]]), [[AIE_INSERT_VECTOR_ELT2]](<32 x s16>), [[AIE_INSERT_VECTOR_ELT3]](<32 x s16>)
++    ; CHECK-NEXT: [[OR:%[0-9]+]]:_(s32) = G_OR [[INT]], [[INT1]]
++    ; CHECK-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[OR]](s32)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    ;
++    ; AIE4-LABEL: name: fcmp_one_zero_lhs
++    ; AIE4: liveins: $r1
++    ; AIE4-NEXT: {{  $}}
++    ; AIE4-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r1
++    ; AIE4-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; AIE4-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 16
++    ; AIE4-NEXT: [[SHL:%[0-9]+]]:_(s32) = G_SHL [[C]], [[C1]](s32)
++    ; AIE4-NEXT: [[SHL1:%[0-9]+]]:_(s32) = G_SHL [[COPY]], [[C1]](s32)
++    ; AIE4-NEXT: [[FCMP:%[0-9]+]]:_(s32) = G_FCMP floatpred(one), [[SHL]](s32), [[SHL1]]
++    ; AIE4-NEXT: [[TRUNC:%[0-9]+]]:_(s1) = G_TRUNC [[FCMP]](s32)
++    ; AIE4-NEXT: PseudoRET implicit $lr, implicit [[TRUNC]](s1)
++    %0:_(s32) = COPY $r1
++    %1:_(s16) = G_TRUNC %0:_(s32)
++    %3:_(s16) = G_CONSTANT i16 0
++    %4:_(s1) = G_FCMP floatpred(one), %3(s16), %1
++    PseudoRET implicit $lr, implicit %4
++...

@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Tue, 29 Dec 2026 09:44:52 +0000
+Subject: [PATCH] [AIE] Keep offset loads below aliasing stores
+
+`aie-ptr-mod-opt` moves a load with an immediate offset up to an earlier load
+from the same pointer that becomes a post-increment, so that the pointer needs
+no copy. It only looked for barriers between the two, so the load could also
+move above a store to the same memory and read the old value.
+
+Look at the memory dependences as well. They come from the alias analysis, so
+a load can still move above a store to other memory. Two existing tests have
+such a store: their memory operands now say what they access.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1675 (open)
+
+ llvm/lib/Target/AIE/AIEGlobalCombinerPtrMods.cpp   |   8 +-
+ .../reorder-across-side-effects.mir                | 144 +++++++++++++++++++--
+ 2 files changed, 136 insertions(+), 16 deletions(-)
+
+diff --git a/llvm/lib/Target/AIE/AIEGlobalCombinerPtrMods.cpp b/llvm/lib/Target/AIE/AIEGlobalCombinerPtrMods.cpp
+index 07c3afe36f3c2b74865e5eed9563f904adf18026..0b9190b2a8ff03443ef948094662a74795e9c5a5 100644
+--- a/llvm/lib/Target/AIE/AIEGlobalCombinerPtrMods.cpp
++++ b/llvm/lib/Target/AIE/AIEGlobalCombinerPtrMods.cpp
+@@ -501,12 +501,12 @@ bool OffsetCombiner::isReorderCandidate(
+     }
+   }
+ 
+-  // Reject if a scheduling barrier (side-effecting instruction, call, etc.)
+-  // sits between the two insertion points. Moving the load above such a
+-  // barrier would violate memory ordering.
++  // Reject if a scheduling barrier (side-effecting instruction, call, etc.) or
++  // a store that may alias sits between the two insertion points. Moving the
++  // load above it would violate memory ordering.
+   const SUnit &OffsetSU = DAG->SUnits[InsertionPointNodeNum];
+   for (const SDep &Pred : OffsetSU.Preds) {
+-    if (!Pred.isBarrier())
++    if (!Pred.isNormalMemoryOrBarrier())
+       continue;
+ 
+     // The instruction would move from its current position to the candidate's
+diff --git a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/global-combiners/reorder-across-side-effects.mir b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/global-combiners/reorder-across-side-effects.mir
+index 7d161b9e8b032937a11215257a8e2de28eb16dd7..bd7ad96503e76fd326e41462bac4232f67a1becb 100644
+--- a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/global-combiners/reorder-across-side-effects.mir
++++ b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/global-combiners/reorder-across-side-effects.mir
+@@ -13,6 +13,18 @@
+ # RUN:  --aie-global-ptr-mod-opt=true \
+ # RUN:  -o - %s  | FileCheck %s
+ 
++--- |
++  define void @no_reorder_across_acquire(ptr noalias %p, ptr noalias %q) { ret void }
++  define void @no_reorder_across_release_and_acquire(ptr noalias %p, ptr noalias %q) { ret void }
++  define void @no_reorder_across_acquire_two_offsets(ptr noalias %p, ptr noalias %q) { ret void }
++  define void @reorder_allowed_barrier_after_both(ptr noalias %p, ptr noalias %q) { ret void }
++  define void @reorder_allowed_barrier_before_both(ptr noalias %p, ptr noalias %q) { ret void }
++  define void @reorder_allowed_barrier_around_both(ptr noalias %p, ptr noalias %q) { ret void }
++  define void @no_reorder_across_store(ptr noalias %p, ptr noalias %q) { ret void }
++  define void @no_reorder_across_may_alias_store(ptr noalias %p, ptr noalias %q) { ret void }
++  define void @reorder_allowed_noalias_store(ptr noalias %p, ptr noalias %q) { ret void }
++...
++
+ # OffsetCombiner must not hoist a load past a side-effecting instruction
+ # (e.g. a lock acquire/release). The acquire establishes a memory ordering
+ # constraint: loads after it must observe stores that completed before
+@@ -197,9 +209,9 @@ body:             |
+     ; CHECK-NEXT: %lockval:_(s32) = G_CONSTANT i32 1
+     ; CHECK-NEXT: %off:_(s20) = G_CONSTANT i20 12
+     ; CHECK-NEXT: G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.aie2p.acquire), %lockid(s32), %lockval(s32)
+-    ; CHECK-NEXT: %second:_(s32) = G_AIE_OFFSET_LOAD [[COPY]](p0), %off(s20) :: (load (s32))
+-    ; CHECK-NEXT: %first:_(s32), %ptr1:_(p0), %d0:_(s20), %d1:_ = G_AIE_POSTINC_3D_LOAD [[COPY]], %off, %off, %off, %off, %off, %off, %off :: (load (s32))
+-    ; CHECK-NEXT: G_STORE %first(s32), [[COPY]](p0) :: (store (s32))
++    ; CHECK-NEXT: %second:_(s32) = G_AIE_OFFSET_LOAD [[COPY]](p0), %off(s20) :: (load (s32) from %ir.p + 12)
++    ; CHECK-NEXT: %first:_(s32), %ptr1:_(p0), %d0:_(s20), %d1:_ = G_AIE_POSTINC_3D_LOAD [[COPY]], %off, %off, %off, %off, %off, %off, %off :: (load (s32) from %ir.p)
++    ; CHECK-NEXT: G_STORE %first(s32), [[COPY]](p0) :: (store (s32) into %ir.p)
+     ; CHECK-NEXT: PseudoRET implicit $lr, implicit %first(s32), implicit %second(s32), implicit %ptr1(p0)
+     %0:_(p0) = COPY $p0
+     %lockid:_(s32) = G_CONSTANT i32 50
+@@ -208,10 +220,10 @@ body:             |
+ 
+     G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.aie2p.acquire), %lockid(s32), %lockval(s32)
+ 
+-    %first:_(s32) = G_LOAD %0(p0) :: (load (s32))
+-    G_STORE %first(s32), %0(p0) :: (store (s32))
++    %first:_(s32) = G_LOAD %0(p0) :: (load (s32) from %ir.p)
++    G_STORE %first(s32), %0(p0) :: (store (s32) into %ir.p)
+     %addr:_(p0) = nuw G_PTR_ADD %0, %off(s20)
+-    %second:_(s32) = G_LOAD %addr(p0) :: (load (s32))
++    %second:_(s32) = G_LOAD %addr(p0) :: (load (s32) from %ir.p + 12)
+     %ptr1:_(p0), %d0:_(s20), %d1:_(s20) = G_INTRINSIC intrinsic(@llvm.aie2p.add.3d), %0:_(p0), %off:_(s20), %off:_(s20), %off:_(s20), %off:_(s20), %off:_(s20), %off:_(s20), %off:_(s20)
+ 
+     PseudoRET implicit $lr, implicit %first, implicit %second, implicit %ptr1
+@@ -237,9 +249,9 @@ body:             |
+     ; CHECK-NEXT: %lockval:_(s32) = G_CONSTANT i32 1
+     ; CHECK-NEXT: %off:_(s20) = G_CONSTANT i20 12
+     ; CHECK-NEXT: G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.aie2p.acquire), %lock1(s32), %lockval(s32)
+-    ; CHECK-NEXT: %second:_(s32) = G_AIE_OFFSET_LOAD [[COPY]](p0), %off(s20) :: (load (s32))
+-    ; CHECK-NEXT: %first:_(s32), %ptr1:_(p0), %d0:_(s20), %d1:_ = G_AIE_POSTINC_3D_LOAD [[COPY]], %off, %off, %off, %off, %off, %off, %off :: (load (s32))
+-    ; CHECK-NEXT: G_STORE %first(s32), [[COPY]](p0) :: (store (s32))
++    ; CHECK-NEXT: %second:_(s32) = G_AIE_OFFSET_LOAD [[COPY]](p0), %off(s20) :: (load (s32) from %ir.p + 12)
++    ; CHECK-NEXT: %first:_(s32), %ptr1:_(p0), %d0:_(s20), %d1:_ = G_AIE_POSTINC_3D_LOAD [[COPY]], %off, %off, %off, %off, %off, %off, %off :: (load (s32) from %ir.p)
++    ; CHECK-NEXT: G_STORE %first(s32), [[COPY]](p0) :: (store (s32) into %ir.p)
+     ; CHECK-NEXT: G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.aie2p.release), %lock2(s32), %lockval(s32)
+     ; CHECK-NEXT: PseudoRET implicit $lr, implicit %first(s32), implicit %second(s32), implicit %ptr1(p0)
+     %0:_(p0) = COPY $p0
+@@ -250,13 +262,121 @@ body:             |
+ 
+     G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.aie2p.acquire), %lock1(s32), %lockval(s32)
+ 
+-    %first:_(s32) = G_LOAD %0(p0) :: (load (s32))
+-    G_STORE %first(s32), %0(p0) :: (store (s32))
++    %first:_(s32) = G_LOAD %0(p0) :: (load (s32) from %ir.p)
++    G_STORE %first(s32), %0(p0) :: (store (s32) into %ir.p)
+     %addr:_(p0) = nuw G_PTR_ADD %0, %off(s20)
+-    %second:_(s32) = G_LOAD %addr(p0) :: (load (s32))
++    %second:_(s32) = G_LOAD %addr(p0) :: (load (s32) from %ir.p + 12)
+     %ptr1:_(p0), %d0:_(s20), %d1:_(s20) = G_INTRINSIC intrinsic(@llvm.aie2p.add.3d), %0:_(p0), %off:_(s20), %off:_(s20), %off:_(s20), %off:_(s20), %off:_(s20), %off:_(s20), %off:_(s20)
+ 
+     G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.aie2p.release), %lock2(s32), %lockval(s32)
+ 
+     PseudoRET implicit $lr, implicit %first, implicit %second, implicit %ptr1
+ ...
++
++# The store writes what the second load reads, so the load stays below it.
++---
++name:            no_reorder_across_store
++legalized:       true
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $p0, $p1, $r0
++    ; CHECK-LABEL: name: no_reorder_across_store
++    ; CHECK: liveins: $p0, $p1, $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(p0) = COPY $p0
++    ; CHECK-NEXT: %value:_(s32) = COPY $r0
++    ; CHECK-NEXT: %off:_(s20) = G_CONSTANT i20 12
++    ; CHECK-NEXT: %inc:_(s20) = G_CONSTANT i20 4
++    ; CHECK-NEXT: %first:_(s32), %ptr1:_(p0) = G_AIE_POSTINC_LOAD [[COPY]], %inc(s20) :: (load (s32) from %ir.p)
++    ; CHECK-NEXT: G_AIE_OFFSET_STORE %value(s32), [[COPY]](p0), %off(s20) :: (store (s32) into %ir.p + 12)
++    ; CHECK-NEXT: %second:_(s32) = G_AIE_OFFSET_LOAD [[COPY]](p0), %off(s20) :: (load (s32) from %ir.p + 12)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit %first(s32), implicit %second(s32), implicit %ptr1(p0)
++    %0:_(p0) = COPY $p0
++    %1:_(p0) = COPY $p1
++    %value:_(s32) = COPY $r0
++    %off:_(s20) = G_CONSTANT i20 12
++    %inc:_(s20) = G_CONSTANT i20 4
++
++    %first:_(s32) = G_LOAD %0(p0) :: (load (s32) from %ir.p)
++    %ptr1:_(p0) = nuw G_PTR_ADD %0, %inc(s20)
++    %addr0:_(p0) = nuw G_PTR_ADD %0, %off(s20)
++    G_STORE %value(s32), %addr0(p0) :: (store (s32) into %ir.p + 12)
++    %addr:_(p0) = nuw G_PTR_ADD %0, %off(s20)
++    %second:_(s32) = G_LOAD %addr(p0) :: (load (s32) from %ir.p + 12)
++
++    PseudoRET implicit $lr, implicit %first, implicit %second, implicit %ptr1
++...
++
++# The store may write what the second load reads.
++---
++name:            no_reorder_across_may_alias_store
++legalized:       true
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $p0, $p1, $r0
++    ; CHECK-LABEL: name: no_reorder_across_may_alias_store
++    ; CHECK: liveins: $p0, $p1, $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(p0) = COPY $p0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(p0) = COPY $p1
++    ; CHECK-NEXT: %value:_(s32) = COPY $r0
++    ; CHECK-NEXT: %off:_(s20) = G_CONSTANT i20 12
++    ; CHECK-NEXT: %inc:_(s20) = G_CONSTANT i20 4
++    ; CHECK-NEXT: %first:_(s32), %ptr1:_(p0) = G_AIE_POSTINC_LOAD [[COPY]], %inc(s20) :: (load (s32) from %ir.p)
++    ; CHECK-NEXT: G_STORE %value(s32), [[COPY1]](p0) :: (store (s32))
++    ; CHECK-NEXT: %second:_(s32) = G_AIE_OFFSET_LOAD [[COPY]](p0), %off(s20) :: (load (s32) from %ir.p + 12)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit %first(s32), implicit %second(s32), implicit %ptr1(p0)
++    %0:_(p0) = COPY $p0
++    %1:_(p0) = COPY $p1
++    %value:_(s32) = COPY $r0
++    %off:_(s20) = G_CONSTANT i20 12
++    %inc:_(s20) = G_CONSTANT i20 4
++
++    %first:_(s32) = G_LOAD %0(p0) :: (load (s32) from %ir.p)
++    %ptr1:_(p0) = nuw G_PTR_ADD %0, %inc(s20)
++    G_STORE %value(s32), %1(p0) :: (store (s32))
++    %addr:_(p0) = nuw G_PTR_ADD %0, %off(s20)
++    %second:_(s32) = G_LOAD %addr(p0) :: (load (s32) from %ir.p + 12)
++
++    PseudoRET implicit $lr, implicit %first, implicit %second, implicit %ptr1
++...
++
++# The store writes to another object -- reorder is safe and should proceed.
++---
++name:            reorder_allowed_noalias_store
++legalized:       true
++alignment:       16
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $p0, $p1, $r0
++    ; CHECK-LABEL: name: reorder_allowed_noalias_store
++    ; CHECK: liveins: $p0, $p1, $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(p0) = COPY $p0
++    ; CHECK-NEXT: [[COPY1:%[0-9]+]]:_(p0) = COPY $p1
++    ; CHECK-NEXT: %value:_(s32) = COPY $r0
++    ; CHECK-NEXT: %off:_(s20) = G_CONSTANT i20 12
++    ; CHECK-NEXT: %inc:_(s20) = G_CONSTANT i20 4
++    ; CHECK-NEXT: %second:_(s32) = G_AIE_OFFSET_LOAD [[COPY]](p0), %off(s20) :: (load (s32) from %ir.p + 12)
++    ; CHECK-NEXT: %first:_(s32), %ptr1:_(p0) = G_AIE_POSTINC_LOAD [[COPY]], %inc(s20) :: (load (s32) from %ir.p)
++    ; CHECK-NEXT: G_STORE %value(s32), [[COPY1]](p0) :: (store (s32) into %ir.q)
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit %first(s32), implicit %second(s32), implicit %ptr1(p0)
++    %0:_(p0) = COPY $p0
++    %1:_(p0) = COPY $p1
++    %value:_(s32) = COPY $r0
++    %off:_(s20) = G_CONSTANT i20 12
++    %inc:_(s20) = G_CONSTANT i20 4
++
++    %first:_(s32) = G_LOAD %0(p0) :: (load (s32) from %ir.p)
++    %ptr1:_(p0) = nuw G_PTR_ADD %0, %inc(s20)
++    G_STORE %value(s32), %1(p0) :: (store (s32) into %ir.q)
++    %addr:_(p0) = nuw G_PTR_ADD %0, %off(s20)
++    %second:_(s32) = G_LOAD %addr(p0) :: (load (s32) from %ir.p + 12)
++
++    PseudoRET implicit $lr, implicit %first, implicit %second, implicit %ptr1
++...
