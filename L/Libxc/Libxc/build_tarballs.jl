@@ -1,7 +1,7 @@
 using BinaryBuilder, Pkg
 
 name = "Libxc"
-version = v"7.1.2"
+version = v"7.2.2"
 include("../sources.jl")
 
 

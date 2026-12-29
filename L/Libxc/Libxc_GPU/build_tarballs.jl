@@ -6,7 +6,7 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "cuda.jl"))
 include(joinpath(YGGDRASIL_DIR, "C/CUDA", "common.jl"))
 
 name = "Libxc_GPU"
-version = v"7.1.2"
+version = v"7.2.2"
 include("../sources.jl")
 
 # Bash recipe for building GPU version
