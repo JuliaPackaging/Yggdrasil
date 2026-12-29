@@ -112,7 +112,7 @@ for platform in platforms
 
     build_tarballs(ARGS, name, version, platform_sources, script, [platform], products, [dependencies; cuda_deps];
                    lazy_artifacts=true,
-                   julia_compat="1.6",
+                   julia_compat="1.10",
                    augment_platform_block=CUDA.augment,
                    preferred_gcc_version=v"8")
 end
