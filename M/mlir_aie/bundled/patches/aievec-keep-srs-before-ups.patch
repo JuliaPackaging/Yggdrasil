@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Tue, 29 Dec 2026 09:57:08 +0000
+Subject: [PATCH] [AIEVec] Wrap a vector `trunci`, keep an SRS before a UPS
+
+`UPSOp::fold` replaced `ups(srs(acc, 0), 0)` by `acc`. The SRS narrows its
+lanes, so the UPS does not give back the accumulator: `extsi(trunci(x))`
+became `x`. No verified pair of the two is an identity, so remove the fold.
+
+A vector `arith.trunci` was lowered to an SRS, which clamps its lanes when the
+core's saturation is on: on AIE2 in every core with an SRS, on AIE2P in one
+with a saturating SRS. Take the low half of each lane with `aievec.shuffle`
+instead, which no mode of the core changes. This also lowers 16 lanes of i32
+to i8 on AIE2, which has no SRS for that shape.
+
+`SRSOp::fold` also replaced `srs(ups(x, k), 0)` by `x` for a left shift `k`,
+and for an unsigned saturation, which clamps a negative `x`.
+
+Backport to v1.5.0 of mlir-aie 280408a94, cda2b48e6 and bd35e2d8b (#4279), and
+of the two checks that #4234 added to `SRSOp::fold`, with the tests of both.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4279 (open), and the two checks in
+`SRSOp::fold` of https://github.com/Xilinx/mlir-aie/pull/4234 (merged after v1.5.0)
+
+ include/aie/Dialect/AIEVec/IR/AIEVecOps.td         |   1 -
+ lib/Dialect/AIEVec/IR/AIEVecOps.cpp                |  31 ++----
+ .../Transforms/VectorToAIEVecConversions.cpp       |  88 +++++++++++++++-
+ test/Conversion/VectorToAIEVec/test-trunc-ext.mlir |  66 +++++++-----
+ .../VectorToAIEVec/test-trunci-wraps.mlir          | 114 +++++++++++++++++++++
+ test/dialect/AIEVec/fold-ops.mlir                  |  98 +++++++++++++++++-
+ 6 files changed, 343 insertions(+), 55 deletions(-)
+ create mode 100644 test/Conversion/VectorToAIEVec/test-trunci-wraps.mlir
+
+diff --git a/include/aie/Dialect/AIEVec/IR/AIEVecOps.td b/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
+index ab975f7f58d0a49138a1a63133d4b0019c65bf3a..24daf7d4a02b3749274af2f622aa6191190a9e33 100644
+--- a/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
++++ b/include/aie/Dialect/AIEVec/IR/AIEVecOps.td
+@@ -792,7 +792,6 @@ def AIEVec_UPSOp
+   let builders = [OpBuilder<
+       (ins "mlir::Value":$source, "int8_t":$shift),
+       [{build($_builder, $_state, source.getType(), source, shift);}]>];
+-  let hasFolder = 1;
+ }
+ 
+ def AIEVec_CastOp : AIEVec_Op<"cast", [Pure]>,
+diff --git a/lib/Dialect/AIEVec/IR/AIEVecOps.cpp b/lib/Dialect/AIEVec/IR/AIEVecOps.cpp
+index 9d336dca2eb964415e840ae39e67370fedc67267..ea33b221c8021899c01999c0d2c49d1c8c2072f8 100644
+--- a/lib/Dialect/AIEVec/IR/AIEVecOps.cpp
++++ b/lib/Dialect/AIEVec/IR/AIEVecOps.cpp
+@@ -256,6 +256,14 @@ OpFoldResult SRSOp::fold(FoldAdaptor adaptor) {
+   if (!intAttr || intAttr.getInt() != 0)
+     return nullptr;
+ 
++  // nor one whose ups shifted left
++  if (upsOp.getShift() != 0)
++    return nullptr;
++
++  // nor an unsigned saturation, which clamps a negative x
++  if (getSaturate() && getSign() == 0)
++    return nullptr;
++
+   if (upsOp.getSource().getType() != getResult().getType())
+     return nullptr;
+ 
+@@ -369,29 +377,6 @@ ParseResult SRSOp::parse(OpAsmParser &parser, OperationState &result) {
+ // UPSOp
+ //===----------------------------------------------------------------------===//
+ 
+-// UPS fold method. It will fold with a preceding SRS operation.
+-OpFoldResult UPSOp::fold(FoldAdaptor adaptor) {
+-  // TODO: Both UPS and SRS have an aditional parameter (shift) that's being
+-  // TODO: ignored here. Somebody should take a careful look at it.
+-  // TODO: In next llvm version: auto srsDefOp =
+-  // adaptor.getSource().getDefiningOp();
+-  auto *srcDefOp = getSource().getDefiningOp();
+-  if (!srcDefOp)
+-    return nullptr;
+-  auto srsOp = llvm::dyn_cast<SRSOp>(srcDefOp);
+-  if (!srsOp)
+-    return nullptr;
+-  // An SRS to a float narrower than the accumulator rounds; the value it
+-  // feeds back is not the accumulator it came from.
+-  Type srsElemTy = getElementTypeOrSelf(srsOp.getResult().getType());
+-  if (isa<FloatType>(srsElemTy) &&
+-      srsElemTy.getIntOrFloatBitWidth() <
+-          getElementTypeOrSelf(srsOp.getSource().getType())
+-              .getIntOrFloatBitWidth())
+-    return nullptr;
+-  return srsOp.getSource();
+-}
+-
+ // Print out UPS op.
+ void UPSOp::print(OpAsmPrinter &p) {
+   // Print the source vector
+diff --git a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+index 7b206f93149067909b79980a55e0f21409ac82fc..b0d4a03f8a3c457feec37d2011872b51359a270b 100644
+--- a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
++++ b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+@@ -4316,7 +4316,93 @@ struct LowerTruncOpPattern : OpConversionPattern<SrcOpTy> {
+ };
+ 
+ using LowerTruncFOpPattern = LowerTruncOpPattern<arith::TruncFOp>;
+-using LowerTruncIOpPattern = LowerTruncOpPattern<arith::TruncIOp>;
++
++// Lowers a vector arith.trunci to shuffles that take the low bits of each lane.
++// An SRS would clamp the lanes when the core's saturation is on, which it is on
++// AIE2 for a core with any SRS, and on AIE2P for one with a saturating SRS.
++struct LowerTruncIOpPattern : OpConversionPattern<arith::TruncIOp> {
++  using OpConversionPattern::OpConversionPattern;
++
++  LogicalResult
++  matchAndRewrite(arith::TruncIOp truncOp, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    auto srcType = dyn_cast<VectorType>(adaptor.getIn().getType());
++    auto dstType = dyn_cast<VectorType>(truncOp.getType());
++    if (!srcType || !dstType || srcType.isScalable())
++      return failure();
++    Location loc = truncOp.getLoc();
++    unsigned width = srcType.getElementTypeBitWidth();
++    unsigned dstWidth = dstType.getElementTypeBitWidth();
++    int64_t lanes = getVectorLaneSize(srcType);
++    int64_t srcBits = lanes * width;
++    if (!llvm::is_contained({16u, 32u, 64u}, width) ||
++        !llvm::is_contained({8u, 16u, 32u}, dstWidth) || srcBits < 256 ||
++        !llvm::isPowerOf2_64(srcBits))
++      return rewriter.notifyMatchFailure(truncOp, "unsupported vector type");
++
++    auto vecType = [&](int64_t bits, unsigned elWidth) {
++      return VectorType::get({bits / elWidth},
++                             rewriter.getIntegerType(elWidth));
++    };
++    Value src = adaptor.getIn();
++    if (srcType.getRank() != 1)
++      src = vector::ShapeCastOp::create(rewriter, loc, vecType(srcBits, width),
++                                        src);
++
++    // The source as 512-bit vectors
++    SmallVector<Value> parts;
++    if (srcBits == 256)
++      parts.push_back(aievec::ConcatOp::create(
++          rewriter, loc, vecType(512, width), ValueRange{src, src}));
++    else if (srcBits == 512)
++      parts.push_back(src);
++    else
++      for (int64_t i = 0; i < srcBits / 512; ++i)
++        parts.push_back(
++            aievec::ExtOp::create(rewriter, loc, vecType(512, width), src, i));
++
++    auto shuffle = [&](Value lhs, Value rhs, unsigned elWidth,
++                       aievec::ShuffleMode mode) -> Value {
++      auto type = vecType(512, elWidth);
++      lhs = vector::BitCastOp::create(rewriter, loc, type, lhs);
++      if (rhs)
++        rhs = vector::BitCastOp::create(rewriter, loc, type, rhs);
++      return aievec::ShuffleOp::create(rewriter, loc, type, lhs, rhs, mode);
++    };
++    while (width > dstWidth) {
++      if (parts.size() == 1 && width == 32 && dstWidth == 8) {
++        // The first of every four bytes
++        parts[0] = shuffle(parts[0], nullptr, 8, aievec::ShuffleMode::T8_16X4);
++        width = 8;
++        continue;
++      }
++      // The even ones of the lanes of half the width
++      width /= 2;
++      auto mode = width == 32   ? aievec::ShuffleMode::T32_16X2_LO
++                  : width == 16 ? aievec::ShuffleMode::T16_32X2_LO
++                                : aievec::ShuffleMode::T8_64X2_LO;
++      SmallVector<Value> narrow;
++      for (size_t i = 0; i < parts.size(); i += 2)
++        narrow.push_back(shuffle(parts[i],
++                                 parts.size() == 1 ? parts[i] : parts[i + 1],
++                                 width, mode));
++      parts = std::move(narrow);
++    }
++
++    Value result = parts[0];
++    int64_t dstBits = lanes * dstWidth;
++    if (dstBits < 512)
++      result = aievec::ExtOp::create(rewriter, loc, vecType(dstBits, dstWidth),
++                                     result, 0);
++    else if (dstBits > 512)
++      result = aievec::ConcatOp::create(rewriter, loc,
++                                        vecType(dstBits, dstWidth), parts);
++    if (result.getType() != dstType)
++      result = vector::ShapeCastOp::create(rewriter, loc, dstType, result);
++    rewriter.replaceOp(truncOp, result);
++    return success();
++  }
++};
+ 
+ // If `op` is the last operation in the sequence:
+ //     %0 = unrealized_conversion_cast <%IN> : <native type>, !emitc.opaque_type
+diff --git a/test/Conversion/VectorToAIEVec/test-trunc-ext.mlir b/test/Conversion/VectorToAIEVec/test-trunc-ext.mlir
+index 23d46d3bd927031cc6140288fb1ee6e5f24c1a47..7453c466beee34551873a6f039455448a32c41af 100644
+--- a/test/Conversion/VectorToAIEVec/test-trunc-ext.mlir
++++ b/test/Conversion/VectorToAIEVec/test-trunc-ext.mlir
+@@ -83,45 +83,59 @@ func.func @test_extf(%vbf16_4_f32 : vector<16xbf16>) -> vector<16xf32> {
+ func.func @test_trunci(%vi32_4_i8 : vector<32xi32>, %vi32_4_i16 : vector<32xi32>,
+                        %vi16_4_i8 : vector<32xi16>) ->
+                         (vector<32xi8>, vector<32xi16>, vector<32xi8>) {
+-    // CHECK: %[[C0:.*]] = arith.constant 0 : i32
+-    // AIE2P: %[[C0:.*]] = arith.constant 0 : i32
+     %0 = arith.trunci %vi32_4_i8 : vector<32xi32> to vector<32xi8>
+-    // CHECK: %[[V1A:.*]] = aievec.cast %[[V1]] {isResAcc = true} :
+-    // CHECK-SAME:                           vector<32xi32>, vector<32xi32>
+-    // CHECK: %[[V1T:.*]] = aievec.srs %[[V1A]], %[[C0]] :
+-    // CHECK-SAME:                           vector<32xi32>, i32, vector<32xi8>
+-    // AIE2P: %[[V1A:.*]] = aievec.cast %[[V1]] {isResAcc = true} :
+-    // AIE2P-SAME:                           vector<32xi32>, vector<32xi32>
+-    // AIE2P: %[[V1T:.*]] = aievec.srs %[[V1A]], %[[C0]] :
+-    // AIE2P-SAME:                           vector<32xi32>, i32, vector<32xi8>
++    // CHECK: aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
++    // CHECK: %[[S1:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t8_64x2_lo] : vector<64xi8>
++    // CHECK: %[[V1T:.*]] = aievec.ext %[[S1]] {index = 0 : i8} : vector<64xi8>, vector<32xi8>
++    // AIE2P: aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
++    // AIE2P: %[[S1:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t8_64x2_lo] : vector<64xi8>
++    // AIE2P: %[[V1T:.*]] = aievec.ext %[[S1]] {index = 0 : i8} : vector<64xi8>, vector<32xi8>
+     %1 = arith.trunci %vi32_4_i16 : vector<32xi32> to vector<32xi16>
+-    // CHECK: %[[V2A:.*]] = aievec.cast %[[V2]] {isResAcc = true} :
+-    // CHECK-SAME:                           vector<32xi32>, vector<32xi32>
+-    // CHECK: %[[V2T:.*]] = aievec.srs %[[V2A]], %[[C0]] :
+-    // CHECK-SAME:                           vector<32xi32>, i32, vector<32xi16>
+-    // AIE2P: %[[V2A:.*]] = aievec.cast %[[V2]] {isResAcc = true} :
+-    // AIE2P-SAME:                           vector<32xi32>, vector<32xi32>
+-    // AIE2P: %[[V2T:.*]] = aievec.srs %[[V2A]], %[[C0]] :
+-    // AIE2P-SAME:                           vector<32xi32>, i32, vector<32xi16>
++    // CHECK: %[[V2T:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
++    // AIE2P: %[[V2T:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
+     %2 = arith.trunci %vi16_4_i8 : vector<32xi16> to vector<32xi8>
+-    // CHECK: %[[V3A:.*]] = aievec.ups %[[V3]] {shift = 0 : i8} :
+-    // CHECK-SAME:                           vector<32xi16>, vector<32xi32>
+-    // CHECK: %[[V3T:.*]] = aievec.srs %[[V3A]], %[[C0]] :
+-    // CHECK-SAME:                           vector<32xi32>, i32, vector<32xi8>
+-    // AIE2P: %[[V3A:.*]] = aievec.ups %[[V3]] {shift = 0 : i8} :
+-    // AIE2P-SAME:                           vector<32xi16>, vector<32xi32>
+-    // AIE2P: %[[V3T:.*]] = aievec.srs %[[V3A]], %[[C0]] :
+-    // AIE2P-SAME:                           vector<32xi32>, i32, vector<32xi8>
++    // CHECK: %[[B3:.*]] = vector.bitcast %[[V3]] : vector<32xi16> to vector<64xi8>
++    // CHECK: %[[S3:.*]] = aievec.shuffle %[[B3]], %[[B3]] [t8_64x2_lo] : vector<64xi8>
++    // CHECK: %[[V3T:.*]] = aievec.ext %[[S3]] {index = 0 : i8} : vector<64xi8>, vector<32xi8>
++    // AIE2P: %[[B3:.*]] = vector.bitcast %[[V3]] : vector<32xi16> to vector<64xi8>
++    // AIE2P: %[[S3:.*]] = aievec.shuffle %[[B3]], %[[B3]] [t8_64x2_lo] : vector<64xi8>
++    // AIE2P: %[[V3T:.*]] = aievec.ext %[[S3]] {index = 0 : i8} : vector<64xi8>, vector<32xi8>
+     return %0, %1, %2 : vector<32xi8>, vector<32xi16>, vector<32xi8>
+     // CHECK: return %[[V1T]], %[[V2T]], %[[V3T]]
+     // AIE2P: return %[[V1T]], %[[V2T]], %[[V3T]]
+ }
+ 
++// A result wider than 512 bits is joined from its halves.
++
++// AIE2P-LABEL: func.func @trunci_i32_i16_64
++// AIE2P-NOT: aievec.srs
++// AIE2P-COUNT-4: aievec.ext {{.*}} : vector<64xi32>, vector<16xi32>
++// AIE2P-DAG: aievec.shuffle {{.*}} [t16_32x2_lo] : vector<32xi16>
++// AIE2P-DAG: aievec.shuffle {{.*}} [t16_32x2_lo] : vector<32xi16>
++// AIE2P: aievec.concat %{{.*}}, %{{.*}} : vector<32xi16>, vector<64xi16>
++func.func @trunci_i32_i16_64(%v: vector<64xi32>) -> vector<64xi16> {
++  %narrow = arith.trunci %v : vector<64xi32> to vector<64xi16>
++  return %narrow : vector<64xi16>
++}
++
++// AIE2P-LABEL: func.func @trunci_i64_i8
++// AIE2P-NOT: aievec.srs
++// AIE2P-COUNT-2: aievec.ext {{.*}} : vector<16xi64>, vector<8xi64>
++// AIE2P: aievec.shuffle {{.*}} [t32_16x2_lo] : vector<16xi32>
++// AIE2P: %[[S:.*]] = aievec.shuffle {{.*}} [t8_16x4] : vector<64xi8>
++// AIE2P: aievec.ext %[[S]] {index = 0 : i8} : vector<64xi8>, vector<16xi8>
++func.func @trunci_i64_i8(%v: vector<16xi64>) -> vector<16xi8> {
++  %narrow = arith.trunci %v : vector<16xi64> to vector<16xi8>
++  return %narrow : vector<16xi8>
++}
++
+ // CHECK-LABEL: func.func @test_truncf(
+ // CHECK-SAME: %[[V:[a-zA-Z0-9]+]]: vector<16xf32>
+ // AIE2P-LABEL: func.func @test_truncf(
+ // AIE2P-SAME: %[[V:[a-zA-Z0-9]+]]: vector<16xf32>
+ func.func @test_truncf(%vf32_4_bf16 : vector<16xf32>) -> vector<16xbf16> {
++    // CHECK: %[[C0:.*]] = arith.constant 0 : i32
++    // AIE2P: %[[C0:.*]] = arith.constant 0 : i32
+     %0 = arith.truncf %vf32_4_bf16 : vector<16xf32> to vector<16xbf16>
+     // CHECK: %[[VA:.*]] = aievec.cast %[[V]] {isResAcc = true} :
+     // CHECK-SAME:                           vector<16xf32>, vector<16xf32>
+diff --git a/test/Conversion/VectorToAIEVec/test-trunci-wraps.mlir b/test/Conversion/VectorToAIEVec/test-trunci-wraps.mlir
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a20a6faed3eedfc47b2c163e6e30db2c62744a5
+--- /dev/null
++++ b/test/Conversion/VectorToAIEVec/test-trunci-wraps.mlir
+@@ -0,0 +1,114 @@
++//===- test-trunci-wraps.mlir ----------------------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2" | FileCheck %s
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2p" | FileCheck %s
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2" --convert-aievec-to-llvm="aie-target=aie2" | FileCheck %s --check-prefixes=LLVM,AIE2
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2p" --convert-aievec-to-llvm="aie-target=aie2p" | FileCheck %s --check-prefixes=LLVM,AIE2P
++
++// An arith.trunci wraps its lanes, also when the next op widens them again and
++// when the core saturates: an i32 lane of 200000 is 3392 as i16. So it takes the
++// low bits with shuffles, which no mode of the core changes, and not with an
++// SRS, which clamps to 32767 when saturation is on.
++
++// CHECK-LABEL: func.func @trunci_extsi_i32_i16
++// CHECK-SAME: %[[V:.*]]: vector<16xi32>
++// CHECK-NOT: aievec.srs
++// CHECK: %[[B:.*]] = vector.bitcast %[[V]] : vector<16xi32> to vector<32xi16>
++// CHECK: %[[S:.*]] = aievec.shuffle %[[B]], %[[B]] [t16_32x2_lo] : vector<32xi16>
++// CHECK: %[[N:.*]] = aievec.ext %[[S]] {index = 0 : i8} : vector<32xi16>, vector<16xi16>
++// CHECK: %[[UPS:.*]] = aievec.ups %[[N]] {shift = 0 : i8} : vector<16xi16>, vector<16xi32>
++// CHECK: %[[RES:.*]] = aievec.cast %[[UPS]] {isResAcc = false}
++// CHECK: return %[[RES]]
++func.func @trunci_extsi_i32_i16(%v: vector<16xi32>) -> vector<16xi32> {
++  %narrow = arith.trunci %v : vector<16xi32> to vector<16xi16>
++  %wide = arith.extsi %narrow : vector<16xi16> to vector<16xi32>
++  return %wide : vector<16xi32>
++}
++
++// 16 lanes of i8, which no SRS of AIE2 gives.
++
++// CHECK-LABEL: func.func @trunci_extsi_i32_i8_16
++// CHECK-SAME: %[[V:.*]]: vector<16xi32>
++// CHECK-NOT: aievec.srs
++// CHECK: %[[B:.*]] = vector.bitcast %[[V]] : vector<16xi32> to vector<64xi8>
++// CHECK: %[[S:.*]] = aievec.shuffle %[[B]] [t8_16x4] : vector<64xi8>
++// CHECK: %[[N:.*]] = aievec.ext %[[S]] {index = 0 : i8} : vector<64xi8>, vector<16xi8>
++// CHECK: aievec.ups %[[N]] {shift = 0 : i8} : vector<16xi8>, vector<16xi32>
++// LLVM-LABEL: @trunci_extsi_i32_i8_16
++// LLVM-NOT: aievec.
++// LLVM-NOT: srs
++// LLVM: %[[MODE:.*]] = llvm.mlir.constant(36 : i32) : i32
++// AIE2: "xllvm.intr.aie2.vshuffle"(%{{.*}}, %{{.*}}, %[[MODE]])
++// AIE2P: "xllvm.intr.aie2p.vshuffle"(%{{.*}}, %{{.*}}, %[[MODE]])
++// LLVM-NOT: aievec.
++// LLVM: return
++func.func @trunci_extsi_i32_i8_16(%v: vector<16xi32>) -> vector<16xi32> {
++  %narrow = arith.trunci %v : vector<16xi32> to vector<16xi8>
++  %wide = arith.extsi %narrow : vector<16xi8> to vector<16xi32>
++  return %wide : vector<16xi32>
++}
++
++// CHECK-LABEL: func.func @trunci_extsi_i32_i8
++// CHECK-SAME: %[[V:.*]]: vector<32xi32>
++// CHECK-NOT: aievec.srs
++// CHECK-DAG: %[[LO:.*]] = aievec.ext %[[V]] {index = 0 : i8} : vector<32xi32>, vector<16xi32>
++// CHECK-DAG: %[[HI:.*]] = aievec.ext %[[V]] {index = 1 : i8} : vector<32xi32>, vector<16xi32>
++// CHECK-DAG: %[[BLO:.*]] = vector.bitcast %[[LO]]
++// CHECK-DAG: %[[BHI:.*]] = vector.bitcast %[[HI]]
++// CHECK: %[[S16:.*]] = aievec.shuffle %[[BLO]], %[[BHI]] [t16_32x2_lo] : vector<32xi16>
++// CHECK: %[[B8:.*]] = vector.bitcast %[[S16]] : vector<32xi16> to vector<64xi8>
++// CHECK: %[[S8:.*]] = aievec.shuffle %[[B8]], %[[B8]] [t8_64x2_lo] : vector<64xi8>
++// CHECK: %[[N:.*]] = aievec.ext %[[S8]] {index = 0 : i8} : vector<64xi8>, vector<32xi8>
++// CHECK: aievec.ups %[[N]] {shift = 0 : i8} : vector<32xi8>, vector<32xi32>
++func.func @trunci_extsi_i32_i8(%v: vector<32xi32>) -> vector<32xi32> {
++  %narrow = arith.trunci %v : vector<32xi32> to vector<32xi8>
++  %wide = arith.extsi %narrow : vector<32xi8> to vector<32xi32>
++  return %wide : vector<32xi32>
++}
++
++// The widening back to i16 goes through an i32 accumulator.
++
++// CHECK-LABEL: func.func @trunci_extsi_i16_i8
++// CHECK-NOT: aievec.srs
++// CHECK: %[[S:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t8_64x2_lo] : vector<64xi8>
++// CHECK: %[[N:.*]] = aievec.ext %[[S]] {index = 0 : i8} : vector<64xi8>, vector<32xi8>
++// CHECK: %[[UPS:.*]] = aievec.ups %[[N]] {shift = 0 : i8} : vector<32xi8>, vector<32xi32>
++// CHECK: %[[RES:.*]] = aievec.srs %[[UPS]], %{{.*}} : vector<32xi32>, i32, vector<32xi16>
++// CHECK: return %[[RES]]
++func.func @trunci_extsi_i16_i8(%v: vector<32xi16>) -> vector<32xi16> {
++  %narrow = arith.trunci %v : vector<32xi16> to vector<32xi8>
++  %wide = arith.extsi %narrow : vector<32xi8> to vector<32xi16>
++  return %wide : vector<32xi16>
++}
++
++// A source of 256 bits is doubled for the shuffle.
++
++// CHECK-LABEL: func.func @trunci_i16_i8_16
++// CHECK-SAME: %[[V:.*]]: vector<16xi16>
++// CHECK: %[[C:.*]] = aievec.concat %[[V]], %[[V]] : vector<16xi16>, vector<32xi16>
++// CHECK: %[[B:.*]] = vector.bitcast %[[C]] : vector<32xi16> to vector<64xi8>
++// CHECK: %[[S:.*]] = aievec.shuffle %[[B]], %[[B]] [t8_64x2_lo] : vector<64xi8>
++// CHECK: %[[N:.*]] = aievec.ext %[[S]] {index = 0 : i8} : vector<64xi8>, vector<16xi8>
++// CHECK: return %[[N]]
++func.func @trunci_i16_i8_16(%v: vector<16xi16>) -> vector<16xi8> {
++  %narrow = arith.trunci %v : vector<16xi16> to vector<16xi8>
++  return %narrow : vector<16xi8>
++}
++
++// The conversion to bf16 widens its i16 lanes with an ups of its own.
++
++// CHECK-LABEL: func.func @trunci_sitofp
++// CHECK-NOT: aievec.srs
++// CHECK: aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
++// CHECK: %[[N:.*]] = aievec.ext %{{.*}} {index = 0 : i8} : vector<32xi16>, vector<16xi16>
++// CHECK: aievec.ups %[[N]] {shift = 0 : i8} : vector<16xi16>, vector<16xi32>
++func.func @trunci_sitofp(%v: vector<16xi32>) -> vector<16xbf16> {
++  %narrow = arith.trunci %v : vector<16xi32> to vector<16xi16>
++  %fp = arith.sitofp %narrow : vector<16xi16> to vector<16xbf16>
++  return %fp : vector<16xbf16>
++}
+diff --git a/test/dialect/AIEVec/fold-ops.mlir b/test/dialect/AIEVec/fold-ops.mlir
+index ee90735a40389ec52e3f6ea34b5d508afd603d36..8d6abd758cf6f870e95e5b2e9e05016ab1f4c9ea 100644
+--- a/test/dialect/AIEVec/fold-ops.mlir
++++ b/test/dialect/AIEVec/fold-ops.mlir
+@@ -3,18 +3,37 @@
+ 
+ // RUN: aie-opt %s -canonicalize -split-input-file | FileCheck %s
+ 
+-// CHECK-LABEL: func.func @test_srs_ups_fold(
+-// CHECK-SAME: %[[INV:.*]]: vector<8xi80>
+-func.func @test_srs_ups_fold(%in : vector<8xi80>) -> vector<8xi80> {
++// An srs to narrower integer lanes drops the high bits, so the ups back does not
++// recover the accumulator.
++
++// CHECK-LABEL: func.func @test_srs_ups_i80_no_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<8xi80>
++func.func @test_srs_ups_i80_no_fold(%in : vector<8xi80>) -> vector<8xi80> {
+     %c0 = arith.constant 0 : i32
++    // CHECK: %[[SRS:.*]] = aievec.srs %[[IN]]
++    // CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]]
++    // CHECK: return %[[UPS]] : vector<8xi80>
+     %0 = aievec.srs %in, %c0 : vector<8xi80>, i32, vector<8xi32>
+     %1 = aievec.ups %0 {shift = 0 : i8} : vector<8xi32>, vector<8xi80>
+-    // CHECK: return %[[INV]] : vector<8xi80>
+     return %1 : vector<8xi80>
+ }
+ 
+ // -----
+ 
++// CHECK-LABEL: func.func @test_srs_ups_i32_no_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<16xi32>
++func.func @test_srs_ups_i32_no_fold(%in : vector<16xi32>) -> vector<16xi32> {
++    %c0 = arith.constant 0 : i32
++    // CHECK: %[[SRS:.*]] = aievec.srs %[[IN]]
++    // CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]]
++    // CHECK: return %[[UPS]] : vector<16xi32>
++    %0 = aievec.srs %in, %c0 : vector<16xi32>, i32, vector<16xi16>
++    %1 = aievec.ups %0 {shift = 0 : i8} : vector<16xi16>, vector<16xi32>
++    return %1 : vector<16xi32>
++}
++
++// -----
++
+ // CHECK-LABEL: func.func @test_ups_srs_fold(
+ // CHECK-SAME: %[[INV:.*]]: vector<16xi16>
+ func.func @test_ups_srs_fold(%in : vector<16xi16>) -> vector<16xi16> {
+@@ -60,3 +79,74 @@ func.func @test_srs_ups_bf16_no_fold(%in : vector<16xf32>) -> vector<16xf32> {
+     %1 = aievec.ups %0 {shift = 0 : i8} : vector<16xbf16>, vector<16xf32>
+     return %1 : vector<16xf32>
+ }
++
++// -----
++
++// An ups that shifts left is not undone by an srs that does not shift.
++// CHECK-LABEL: func.func @test_ups_shift_srs_no_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<32xi16>
++// CHECK: %[[UPS:.*]] = aievec.ups %[[IN]] {shift = 7 : i8}
++// CHECK: %[[SRS:.*]] = aievec.srs %[[UPS]]
++// CHECK: return %[[SRS]]
++func.func @test_ups_shift_srs_no_fold(%in : vector<32xi16>) -> vector<32xi16> {
++    %c0 = arith.constant 0 : i32
++    %0 = aievec.ups %in {shift = 7 : i8} : vector<32xi16>, vector<32xi32>
++    %1 = aievec.srs %0, %c0 : vector<32xi32>, i32, vector<32xi16>
++    return %1 : vector<32xi16>
++}
++
++// -----
++
++// An srs that shifts right is not undone by an ups that does not shift.
++// CHECK-LABEL: func.func @test_srs_shift_ups_no_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<16xi32>
++// CHECK: %[[SRS:.*]] = aievec.srs %[[IN]]
++// CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]]
++// CHECK: return %[[UPS]]
++func.func @test_srs_shift_ups_no_fold(%in : vector<16xi32>) -> vector<16xi32> {
++    %c3 = arith.constant 3 : i32
++    %0 = aievec.srs %in, %c3 : vector<16xi32>, i32, vector<16xi16>
++    %1 = aievec.ups %0 {shift = 0 : i8} : vector<16xi16>, vector<16xi32>
++    return %1 : vector<16xi32>
++}
++
++// -----
++
++// An unsigned saturating srs clamps a negative value: not folded.
++// CHECK-LABEL: func.func @test_ups_srs_unsigned_saturate_no_fold(
++// CHECK: %[[UPS:.*]] = aievec.ups
++// CHECK: %[[SRS:.*]] = aievec.srs %[[UPS]], %{{.*}} {saturate, sign = 0 : i32}
++// CHECK: return %[[SRS]]
++func.func @test_ups_srs_unsigned_saturate_no_fold(%in : vector<32xi16>) -> vector<32xi16> {
++    %c0 = arith.constant 0 : i32
++    %0 = aievec.ups %in {shift = 0 : i8} : vector<32xi16>, vector<32xi32>
++    %1 = aievec.srs %0, %c0 {saturate, sign = 0 : i32} : vector<32xi32>, i32, vector<32xi16>
++    return %1 : vector<32xi16>
++}
++
++// -----
++
++// A signed saturating srs leaves a value of its own type as it is: folded.
++// CHECK-LABEL: func.func @test_ups_srs_signed_saturate_fold(
++// CHECK-SAME: %[[IN:.*]]: vector<32xi16>
++// CHECK-NEXT: return %[[IN]]
++func.func @test_ups_srs_signed_saturate_fold(%in : vector<32xi16>) -> vector<32xi16> {
++    %c0 = arith.constant 0 : i32
++    %0 = aievec.ups %in {shift = 0 : i8} : vector<32xi16>, vector<32xi32>
++    %1 = aievec.srs %0, %c0 {saturate} : vector<32xi32>, i32, vector<32xi16>
++    return %1 : vector<32xi16>
++}
++
++// -----
++
++// A saturating srs clamps the accumulator: an ups of it is not folded.
++// CHECK-LABEL: func.func @test_srs_saturate_ups_no_fold(
++// CHECK: %[[SRS:.*]] = aievec.srs %{{.*}} {saturate}
++// CHECK: %[[UPS:.*]] = aievec.ups %[[SRS]]
++// CHECK: return %[[UPS]]
++func.func @test_srs_saturate_ups_no_fold(%in : vector<32xi32>) -> vector<32xi32> {
++    %c0 = arith.constant 0 : i32
++    %0 = aievec.srs %in, %c0 {saturate} : vector<32xi32>, i32, vector<32xi16>
++    %1 = aievec.ups %0 {shift = 0 : i8} : vector<32xi16>, vector<32xi32>
++    return %1 : vector<32xi32>
++}

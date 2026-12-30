@@ -1,0 +1,48 @@
+libgomp: Free `_aligned_malloc` memory with `_aligned_free`
+
+Backport of PR105745 (Jakub Jelinek, 2022-05-28, GCC 12.2): on Windows, libgomp
+allocated aligned memory with `_aligned_malloc` but freed it with `free`.
+
+diff --git a/libgomp/alloc.c b/libgomp/alloc.c
+index 6ff9cb9..554b47e 100644
+--- a/libgomp/alloc.c
++++ b/libgomp/alloc.c
+@@ -67,8 +67,6 @@ gomp_aligned_alloc (size_t al, size_t size)
+     al = sizeof (void *);
+ #ifdef HAVE_ALIGNED_ALLOC
+   ret = aligned_alloc (al, size);
+-#elif defined(HAVE__ALIGNED_MALLOC)
+-  ret = _aligned_malloc (size, al);
+ #elif defined(HAVE_POSIX_MEMALIGN)
+   if (posix_memalign (&ret, al, size) != 0)
+     ret = NULL;
+@@ -77,6 +75,8 @@ gomp_aligned_alloc (size_t al, size_t size)
+     extern void *memalign (size_t, size_t);
+     ret = memalign (al, size);
+   }
++#elif defined(HAVE__ALIGNED_MALLOC)
++  ret = _aligned_malloc (size, al);
+ #else
+   ret = NULL;
+   if ((al & (al - 1)) == 0 && size)
+@@ -100,6 +100,8 @@ gomp_aligned_free (void *ptr)
+ {
+ #ifdef GOMP_HAVE_EFFICIENT_ALIGNED_ALLOC
+   free (ptr);
++#elif defined(HAVE__ALIGNED_MALLOC)
++  _aligned_free (ptr);
+ #else
+   if (ptr)
+     free (((void **) ptr)[-1]);
+diff --git a/libgomp/libgomp.h b/libgomp/libgomp.h
+index ef1bb49..5255eac 100644
+--- a/libgomp/libgomp.h
++++ b/libgomp/libgomp.h
+@@ -87,7 +87,6 @@ enum memmodel
+ /* alloc.c */
+ 
+ #if defined(HAVE_ALIGNED_ALLOC) \
+-    || defined(HAVE__ALIGNED_MALLOC) \
+     || defined(HAVE_POSIX_MEMALIGN) \
+     || defined(HAVE_MEMALIGN)
+ /* Defined if gomp_aligned_alloc doesn't use fallback version

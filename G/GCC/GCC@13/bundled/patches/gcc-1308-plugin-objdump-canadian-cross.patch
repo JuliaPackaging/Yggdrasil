@@ -1,0 +1,47 @@
+gcc-plugin.m4: Check for exported symbols in Canadian crosses
+
+Backport of Joseph Myers' GCC 14 change (2023-08-11) to GCC_ENABLE_PLUGINS: use libtool's
+$ac_cv_prog_OBJDUMP when the host is neither the build machine nor the target, instead of
+skipping the check, which configures such compilers without `-rdynamic` and plugin support.
+Applied to the generated gcc/configure and libcc1/configure as well.  Our GCC 9 recipe has
+the same change (gcc-904), with the part that GCC 13 already has.
+
+diff --git a/config/gcc-plugin.m4 b/config/gcc-plugin.m4
+index 2ccb9ca..f1bbe6c 100644
+--- a/config/gcc-plugin.m4
++++ b/config/gcc-plugin.m4
+@@ -49,7 +49,7 @@ AC_DEFUN([GCC_ENABLE_PLUGINS],
+        elif test x$host = x$target; then
+ 	 export_sym_check="$gcc_cv_objdump -T"
+        else
+-	 export_sym_check=
++	 export_sym_check="$ac_cv_prog_OBJDUMP -T"
+        fi
+      ;;
+    esac
+diff --git a/gcc/configure b/gcc/configure
+index 8f954fa..5f044fb 100755
+--- a/gcc/configure
++++ b/gcc/configure
+@@ -32306,7 +32306,7 @@ fi
+        elif test x$host = x$target; then
+ 	 export_sym_check="$gcc_cv_objdump -T"
+        else
+-	 export_sym_check=
++	 export_sym_check="$ac_cv_prog_OBJDUMP -T"
+        fi
+      ;;
+    esac
+diff --git a/libcc1/configure b/libcc1/configure
+index cd9acc3..24f1597 100755
+--- a/libcc1/configure
++++ b/libcc1/configure
+@@ -15184,7 +15184,7 @@ fi
+        elif test x$host = x$target; then
+ 	 export_sym_check="$gcc_cv_objdump -T"
+        else
+-	 export_sym_check=
++	 export_sym_check="$ac_cv_prog_OBJDUMP -T"
+        fi
+      ;;
+    esac

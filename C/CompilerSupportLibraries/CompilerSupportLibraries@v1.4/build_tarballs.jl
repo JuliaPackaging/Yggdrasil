@@ -1,5 +1,10 @@
-include("../common.jl")
+using BinaryBuilder2
 
-build_csl(ARGS, v"1.4.0"; preferred_gcc_version=v"15", unix_staticlibs=false, windows_staticlibs=true, julia_compat="1.12")
+include("../common_bb2.jl")
 
-# Build trigger: 0
+# CompilerSupportLibraries for Julia 1.12 with GCC 15's runtime libraries
+build_csl_bb2(v"1.4.1";
+    gcc_major = p -> 15,
+    unix_staticlibs = false,
+    julia_compat = "1.12",
+)

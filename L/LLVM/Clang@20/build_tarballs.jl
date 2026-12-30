@@ -1,6 +1,6 @@
 name = "Clang"
-llvm_full_version = v"20.1.8+5"
-libllvm_version = v"20.1.8+4"
+llvm_full_version = v"20.1.8+6"
+libllvm_version = v"20.1.8+5"
 
 using BinaryBuilder, Pkg
 using Base.BinaryPlatforms

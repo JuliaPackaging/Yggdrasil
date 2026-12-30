@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simeon David Schaub <simeon@schaub.rocks>
 Date: Tue, 22 Dec 2026 00:43:30 +0000
-Subject: [PATCH 1/2] [aiecc] Keep `align` in the IR handed to Peano
+Subject: [PATCH 1/3] [aiecc] Keep `align` in the IR handed to Peano
 
 `downgradeIRForPeano` stripped every `, align N` from the core's LLVM
 IR. A load without `align` gets its type's ABI alignment, so a
@@ -27,7 +27,7 @@ against the bus width only.
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/mlir-aie/pull/{{pr:aiecc-keep-align}}
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4256 (open)
 
  .../AIE/Transforms/AIEAssignBuffers.cpp       | 39 +++++-----
  .../AIE/Transforms/AIECoreToStandard.cpp      | 73 ++++++++++++++++++-
@@ -617,7 +617,7 @@ index 7bbdbcfb4..1ec7e39b0 100644
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simeon David Schaub <simeon@schaub.rocks>
 Date: Tue, 22 Dec 2026 10:28:46 +0000
-Subject: [PATCH 2/2] [AIE] Prove the alignment of vector accesses
+Subject: [PATCH 2/3] [AIE] Prove the alignment of vector accesses
 
 With `align` kept in the IR handed to Peano, a vector access is only as
 aligned as opt can prove, and opt cannot see through what core code is
@@ -646,7 +646,7 @@ carry the alignment of an access to the accesses they make from it.
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/mlir-aie/pull/{{pr:aiecc-keep-align}}
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4256 (open)
 
  .../AIE/Transforms/AIEBufferAllocation.h      |  30 ++
  .../aie/Dialect/AIE/Transforms/AIEPasses.h    |   2 +
@@ -1747,3 +1747,220 @@ index f5a9dcee2..e70568526 100644
    // Consumes the vector.load/store produced by the transfer lowering above,
    // and needs scf.for loops.
    if (optLevel >= 3) {
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Tue, 29 Dec 2026 10:40:35 +0000
+Subject: [PATCH 3/3] [AIE] Align vector accesses: answer the review
+
+- An `assume_alignment` of a memref with an offset says where the view
+  starts, not how its aligned pointer is aligned, so only one with a
+  static offset of 0 counts. Before, an access could be marked with a
+  larger alignment than it has.
+- Leave accesses of vectors of `index` alone. They have no width, and
+  the pass crashed on them.
+- Take the low 64 bits of a wider constant.
+- The stack of an AIE4 core is aligned to 128 bytes, as in Peano's
+  `AIE4FrameLowering`, not to 32.
+- `aiecc_o3_vector_passes/run.lit` expects the `alignment` of its accesses.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4256 (open)
+
+ include/aie/Dialect/AIE/IR/AIETargetModel.h        |  5 +++-
+ .../AIE/Transforms/AIEAlignVectorAccesses.cpp      | 26 +++++++++++++-----
+ test/Passes/aie-align-vector-accesses.mlir         | 31 ++++++++++++++++++++++
+ test/dialect/AIE/bad_stack_alignment.mlir          | 10 +++++++
+ test/dialect/AIE/stack_alignment.mlir              | 10 +++++++
+ test/npu-xrt/aiecc_o3_vector_passes/run.lit        |  8 +++---
+ 6 files changed, 79 insertions(+), 11 deletions(-)
+
+diff --git a/include/aie/Dialect/AIE/IR/AIETargetModel.h b/include/aie/Dialect/AIE/IR/AIETargetModel.h
+index 2e376e56a6daed14786e79ca3dcaf95d24ff90f6..fc9f3e926d48c3c266723efdb88abfd1d854fd79 100644
+--- a/include/aie/Dialect/AIE/IR/AIETargetModel.h
++++ b/include/aie/Dialect/AIE/IR/AIETargetModel.h
+@@ -437,9 +437,12 @@ public:
+   virtual uint32_t getDefaultCoreStackSize() const { return 0x400; }
+ 
+   /// Stack-pointer alignment in bytes, matching Peano's AIE frame lowering:
+-  /// AIE1/AIE2 require 32B; AIE2P/AIE2PS require 64B, not their 32B data bus.
++  /// AIE1/AIE2 require 32B; AIE2P/AIE2PS require 64B, not their 32B data bus;
++  /// AIE4 requires 128B.
+   uint32_t getCoreStackAlignment() const {
+     AIEArch arch = getTargetArch();
++    if (arch == AIEArch::AIE4)
++      return 128;
+     return arch == AIEArch::AIE2p || arch == AIEArch::AIE2ps ? 64 : 32;
+   }
+ 
+diff --git a/lib/Dialect/AIE/Transforms/AIEAlignVectorAccesses.cpp b/lib/Dialect/AIE/Transforms/AIEAlignVectorAccesses.cpp
+index 7b336816ad8fe3a6bdb9e17776acb672374d8a7a..192b17d5ea5ab7fc518b3bdc6c9aae208f5f484f 100644
+--- a/lib/Dialect/AIE/Transforms/AIEAlignVectorAccesses.cpp
++++ b/lib/Dialect/AIE/Transforms/AIEAlignVectorAccesses.cpp
+@@ -148,7 +148,8 @@ public:
+         }
+       }
+     } else if (matchPattern(value, m_ConstantInt(&constant))) {
+-      result = Congruence::constant(constant.getSExtValue());
++      // The low bits are all that is kept of a constant wider than 64 bits.
++      result = Congruence::constant(constant.sextOrTrunc(64).getSExtValue());
+     } else if (auto add = value.getDefiningOp<arith::AddIOp>()) {
+       result = operand(add.getLhs()) + operand(add.getRhs());
+     } else if (auto sub = value.getDefiningOp<arith::SubIOp>()) {
+@@ -233,9 +234,18 @@ private:
+       return both(select.getTrueValue(), select.getFalseValue());
+     if (auto buffer = dyn_cast<BufferOp>(def))
+       return bufferBaseAlignBytes(buffer);
+-    if (auto assumed = dyn_cast<memref::AssumeAlignmentOp>(def))
+-      return std::max<uint64_t>(assumed.getAlignment(),
+-                                get(assumed.getMemref(), depth));
++    if (auto assumed = dyn_cast<memref::AssumeAlignmentOp>(def)) {
++      // The assumption is about where the memref starts, which is its aligned
++      // pointer only if its offset is 0.
++      uint64_t source = get(assumed.getMemref(), depth);
++      SmallVector<int64_t> strides;
++      int64_t offset;
++      if (failed(assumed.getMemref().getType().getStridesAndOffset(strides,
++                                                                   offset)) ||
++          offset != 0)
++        return source;
++      return std::max<uint64_t>(assumed.getAlignment(), source);
++    }
+     if (auto alloca = dyn_cast<memref::AllocaOp>(def))
+       return alloca.getAlignment().value_or(0);
+     if (auto load = dyn_cast<memref::LoadOp>(def))
+@@ -361,7 +371,8 @@ uint64_t accessAlignment(CongruenceAnalysis &congruences, BaseAlignment &bases,
+     return 0;
+   Type elt = type.getElementType();
+   uint64_t eltBits;
+-  if (auto vec = dyn_cast<VectorType>(elt))
++  if (auto vec = dyn_cast<VectorType>(elt);
++      vec && vec.getElementType().isIntOrFloat())
+     eltBits = vec.getNumElements() *
+               static_cast<uint64_t>(vec.getElementTypeBitWidth());
+   else if (elt.isIntOrFloat())
+@@ -388,9 +399,12 @@ struct AIEAlignVectorAccessesPass
+     OpBuilder builder(device.getContext());
+     auto align = [&](Operation *op, Value memref, ValueRange indices,
+                      std::optional<uint64_t> current, Type vectorType) {
++      // A vector of index has no width here.
++      auto vec = cast<VectorType>(vectorType);
++      if (!vec.getElementType().isIntOrFloat())
++        return;
+       uint64_t known = accessAlignment(congruences, bases, memref, indices);
+       // Nothing above the access's own size is of use to it.
+-      auto vec = cast<VectorType>(vectorType);
+       uint64_t size = vec.getNumElements() *
+                       static_cast<uint64_t>(vec.getElementTypeBitWidth()) / 8;
+       known = std::min(known, std::max<uint64_t>(llvm::PowerOf2Ceil(size), 1));
+diff --git a/test/Passes/aie-align-vector-accesses.mlir b/test/Passes/aie-align-vector-accesses.mlir
+index c839059aba91949f4968425c1ade3e8213768fff..d3946eeead6c55d0f6c2d6a85e04b16c86f1e01d 100644
+--- a/test/Passes/aie-align-vector-accesses.mlir
++++ b/test/Passes/aie-align-vector-accesses.mlir
+@@ -19,6 +19,8 @@ aie.device(npu2) {
+   %obj0 = aie.buffer(%t) {sym_name = "obj0"} : memref<256xi8>
+   %obj1 = aie.buffer(%t) {sym_name = "obj1"} : memref<256xi8>
+   %idx = aie.buffer(%t) {sym_name = "idx"} : memref<4xindex>
++  %indices = aie.buffer(%t) {sym_name = "indices"} : memref<64xindex>
++  %vindices = aie.buffer(%t) {sym_name = "vindices"} : memref<4xvector<16xindex>>
+   %obj2 = aie.buffer(%t) {address = 1040 : i32, sym_name = "obj2"} : memref<256xi8>
+   %flag = aie.buffer(%t) {sym_name = "flag"} : memref<1xi1>
+   %core = aie.core(%t) {
+@@ -153,6 +155,35 @@ aie.device(npu2) {
+       memref.store %p0, %t2[] : memref<memref<256xi8>>
+     }
+ 
++    // An assumption is about where the view starts, 1056 + 8 * 4 = 1088 here,
++    // not about the pointer that the view's offset counts from. At index 8 the
++    // address is 1120, a multiple of 32 only, which the buffer's own does say.
++    // CHECK: %[[SUB:.*]] = memref.assume_alignment %{{.*}}, 64 : memref<32xf32, strided<[1], offset: 8>>
++    // CHECK: vector.load %[[SUB]][%{{.*}}] alignment = 32 : memref<32xf32, strided<[1], offset: 8>>, vector<16xf32>
++    %c8 = arith.constant 8 : index
++    %sub = memref.subview %pinned[8] [32] [1] : memref<64xf32> to memref<32xf32, strided<[1], offset: 8>>
++    %asub = memref.assume_alignment %sub, 64 : memref<32xf32, strided<[1], offset: 8>>
++    %sv = vector.load %asub[%c8] : memref<32xf32, strided<[1], offset: 8>>, vector<16xf32>
++    // With offset 0 the two are the same. (An assumption is taken at its word.)
++    // CHECK: %[[WHOLE:.*]] = memref.assume_alignment %{{.*}}, 64 : memref<64xf32>
++    // CHECK: vector.load %[[WHOLE]][%{{.*}}] alignment = 64 : memref<64xf32>, vector<16xf32>
++    %whole = memref.assume_alignment %pinned, 64 : memref<64xf32>
++    %wv = vector.load %whole[%c16] : memref<64xf32>, vector<16xf32>
++
++    // A vector of index has no width to align to.
++    // CHECK: vector.load %{{.*}}[%{{.*}}] : memref<64xindex>, vector<16xindex>
++    // CHECK: vector.store %{{.*}}, %{{.*}}[%{{.*}}] : memref<64xindex>, vector<16xindex>
++    // CHECK: vector.load %{{.*}}[%{{.*}}] : memref<4xvector<16xindex>>, vector<16xindex>
++    %ix = vector.load %indices[%c0] : memref<64xindex>, vector<16xindex>
++    vector.store %ix, %indices[%c0] : memref<64xindex>, vector<16xindex>
++    %vx = vector.load %vindices[%c0] : memref<4xvector<16xindex>>, vector<16xindex>
++
++    // 2^64 + 16 doesn't fit in 64 bits, but its low bits say enough.
++    // CHECK: vector.load %{{.*}}[%{{.*}}] alignment = 64 : memref<64xf32>, vector<16xf32>
++    %wide = arith.constant 18446744073709551632 : i128
++    %wi = arith.index_cast %wide : i128 to index
++    %wiv = vector.load %flat[%wi] : memref<64xf32>, vector<16xf32>
++
+     // An object FIFO's slots, rotated: every object they hold is a buffer.
+     // CHECK: %[[S0:.*]] = memref.alloca() : memref<memref<256xi8>>
+     %s0 = memref.alloca() : memref<memref<256xi8>>
+diff --git a/test/dialect/AIE/bad_stack_alignment.mlir b/test/dialect/AIE/bad_stack_alignment.mlir
+index 67a0d12f6dcc79eda67312a9b10788dd24514f72..cf8fbf6273bfbb83ca12bafa98d462d6e89bfe09 100644
+--- a/test/dialect/AIE/bad_stack_alignment.mlir
++++ b/test/dialect/AIE/bad_stack_alignment.mlir
+@@ -42,3 +42,13 @@ module {
+     %c = aie.core(%t) { aie.end } { stack_address = 16 : i32 }
+   }
+ }
++
++// -----
++
++// CHECK: 'aie.core' op stack_address must be aligned to 128 bytes for this target's stack ABI
++module {
++  aie.device(npu3) {
++    %t = aie.tile(0, 2)
++    %c = aie.core(%t) { aie.end } { stack_address = 64 : i32 }
++  }
++}
+diff --git a/test/dialect/AIE/stack_alignment.mlir b/test/dialect/AIE/stack_alignment.mlir
+index 4871a8441f5cdf5a075752fffe3669f6f69f083c..0e4f41e2f59c908f70f6fd2c5c1615e6561870d8 100644
+--- a/test/dialect/AIE/stack_alignment.mlir
++++ b/test/dialect/AIE/stack_alignment.mlir
+@@ -30,3 +30,13 @@ module {
+     %c = aie.core(%t) { aie.end } { stack_address = 32 : i32 }
+   }
+ }
++
++// -----
++
++// CHECK: stack_address = 128 : i32
++module {
++  aie.device(npu3) {
++    %t = aie.tile(0, 2)
++    %c = aie.core(%t) { aie.end } { stack_address = 128 : i32 }
++  }
++}
+diff --git a/test/npu-xrt/aiecc_o3_vector_passes/run.lit b/test/npu-xrt/aiecc_o3_vector_passes/run.lit
+index 69908755e7d67e8d59d6fd4e3f8cbbb06ecda1b7..58cd6ba42e014139f0483288015276ef3e5d3456 100644
+--- a/test/npu-xrt/aiecc_o3_vector_passes/run.lit
++++ b/test/npu-xrt/aiecc_o3_vector_passes/run.lit
+@@ -27,8 +27,8 @@
+ // O2-IR-LABEL: aie.core
+ // O2-IR-NOT: memref.collapse_shape
+ // O2-IR-NOT: ptr.
+-// O2-IR: vector.load %{{.*}}[%{{.*}}, %{{.*}}] : memref<16x64xi16>, vector<64xi16>
+-// O2-IR: vector.store %{{.*}}, %{{.*}}[%{{.*}}, %{{.*}}] : memref<16x64xi32>, vector<64xi32>
++// O2-IR: vector.load %{{.*}}[%{{.*}}, %{{.*}}] alignment = 64 : memref<16x64xi16>, vector<64xi16>
++// O2-IR: vector.store %{{.*}}, %{{.*}}[%{{.*}}, %{{.*}}] alignment = 64 : memref<16x64xi32>, vector<64xi32>
+ // O2-IR-NOT: ptr.
+ 
+ // -O2: the v64xi16 load is loaded whole and shuffled into halves before the
+@@ -44,9 +44,9 @@
+ // advanced by its own row size in bytes (64 x i16 = 128, 64 x i32 = 256).
+ // O3-IR-DAG: ptr.to_ptr %{{.*}} : memref<1024xi16, #ptr.generic_space>
+ // O3-IR-DAG: ptr.to_ptr %{{.*}} : memref<1024xi32, #ptr.generic_space>
+-// O3-IR: vector.load %{{.*}}[%c0] : memref<1024xi16, #ptr.generic_space>, vector<64xi16>
++// O3-IR: vector.load %{{.*}}[%c0] alignment = 64 : memref<1024xi16, #ptr.generic_space>, vector<64xi16>
+ // O3-IR: ptr.ptr_add %{{.*}}, %c128 :
+-// O3-IR: vector.store %{{.*}}, %{{.*}}[%c0] : memref<1024xi32, #ptr.generic_space>, vector<64xi32>
++// O3-IR: vector.store %{{.*}}, %{{.*}}[%c0] alignment = 64 : memref<1024xi32, #ptr.generic_space>, vector<64xi32>
+ // O3-IR: ptr.ptr_add %{{.*}}, %c256 :
+ 
+ // -O3: aievec-split-load-ups-chains loads the two halves separately, and

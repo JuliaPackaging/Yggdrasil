@@ -1,0 +1,61 @@
+From ce3433bcd64f2316b5e03e390acceb972c901429 Mon Sep 17 00:00:00 2001
+From: Arseniy Obolenskiy <arseniy.obolenskiy@amd.com>
+Date: Wed, 28 Oct 2026 17:28:40 +0000
+Subject: [PATCH] [SPIR-V] Deduce nested types only from constant aggregate
+ operands (#236331)
+
+Operands of a load or insertvalue are not aggregate elements
+
+Using them as elements gave wrong pointer types and extra bitcasts
+---
+--- a/lib/Target/SPIRV/SPIRVEmitIntrinsics.cpp
++++ b/lib/Target/SPIRV/SPIRVEmitIntrinsics.cpp
+@@ -1131,7 +1131,8 @@
+ SPIRVEmitIntrinsics::deduceNestedTypeHelper(User *U, Type *OrigTy,
+                                             SmallPtrSetImpl<Value *> &Visited,
+                                             bool UnknownElemTypeI8) {
+-  if (!U)
++  // Only constant aggregate operands map to aggregate elements.
++  if (!isa_and_nonnull<ConstantAggregate>(U))
+     return OrigTy;
+ 
+   // maybe already known
+--- /dev/null
++++ b/test/CodeGen/SPIRV/extensions/SPV_INTEL_masked_gather_scatter/vector-of-pointers-load-store.ll
+@@ -0,0 +1,23 @@
++; Test that loading and storing a vector of pointers needs no pointer bitcast.
++
++; RUN: llc -O0 -mtriple=spirv64-unknown-unknown --spirv-ext=+SPV_INTEL_masked_gather_scatter %s -o - | FileCheck %s
++; RUN: %if spirv-tools %{ llc -O0 -mtriple=spirv64-unknown-unknown --spirv-ext=+SPV_INTEL_masked_gather_scatter %s -o - -filetype=obj | spirv-val %}
++
++; CHECK-DAG: %[[#Int8:]] = OpTypeInt 8 0
++; CHECK-DAG: %[[#GenPtr:]] = OpTypePointer Generic %[[#Int8]]
++; CHECK-DAG: %[[#Vec4GenPtr:]] = OpTypeVector %[[#GenPtr]] 4
++; CHECK-DAG: %[[#Vec4GenPtrPtr:]] = OpTypePointer CrossWorkgroup %[[#Vec4GenPtr]]
++
++define spir_kernel void @test_load_store_vec4(ptr addrspace(1) %src, ptr addrspace(1) %dst) {
++; CHECK-LABEL: Begin function test_load_store_vec4
++; CHECK: %[[#Src:]] = OpFunctionParameter %[[#Vec4GenPtrPtr]]
++; CHECK: %[[#Dst:]] = OpFunctionParameter %[[#Vec4GenPtrPtr]]
++; CHECK: %[[#V:]] = OpLoad %[[#Vec4GenPtr]] %[[#Src]]
++; CHECK-NOT: OpBitcast
++; CHECK: OpStore %[[#Dst]] %[[#V]]
++; CHECK: OpFunctionEnd
++entry:
++  %v = load <4 x ptr addrspace(4)>, ptr addrspace(1) %src, align 8
++  store <4 x ptr addrspace(4)> %v, ptr addrspace(1) %dst, align 8
++  ret void
++}
+--- a/test/CodeGen/SPIRV/transcoding/extract_insert_value.ll
++++ b/test/CodeGen/SPIRV/transcoding/extract_insert_value.ll
+@@ -52,9 +52,7 @@
+ ; CHECK-SPIRV:        %[[#elem:]] = OpCompositeExtract %[[#float_ty]] %[[#extracted_struct]] 0
+ ; CHECK-SPIRV:        %[[#add:]] = OpFAdd %[[#float_ty]] %[[#elem]] %[[#]]
+ ; CHECK-SPIRV:        %[[#inserted_struct:]] = OpCompositeInsert %[[#struct1_in_ty]] %[[#add]] %[[#extracted_struct]] 0
+-; CHECK-SPIRV:        %[[#bitcast1:]] = OpBitcast %[[#]] %[[#store1_ptr]]
+-; CHECK-SPIRV:        %[[#store1_dst:]] = OpBitcast %[[#struct1_in_ptr_ty]] %[[#bitcast1]]
+-; CHECK-SPIRV:        OpStore %[[#store1_dst]] %[[#inserted_struct]] Aligned 4
++; CHECK-SPIRV:        OpStore %[[#store1_ptr]] %[[#inserted_struct]] Aligned 4
+ ; CHECK-SPIRV-LABEL:  OpFunctionEnd
+ 
+ define spir_func void @struct_test(ptr addrspace(1) %object) {

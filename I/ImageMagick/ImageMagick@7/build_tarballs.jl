@@ -2,7 +2,7 @@
 # `julia build_tarballs.jl --help` to see a usage message.
 using BinaryBuilder
 name = "ImageMagick"
-upstream_version = v"7.1.2-38"
+upstream_version = v"7.1.2-39"
 version = VersionNumber(
     upstream_version.major,
     upstream_version.minor,
@@ -12,7 +12,7 @@ version = VersionNumber(
 # Collection of sources required to build imagemagick
 sources = [
     GitSource("https://github.com/ImageMagick/ImageMagick",
-              "66f4398441a0cdc08324962a98b0c472f7df0cee"; tag="$(upstream_version)"),
+              "78c281cbc555634425fc09879061b6529f5201c7"; tag="$(upstream_version)"),
     DirectorySource("./bundled"),
 ]
 

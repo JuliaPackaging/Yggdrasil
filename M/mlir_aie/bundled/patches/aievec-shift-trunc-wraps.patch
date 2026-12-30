@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Tue, 29 Dec 2026 01:20:20 +0000
+Subject: [PATCH] [AIEVec] Wrap `trunci` of a shift if saturating
+
+`trunci(shrsi(x, k))` without a clamp was lowered to one `aievec.srs`,
+which saturates if anything turns the core's saturation on, where
+`arith.trunci` wraps around.
+
+For a constant shift, clear the bits above the result together with
+those that the shift drops, and make the SRS unsigned: it then has
+nothing to saturate, at no extra instruction. Otherwise the shift of a
+512-bit vector or a scalar is an SRS of its own, and the `trunci` is
+lowered as a plain one, which wraps around.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: no PR yet. It needs #4279 and #4286, and follows them.
+
+ .../Transforms/VectorToAIEVecConversions.cpp       |  73 ++++++++++-----
+ .../VectorToAIEVec/test-shrsi-floor.mlir           |  27 +++---
+ .../VectorToAIEVec/test-srs-compound-patterns.mlir | 103 ++++++++++++++++-----
+ 3 files changed, 146 insertions(+), 57 deletions(-)
+
+diff --git a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+index 0fe58294e7e95d58ac65cd43a0e649696a0e4293..d943e75233f4f51abc8fd4a541e5c79ca692d142 100644
+--- a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
++++ b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+@@ -52,10 +52,10 @@ using namespace xilinx::aievec;
+ // Utility functions
+ //===----------------------------------------------------------------------===//
+ 
+-// A scalar i32 -> i8/i16 trunci's [clamp] chain as one SRS: the value
+-// before the clamp, the sign of the saturation (1 signed, 0 unsigned) and the
+-// clamp's ops, if any. nullopt if the clamp is not the destination type's
+-// full range.
++// A scalar i32 -> i8/i16 trunci's clamp chain as one SRS: the value before the
++// clamp, the sign of the saturation (1 signed, 0 unsigned) and the clamp's
++// ops. nullopt without a clamp to the destination type's full range: an SRS
++// would saturate where the trunci wraps around.
+ struct ScalarSRSChain {
+   Value source;
+   int32_t sign;
+@@ -74,7 +74,7 @@ matchScalarSRSChain(arith::TruncIOp truncOp) {
+   if (!srcIntType || srcIntType.getWidth() != 32)
+     return std::nullopt;
+ 
+-  // Walk backward through optional clamp chain
++  // Walk backward through the clamp chain
+   Value source = truncOp.getIn();
+   arith::MinSIOp minOp = nullptr;
+   arith::MaxSIOp maxOp = nullptr;
+@@ -92,7 +92,7 @@ matchScalarSRSChain(arith::TruncIOp truncOp) {
+     }
+   }
+   if (!minOp || !maxOp)
+-    return ScalarSRSChain{source, 1, nullptr, nullptr};
++    return std::nullopt;
+ 
+   // A clamp must be a valid saturation range
+   std::optional<int64_t> loVal = getConstantIntValue(maxOp.getRhs());
+@@ -110,10 +110,20 @@ matchScalarSRSChain(arith::TruncIOp truncOp) {
+   return std::nullopt;
+ }
+ 
++static std::optional<int64_t> getConstantSplatValue(Value val);
++
++// Whether a trunci of this vector shift, without a clamp between them, is
++// lowered together with it. That takes a constant shift. A shift known only at
++// run time is lowered on its own, except where no pattern does that.
++static bool isShiftOfUnclampedSRS(arith::ShRSIOp rsOp) {
++  return getConstantSplatValue(rsOp.getRhs()) ||
++         getVectorSizeInBits(cast<VectorType>(rsOp.getType())) != 512;
++}
++
+ // Check if a TruncIOp is part of a shrsi+[clamp]+trunc chain that can be
+ // lowered to a compound SRS pattern. Only returns true for chains that the
+ // ShiftClampTruncToSRSPattern rewrite will actually match:
+-// - shrsi → trunci (no clamp)
++// - shrsi → trunci (no clamp), of vectors
+ // - shrsi → maxsi → minsi → trunci (full clamp pair)
+ // - shrsi → minsi → maxsi → trunci (reversed clamp pair)
+ // Does NOT return true for a single min or max without a matching pair,
+@@ -127,8 +137,8 @@ static bool isSRSCompoundCandidate(arith::TruncIOp trunciOp) {
+   Value source = trunciOp.getIn();
+ 
+   // Case 1: direct shrsi → trunci
+-  if (source.getDefiningOp<arith::ShRSIOp>())
+-    return true;
++  if (auto rsOp = source.getDefiningOp<arith::ShRSIOp>())
++    return isShiftOfUnclampedSRS(rsOp);
+ 
+   // Case 2: minsi(maxsi(shrsi(...))) → trunci
+   if (auto minsiOp = source.getDefiningOp<arith::MinSIOp>()) {
+@@ -4971,9 +4981,11 @@ static std::optional<Value> getShiftValue(Value rhs, OpBuilder &rewriter,
+ // SRS rounds by the core's rounding mode. With the bits a right shift drops
+ // cleared it has nothing to round, so it gives the floor shrsi defines.
+ // Returns a null value if the mask cannot be built: an element wider than the
+-// i32 shift needs a constant shift.
++// i32 shift needs a constant shift. With `keptBits`, it also clears what is
++// above that many bits of the shifted value.
+ static Value clearShiftedOutBits(OpBuilder &rewriter, Location loc, Value vec,
+-                                 Value shift) {
++                                 Value shift,
++                                 std::optional<unsigned> keptBits = {}) {
+   auto vecType = cast<VectorType>(vec.getType());
+   Type elType = vecType.getElementType();
+   unsigned elWidth = elType.getIntOrFloatBitWidth();
+@@ -4987,8 +4999,8 @@ static Value clearShiftedOutBits(OpBuilder &rewriter, Location loc, Value vec,
+         !matchPattern(shift, m_ConstantInt(&shiftCst)))
+       return nullptr;
+     // A shift of the whole width or more is poison: any mask will do.
+-    APInt keep = APInt::getHighBitsSet(
+-        elWidth, elWidth - shiftCst.getLimitedValue(elWidth));
++    APInt keep = APInt::getLowBitsSet(elWidth, keptBits.value_or(elWidth))
++                     .shl(shiftCst.getLimitedValue(elWidth));
+     unsigned parts = elWidth / shiftWidth;
+     unsigned lanes = getVectorLaneSize(vecType);
+     SmallVector<APInt> keepParts;
+@@ -5002,10 +5014,11 @@ static Value clearShiftedOutBits(OpBuilder &rewriter, Location loc, Value vec,
+     Value cleared = arith::AndIOp::create(rewriter, loc, vecParts, keepCst);
+     return vector::BitCastOp::create(rewriter, loc, vecType, cleared);
+   }
++  APInt kept = APInt::getLowBitsSet(shiftWidth, keptBits.value_or(shiftWidth));
+   Value keep = arith::ShLIOp::create(
+       rewriter, loc,
+       arith::ConstantOp::create(rewriter, loc,
+-                                rewriter.getIntegerAttr(shift.getType(), -1)),
++                                rewriter.getIntegerAttr(shift.getType(), kept)),
+       shift);
+   if (keep.getType() != elType)
+     keep = arith::TruncIOp::create(rewriter, loc, elType, keep);
+@@ -5092,6 +5105,8 @@ struct ComputeSignedIntRightShiftOpPattern
+ // Pattern B (without clamp):
+ //   %shifted  = arith.shrsi %wide, %shift_splat
+ //   %result   = arith.trunci %shifted
++// This one wraps around, but the SRS saturates if the core's saturation is on.
++// So the bits above the result are cleared, and the SRS is an unsigned one.
+ //
+ // Both lower to: aievec.ups + aievec.srs
+ // A constant integer splat's value.
+@@ -5189,6 +5204,8 @@ static std::optional<ShiftClampTrunc> matchShiftClampTrunc(Value in,
+   Value rhs = m.shrsiOp.getRhs();
+   if (!getConstantSplatValue(rhs) && !rhs.getDefiningOp<aievec::BroadcastOp>())
+     return std::nullopt;
++  if (!m.minOp && !isShiftOfUnclampedSRS(m.shrsiOp))
++    return std::nullopt;
+   return m;
+ }
+ 
+@@ -5225,9 +5242,21 @@ struct ShiftClampTruncToSRSPattern : OpConversionPattern<arith::TruncIOp> {
+     if (!shiftVal)
+       return failure();
+ 
++    std::optional<unsigned> keptBits;
++    std::optional<int64_t> shift = getConstantSplatValue(shrsiOp.getRhs());
++    unsigned dstWidth = dstType.getElementTypeBitWidth();
++    // Without a clamp the trunci wraps around, so keep only the bits of the
++    // result. One that holds the input's sign bit fits a signed SRS as is.
++    if (!minOp && shift &&
++        *shift + dstWidth <
++            getElementTypeOrSelf(shrsiOp.getType()).getIntOrFloatBitWidth()) {
++      keptBits = dstWidth;
++      sign = 0;
++    }
++
+     // Get the wide input (pre-shift), without the bits the shift drops.
+-    Value wideInput =
+-        clearShiftedOutBits(rewriter, loc, shrsiOp.getLhs(), *shiftVal);
++    Value wideInput = clearShiftedOutBits(rewriter, loc, shrsiOp.getLhs(),
++                                          *shiftVal, keptBits);
+     if (!wideInput)
+       return failure();
+ 
+@@ -5310,12 +5339,11 @@ struct ShiftClampTruncToSRSPattern : OpConversionPattern<arith::TruncIOp> {
+   }
+ };
+ 
+-// Promote scalar shrsi + [clamp] + trunci chain to a vectorized SRS sequence.
++// Promote scalar [shrsi] + clamp + trunci chain to a vectorized SRS sequence.
+ // Anchored on scalar arith::TruncIOp. Fuses the entire chain into:
+ //   broadcast_scalar -> cast(isResAcc) -> srs(narrowed, shift, sign) ->
+ //   ext_elem
+-// This prevents scalar arith.trunci i32->i8 from reaching the AIE2 backend
+-// where it crashes (the backend only supports 32->16/20/32 truncations).
++// A trunci without a clamp is left to the backend, which wraps around.
+ struct LowerScalarShiftClampTruncToSRS : OpConversionPattern<arith::TruncIOp> {
+   using OpConversionPattern::OpConversionPattern;
+ 
+@@ -5402,8 +5430,7 @@ struct LowerScalarShiftClampTruncToSRS : OpConversionPattern<arith::TruncIOp> {
+     // SRS: accumulator → narrowed output with shift and sign
+     auto srsOp = aievec::SRSOp::create(rewriter, loc, srsOutType, accValue,
+                                        shiftVal, sign);
+-    if (minOp)
+-      srsOp.setSaturate(true);
++    srsOp.setSaturate(true);
+     if (shrsiOp)
+       srsOp.setExact(true);
+ 
+@@ -5422,9 +5449,9 @@ struct LowerScalarShiftClampTruncToSRS : OpConversionPattern<arith::TruncIOp> {
+ 
+     // Erase dead intermediate ops
+     SmallVector<Operation *, 3> opsToErase;
+-    if (minOp && minOp->use_empty())
++    if (minOp->use_empty())
+       opsToErase.push_back(minOp);
+-    if (maxOp && maxOp->use_empty())
++    if (maxOp->use_empty())
+       opsToErase.push_back(maxOp);
+     if (shrsiOp && shrsiOp->use_empty())
+       opsToErase.push_back(shrsiOp);
+diff --git a/test/Conversion/VectorToAIEVec/test-shrsi-floor.mlir b/test/Conversion/VectorToAIEVec/test-shrsi-floor.mlir
+index 69ae7d98148ac54fb159256aa238e9620b699b55..80735649fc7b6f1306d1f3d64b407345ad33da6b 100644
+--- a/test/Conversion/VectorToAIEVec/test-shrsi-floor.mlir
++++ b/test/Conversion/VectorToAIEVec/test-shrsi-floor.mlir
+@@ -91,15 +91,16 @@ func.func @splat_i8(%a: vector<64xi8>) -> vector<64xi8> {
+ 
+ // -----
+ 
+-// A shift and trunci become one SRS, which also needs the dropped bits cleared.
++// A shift and trunci become one SRS, which also needs the dropped bits cleared,
++// and those above the result, so that it doesn't saturate: 0x7fff8.
+ // CHECK-LABEL: func.func @shift_trunc_i32_i16
+ // CHECK-SAME: (%[[A:.*]]: vector<16xi32>)
+ // CHECK-DAG: %[[S:.*]] = arith.constant 3 : i32
+-// CHECK-DAG: %[[K:.*]] = arith.constant -8 : i32
++// CHECK-DAG: %[[K:.*]] = arith.constant 524280 : i32
+ // CHECK: %[[M:.*]] = aievec.broadcast_scalar %[[K]] : i32, vector<16xi32>
+ // CHECK: %[[C:.*]] = arith.andi %[[A]], %[[M]] : vector<16xi32>
+ // CHECK: %[[U:.*]] = aievec.cast %[[C]] {isResAcc = true}
+-// CHECK: aievec.srs %[[U]], %[[S]] {exact} : vector<16xi32>, i32, vector<16xi16>
++// CHECK: aievec.srs %[[U]], %[[S]] {exact, sign = 0 : i32} : vector<16xi32>, i32, vector<16xi16>
+ // CHECK-NOT: arith.shrsi
+ func.func @shift_trunc_i32_i16(%a: vector<16xi32>) -> vector<16xi16> {
+   %c = arith.constant dense<3> : vector<16xi32>
+@@ -133,18 +134,22 @@ func.func @shift_clamp_trunc_v32i32(%a: vector<32xi32>) -> vector<32xi16> {
+ 
+ // -----
+ 
+-// The scalar form clears the bits before broadcasting the value.
+-// CHECK-LABEL: func.func @scalar_shift_trunc
++// The scalar form with a clamp clears the bits before broadcasting the value.
++// CHECK-LABEL: func.func @scalar_shift_clamp_trunc
+ // CHECK-SAME: (%[[A:.*]]: i32)
+ // CHECK-DAG: %[[K:.*]] = arith.constant -16 : i32
+ // CHECK: %[[C:.*]] = arith.andi %[[A]], %[[K]] : i32
+ // CHECK: aievec.broadcast_scalar %[[C]] : i32, vector<16xi32>
+ // CHECK: aievec.srs
+-func.func @scalar_shift_trunc(%a: i32) -> i8 {
++func.func @scalar_shift_clamp_trunc(%a: i32) -> i8 {
+   %c = arith.constant 4 : i32
++  %lo = arith.constant -128 : i32
++  %hi = arith.constant 127 : i32
+   %0 = arith.shrsi %a, %c : i32
+-  %1 = arith.trunci %0 : i32 to i8
+-  return %1 : i8
++  %1 = arith.maxsi %0, %lo : i32
++  %2 = arith.minsi %1, %hi : i32
++  %3 = arith.trunci %2 : i32 to i8
++  return %3 : i8
+ }
+ 
+ // -----
+@@ -171,15 +176,15 @@ func.func @shift_trunc_i64_i32(%a: vector<16xi64>) -> vector<16xi32> {
+ 
+ // -----
+ 
+-// A shift below 32 keeps the high half of each i64 lane whole.
++// A shift below 32 also drops bits of the high half: only 3 to 34 are kept.
+ // CHECK-LABEL: func.func @shift_trunc_i64_i32_low
+ // CHECK-SAME: (%[[A:.*]]: vector<16xi64>)
+-// CHECK-DAG: %[[K:.*]] = arith.constant dense<[-8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1, -8, -1]> : vector<32xi32>
++// CHECK-DAG: %[[K:.*]] = arith.constant dense<[-8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7, -8, 7]> : vector<32xi32>
+ // CHECK: %[[B:.*]] = vector.bitcast %[[A]] : vector<16xi64> to vector<32xi32>
+ // CHECK: %[[M:.*]] = arith.andi %[[B]], %[[K]] : vector<32xi32>
+ // CHECK: %[[C:.*]] = vector.bitcast %[[M]] : vector<32xi32> to vector<16xi64>
+ // CHECK: %[[U:.*]] = aievec.cast %[[C]] {isResAcc = true}
+-// CHECK: aievec.srs %[[U]], %{{.*}} : vector<16xi64>, i32, vector<16xi32>
++// CHECK: aievec.srs %[[U]], %{{.*}} {exact, sign = 0 : i32} : vector<16xi64>, i32, vector<16xi32>
+ // CHECK-NOT: arith.shrsi
+ func.func @shift_trunc_i64_i32_low(%a: vector<16xi64>) -> vector<16xi32> {
+   %c = arith.constant dense<3> : vector<16xi64>
+diff --git a/test/Conversion/VectorToAIEVec/test-srs-compound-patterns.mlir b/test/Conversion/VectorToAIEVec/test-srs-compound-patterns.mlir
+index ac275202d624f06cc11818b3629d243b88b05b9a..e780196f4f3c2c6e4a018cc01cdae2c5d4482e1a 100644
+--- a/test/Conversion/VectorToAIEVec/test-srs-compound-patterns.mlir
++++ b/test/Conversion/VectorToAIEVec/test-srs-compound-patterns.mlir
+@@ -46,21 +46,29 @@ func.func @test_srs_clamp_unsigned(%arg0: vector<32xi32>) -> vector<32xi8> {
+ }
+ 
+ // Test 2: No clamp pattern (shrsi + trunci only)
+-// 16×i32 → 16×i16, sign defaults to 1 (not printed)
++// 16×i32 → 16×i16. The trunci wraps around, also in a core whose saturation is
++// on: only the 16 bits of the result are kept, bits 8 to 23, and an unsigned SRS
++// of those has nothing to saturate.
+ 
+ // CHECK-LABEL: func.func @test_srs_no_clamp(
+ // CHECK-NOT: arith.shrsi
+ // CHECK-NOT: arith.trunci
+-// CHECK: %[[SHIFT:.*]] = arith.constant 8 : i32
+-// CHECK: %[[CAST:.*]] = aievec.cast %{{.*}} {isResAcc = true} : vector<16xi32>, vector<16xi32>
+-// CHECK: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {exact} : vector<16xi32>, i32, vector<16xi16>
++// CHECK-DAG: %[[SHIFT:.*]] = arith.constant 8 : i32
++// CHECK-DAG: %[[MASK:.*]] = arith.constant 16776960 : i32
++// CHECK: %[[KEEP:.*]] = aievec.broadcast_scalar %[[MASK]] : i32, vector<16xi32>
++// CHECK: %[[AND:.*]] = arith.andi %{{.*}}, %[[KEEP]] : vector<16xi32>
++// CHECK: %[[CAST:.*]] = aievec.cast %[[AND]] {isResAcc = true} : vector<16xi32>, vector<16xi32>
++// CHECK: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {exact, sign = 0 : i32} : vector<16xi32>, i32, vector<16xi16>
+ // CHECK: return %[[SRS]]
+ // AIE2P-LABEL: func.func @test_srs_no_clamp(
+ // AIE2P-NOT: arith.shrsi
+ // AIE2P-NOT: arith.trunci
+-// AIE2P: %[[SHIFT:.*]] = arith.constant 8 : i32
+-// AIE2P: %[[CAST:.*]] = aievec.cast %{{.*}} {isResAcc = true} : vector<16xi32>, vector<16xi32>
+-// AIE2P: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {exact} : vector<16xi32>, i32, vector<16xi16>
++// AIE2P-DAG: %[[SHIFT:.*]] = arith.constant 8 : i32
++// AIE2P-DAG: %[[MASK:.*]] = arith.constant 16776960 : i32
++// AIE2P: %[[KEEP:.*]] = aievec.broadcast_scalar %[[MASK]] : i32, vector<16xi32>
++// AIE2P: %[[AND:.*]] = arith.andi %{{.*}}, %[[KEEP]] : vector<16xi32>
++// AIE2P: %[[CAST:.*]] = aievec.cast %[[AND]] {isResAcc = true} : vector<16xi32>, vector<16xi32>
++// AIE2P: %[[SRS:.*]] = aievec.srs %[[CAST]], %[[SHIFT]] {exact, sign = 0 : i32} : vector<16xi32>, i32, vector<16xi16>
+ // AIE2P: return %[[SRS]]
+ func.func @test_srs_no_clamp(%arg0: vector<16xi32>) -> vector<16xi16> {
+   %shift_splat = arith.constant dense<8> : vector<16xi32>
+@@ -69,6 +77,63 @@ func.func @test_srs_no_clamp(%arg0: vector<16xi32>) -> vector<16xi16> {
+   return %result : vector<16xi16>
+ }
+ 
++// Test 2b: a result that holds the input's sign bit is in range for a signed SRS.
++
++// CHECK-LABEL: func.func @test_srs_no_clamp_sign(
++// CHECK-DAG: %[[SHIFT:.*]] = arith.constant 20 : i32
++// CHECK-DAG: %[[MASK:.*]] = arith.constant -1048576 : i32
++// CHECK: aievec.broadcast_scalar %[[MASK]] : i32, vector<16xi32>
++// CHECK: aievec.srs %{{.*}}, %[[SHIFT]] {exact} : vector<16xi32>, i32, vector<16xi16>
++// AIE2P-LABEL: func.func @test_srs_no_clamp_sign(
++// AIE2P-DAG: %[[SHIFT:.*]] = arith.constant 20 : i32
++// AIE2P-DAG: %[[MASK:.*]] = arith.constant -1048576 : i32
++// AIE2P: aievec.broadcast_scalar %[[MASK]] : i32, vector<16xi32>
++// AIE2P: aievec.srs %{{.*}}, %[[SHIFT]] {exact} : vector<16xi32>, i32, vector<16xi16>
++func.func @test_srs_no_clamp_sign(%arg0: vector<16xi32>) -> vector<16xi16> {
++  %shift_splat = arith.constant dense<20> : vector<16xi32>
++  %shifted = arith.shrsi %arg0, %shift_splat : vector<16xi32>
++  %result = arith.trunci %shifted : vector<16xi32> to vector<16xi16>
++  return %result : vector<16xi16>
++}
++
++// Test 2c: i64 lanes, wider than the shift: the mask is one of i32 lanes.
++// Bits 40 to 55 are kept.
++
++// CHECK-LABEL: func.func @test_srs_no_clamp_i64(
++// CHECK: %[[MASK:.*]] = arith.constant dense<{{\[}}0, 16776960, 0, 16776960,
++// CHECK: arith.andi %{{.*}}, %[[MASK]] : vector<32xi32>
++// CHECK: aievec.srs %{{.*}} {exact, sign = 0 : i32} : vector<16xi64>, i32, vector<16xi16>
++// AIE2P-LABEL: func.func @test_srs_no_clamp_i64(
++// AIE2P: %[[MASK:.*]] = arith.constant dense<{{\[}}0, 16776960, 0, 16776960,
++// AIE2P: arith.andi %{{.*}}, %[[MASK]] : vector<32xi32>
++// AIE2P: aievec.srs %{{.*}} {exact, sign = 0 : i32} : vector<16xi64>, i32, vector<16xi16>
++func.func @test_srs_no_clamp_i64(%arg0: vector<16xi64>) -> vector<16xi16> {
++  %shift_splat = arith.constant dense<40> : vector<16xi64>
++  %shifted = arith.shrsi %arg0, %shift_splat : vector<16xi64>
++  %result = arith.trunci %shifted : vector<16xi64> to vector<16xi16>
++  return %result : vector<16xi16>
++}
++
++// Test 2d: which bits a shift known only at run time keeps is not known, so
++// the shift and the trunci are lowered one by one.
++
++// CHECK-LABEL: func.func @test_srs_no_clamp_runtime(
++// CHECK: aievec.srs %{{.*}} : vector<16xi64>, i32, vector<16xi32>
++// CHECK-NOT: arith.shrsi
++// CHECK-NOT: arith.trunci
++// CHECK: return
++// AIE2P-LABEL: func.func @test_srs_no_clamp_runtime(
++// AIE2P: aievec.srs %{{.*}} : vector<16xi64>, i32, vector<16xi32>
++// AIE2P-NOT: arith.shrsi
++// AIE2P-NOT: arith.trunci
++// AIE2P: return
++func.func @test_srs_no_clamp_runtime(%arg0: vector<16xi32>, %s: i32) -> vector<16xi16> {
++  %shift = vector.broadcast %s : i32 to vector<16xi32>
++  %shifted = arith.shrsi %arg0, %shift : vector<16xi32>
++  %result = arith.trunci %shifted : vector<16xi32> to vector<16xi16>
++  return %result : vector<16xi16>
++}
++
+ // Test 3: Signed clamp pattern (shrsi + maxsi(-128) + minsi(127) + trunci)
+ // 32×i32 → 32×i8 with signed saturation (sign=1, default, not printed)
+ 
+@@ -101,27 +166,19 @@ func.func @test_srs_clamp_signed(%arg0: vector<32xi32>) -> vector<32xi8> {
+   return %result : vector<32xi8>
+ }
+ 
+-// Test 4: Scalar compound shrsi + trunci (no clamp), i32→i8
+-// broadcast → concat(1024-bit) → cast → srs(vector<32xi8>) → concat(512-bit) → ext_elem
++// Test 4: Scalar shrsi + trunci without a clamp, i32→i8: the shift is an SRS to
++// i32, and the trunci stays, as it wraps around whatever the core's saturation.
+ 
+ // CHECK-LABEL: func.func @test_scalar_srs_no_clamp(
+ // CHECK-NOT: arith.shrsi
+-// CHECK-NOT: arith.trunci
+-// CHECK: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+-// CHECK: aievec.concat
+-// CHECK: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// CHECK: aievec.srs %{{[0-9]+}}, %{{[a-z0-9_]+}} {exact} : vector<32xi32>, i32, vector<32xi8>
+-// CHECK: aievec.concat
+-// CHECK: aievec.ext_elem
++// CHECK: aievec.srs %{{.*}} : vector<16xi64>, i32, vector<16xi32>
++// CHECK: %[[E:.*]] = aievec.ext_elem
++// CHECK: arith.trunci %[[E]] : i32 to i8
+ // AIE2P-LABEL: func.func @test_scalar_srs_no_clamp(
+ // AIE2P-NOT: arith.shrsi
+-// AIE2P-NOT: arith.trunci
+-// AIE2P: aievec.broadcast_scalar %{{.*}} : i32, vector<16xi32>
+-// AIE2P: aievec.concat
+-// AIE2P: aievec.cast %{{.*}} {isResAcc = true} : vector<32xi32>, vector<32xi32>
+-// AIE2P: aievec.srs %{{[0-9]+}}, %{{[a-z0-9_]+}} {exact} : vector<32xi32>, i32, vector<32xi8>
+-// AIE2P: aievec.concat
+-// AIE2P: aievec.ext_elem
++// AIE2P: aievec.srs %{{.*}} : vector<16xi64>, i32, vector<16xi32>
++// AIE2P: %[[E:.*]] = aievec.ext_elem
++// AIE2P: arith.trunci %[[E]] : i32 to i8
+ func.func @test_scalar_srs_no_clamp(%arg0: i32) -> i8 {
+   %shift = arith.constant 4 : i32
+   %shifted = arith.shrsi %arg0, %shift : i32

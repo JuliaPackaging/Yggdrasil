@@ -29,8 +29,9 @@ gcc_infrastructure_urls(file) = ["https://gcc.gnu.org/pub/gcc/infrastructure/$(f
 # C, C++ and Fortran are built together because `libgomp` contains the code of its `openacc`
 # Fortran module only when GCC is configured with Fortran.
 # The four target JLLs are identical for every host, so their artifacts are keyed by the
-# target platform alone.  One more build provides only `LibStdCxx_jll`, a MemorySanitizer
-# `libstdc++` for `x86_64-linux-gnu-sanitize+memory` (GCC 14 and later).
+# target platform alone.  Two more builds provide only `LibStdCxx_jll`, a MemorySanitizer
+# `libstdc++` for `x86_64-linux-gnu-sanitize+memory_retval` and
+# `x86_64-linux-gnu-sanitize+memory_retval_origins` (GCC 14 and later).
 # Each `GCC@<version>/build_tarballs.jl` builds one GCC version from these pieces.
 
 const gcc_script_base = raw"""
@@ -289,7 +290,7 @@ gcc_products = [
 # Linux, kernel headers), which is installed into `${target_prefix}/${target}` as GCC's
 # build sysroot.  The target libraries are built with the new compiler (`xgcc`).
 function gcc_build_spec_generator(host, platform)
-    if sanitize(platform.target) == "memory"
+    if uses_msan(platform.target)
         # The sanitized libstdc++ is built before any sanitized C++ runtime exists, so its
         # configure checks link against the plain libstdc++.
         return default_build_spec_generator(;
@@ -354,7 +355,7 @@ function gcc_build_spec_generator(host, platform)
 end
 
 function gcc_extract_spec_generator(build::BuildConfig, platform::AbstractPlatform)
-    if sanitize(platform.target) == "memory"
+    if uses_msan(platform.target)
         return libstdcxx_sanitized_extract_specs(build, platform)
     end
     gcc_crt_object_names = ["libgcc.a"]

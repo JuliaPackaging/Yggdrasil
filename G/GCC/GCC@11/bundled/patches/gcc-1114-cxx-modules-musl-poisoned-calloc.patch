@@ -1,0 +1,57 @@
+c++: Include <memory> before system.h poisons calloc
+
+The C++ modules sources include <memory> (from libcody's cody.hh), whose libstdc++ headers
+include <pthread.h> and so musl's <sched.h>, which declares `calloc`.  `INCLUDE_MEMORY` makes
+`system.h` include <memory> before it poisons `calloc`, as in GCC 12.
+
+diff --git a/gcc/cp/mapper-client.cc b/gcc/cp/mapper-client.cc
+index b9e0216..a99b206 100644
+--- a/gcc/cp/mapper-client.cc
++++ b/gcc/cp/mapper-client.cc
+@@ -27,6 +27,7 @@ along with GCC; see the file COPYING3.  If not see
+ #define INCLUDE_STRING
+ #define INCLUDE_VECTOR
+ #define INCLUDE_MAP
++#define INCLUDE_MEMORY
+ #include "system.h"
+ 
+ #include "line-map.h"
+diff --git a/gcc/cp/mapper-resolver.cc b/gcc/cp/mapper-resolver.cc
+index db443fb..cb1ff5b 100644
+--- a/gcc/cp/mapper-resolver.cc
++++ b/gcc/cp/mapper-resolver.cc
+@@ -25,6 +25,7 @@ along with GCC; see the file COPYING3.  If not see
+ #define INCLUDE_VECTOR
+ #define INCLUDE_ALGORITHM
+ #define INCLUDE_MAP
++#define INCLUDE_MEMORY
+ #include "system.h"
+ 
+ // We don't want or need to be aware of networking
+diff --git a/gcc/cp/module.cc b/gcc/cp/module.cc
+index 6cb926c..5da3954 100644
+--- a/gcc/cp/module.cc
++++ b/gcc/cp/module.cc
+@@ -204,6 +204,7 @@ Classes used:
+ #include "config.h"
+ #define INCLUDE_STRING
+ #define INCLUDE_VECTOR
++#define INCLUDE_MEMORY
+ #include "system.h"
+ #include "coretypes.h"
+ #include "cp-tree.h"
+diff --git a/gcc/system.h b/gcc/system.h
+index 28c7215..d27925e 100644
+--- a/gcc/system.h
++++ b/gcc/system.h
+@@ -734,6 +734,10 @@ extern int vsnprintf (char *, size_t, const char *, va_list);
+    Given that unique-ptr.h can use "free", we need to do this after "free"
+    is declared but before "abort" is overridden.  */
+ 
++#ifdef INCLUDE_MEMORY
++# include <memory>
++#endif
++
+ #ifdef INCLUDE_UNIQUE_PTR
+ # include "unique-ptr.h"
+ #endif

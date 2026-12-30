@@ -6,13 +6,13 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 
 name = "GR"
-version = v"0.73.30"
+version = v"0.73.31"
 
 # Collection of sources required to complete build
 sources = [
-    GitSource("https://github.com/sciapp/gr.git", "8c6afd643d337c1757de9df39221c6ce83800dd7"; tag="v$(version)"),
+    GitSource("https://github.com/sciapp/gr.git", "45c61a639e1d4df6ef1cc09f4faeff2033deb25b"; tag="v$(version)"),
     FileSource("https://github.com/sciapp/gr/releases/download/v$version/gr-$version.js",
-               "521260bec79213c66b47bede46356d15f129482fec20fa2473f7f699085e0448", "gr.js"),
+               "806805288bfe03d7b40a510a689478245b02138e8d8682cf5764ce12842b7b7f", "gr.js"),
     ArchiveSource("https://github.com/roblabla/MacOSX-SDKs/releases/download/macosx14.0/MacOSX14.0.sdk.tar.xz",
                   "4a31565fd2644d1aec23da3829977f83632a20985561a2038e198681e7e7bf49")
 ]

@@ -93,7 +93,8 @@ function plan(project, jll, head_meta)
     commit, built_from = m.captures
     built_from == project || return no_reuse("$(tag) was built from $(built_from)")
     if !git_ok("cat-file", "-e", "$(commit)^{commit}")
-        git_ok("fetch", "--quiet", "origin", commit) ||
+        fetch = Cmd(`git fetch --quiet origin $(commit)`; dir=YGGDRASIL_BASE)
+        success(pipeline(fetch; stderr)) ||
             return no_reuse("cannot fetch $(commit), which built $(tag)")
     end
     previous = Dict("version" => string(version), "tag" => tag, "commit" => commit)

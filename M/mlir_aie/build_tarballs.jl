@@ -94,6 +94,33 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-shift-trunc-srs-floor.patch
 # read from the aligned address below it; from an open upstream PR.
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aiecc-keep-align.patch
 
+# On AIE2P, a loop that loads a multiple of 8 bfp16 blocks in an iteration, from a
+# start that is not a multiple of 64 bytes, read wrong blocks; from an open upstream PR.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-bfp16-load-stream-fills.patch
+
+# Narrowing and widening again gave the wide value, and a vector trunci clamped where
+# the core saturates; from an open upstream PR and a merged one.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-keep-srs-before-ups.patch
+
+# An integer srs that shifts by 0 changed how its core rounds floats; merged
+# upstream after v1.5.0.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-srs-by-zero-rounding.patch
+
+# On AIE2P, products of 32 x i8, 32 x i16 and i32 vectors did not compile; from an
+# open upstream PR.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-aie2p-integer-multiplies.patch
+
+# Peano's opt cannot read the infinities and NaNs that aiecc wrote; merged upstream
+# after v1.5.0.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aiecc-special-float-literals.patch
+
+# A shift to the right changed how its core rounds floats; from an open upstream PR.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-exact-srs.patch
+
+# A trunci of a shift clamped where the core saturates; it follows the two PRs that it
+# needs, #4279 and the one of the patch before.
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aievec-shift-trunc-wraps.patch
+
 CMAKE_FLAGS=()
 CMAKE_FLAGS+=(-DCMAKE_INSTALL_PREFIX=${prefix})
 CMAKE_FLAGS+=(-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TARGET_TOOLCHAIN})

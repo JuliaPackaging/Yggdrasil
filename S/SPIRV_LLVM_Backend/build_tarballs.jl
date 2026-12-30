@@ -49,8 +49,8 @@ atomic_patch -p1 $WORKSPACE/srcdir/patches/nested_aggregate_insertvalue.patch
 # emitted for non-inlined SMatrix{1,1} returns.
 atomic_patch -p1 $WORKSPACE/srcdir/patches/aggregate_extractvalue_return.patch
 # Backport of https://github.com/llvm/llvm-project/pull/227599 ("[SPIR-V] Fix
-# pointee types of pointers extracted from or inserted into aggregates"; still
-# open upstream), for Julia's bits-union return values.
+# pointee types of pointers extracted from or inserted into aggregates"; merged
+# after the 23.x branch), for Julia's bits-union return values.
 atomic_patch -p1 $WORKSPACE/srcdir/patches/aggregate_member_pointee_types.patch
 # Backport of https://github.com/llvm/llvm-project/pull/209232 ("[SPIR-V]
 # Preserve signed i1 semantics in sitofp"; merged after the 23.x branch), so
@@ -132,6 +132,12 @@ atomic_patch -p1 $WORKSPACE/srcdir/patches/clamp_access_alignment.patch
 # as the post-loops IRCE splits off Julia's bounds-checked loops
 # (JuliaGPU/GPUArrays.jl#871).
 atomic_patch -p1 $WORKSPACE/srcdir/patches/merge_terminators.patch
+# Backport of https://github.com/llvm/llvm-project/pull/236331 ("[SPIR-V] Deduce
+# nested types only from constant aggregate operands"; merged after the 23.x
+# branch), without which a pointer to a stored struct of pointers got a pointee
+# type with a level of nesting per field, which spirv-val rejects from 256
+# fields. #227599 above makes every such struct trigger this.
+atomic_patch -p1 $WORKSPACE/srcdir/patches/nested_types_constant_aggregates.patch
 
 install_license LICENSE.TXT
 

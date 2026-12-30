@@ -5,10 +5,10 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "msvc.jl"))
 
 name = "oneAPI_Support"
-version = v"0.13.0"
+version = v"0.14.0"
 
 oneapi_jl = GitSource("https://github.com/JuliaGPU/oneAPI.jl",
-                      "b623e466b97091d4fd95fd32f0366cf371af9941")
+                      "7e50febe4d9dd35bd21ada0ff2af2fa012f9ec8b")
 
 # The oneAPI toolkit components, from Intel's conda channel. These are the packages that
 # `dpcpp_linux-64=2026.3 mkl-devel-dpcpp=2026.3.0` resolve to, without the compiler itself

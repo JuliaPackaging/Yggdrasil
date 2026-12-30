@@ -1,0 +1,797 @@
+From 3ff45ad7021a7c7de775b93847b26f10f74efca5 Mon Sep 17 00:00:00 2001
+From: Simeon David Schaub <simeon@schaub.rocks>
+Date: Wed, 23 Dec 2026 19:54:05 +0000
+Subject: [PATCH] [AIEVec] AIE2P: lower integer multiplies of 32 x i8, 32 x i16
+ and i32
+
+`convert-vector-to-aievec` turned `arith.muli` on `vector<32xi8>`,
+`vector<32xi16>` and `vector<16xi32>` into `aievec.mul_elem`, for which
+`convert-aievec-to-llvm` had no lowering on AIE2P, and failed itself on
+`vector<32xi32>`.
+
+Lower these `aievec.mul_elem` as `aie::mul` does: 32 lanes of i8 or i16 use
+half of the 64-lane multiply, and i32 is emulated with four multiplies of its
+i16 halves. Wider i32 multiplies are split into 16 lanes, except that 32 lanes
+sign-extended from i8 or i16 are multiplied as those. A multiply whose result
+is added is converted too, as AIE2P has no integer `aievec.mac_elem`.
+
+Shuffles take the low bits of the products, as `arith.muli` wraps around. An
+`aievec.srs` would clamp them in a core that saturates, which one other `srs`
+in it can ask for. This also covers `vector<64xi16>`, which clamped before.
+
+The conversion on AIE2P is now a pattern of its own. Unlike the AIE2 one, it
+does not look through `arith.extui`, since the multiply is signed.
+
+Backport of mlir-aie 46057a08f and e66f3a31e (#4275) to v1.5.0, where
+`padVectorWithPoison` and `extractLowerLanes` move up in the file, to
+before their first use now.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/mlir-aie/pull/4275 (open)
+
+ lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp  | 172 +++++++++++++----
+ .../Transforms/VectorToAIEVecConversions.cpp  | 178 ++++++++++++++----
+ .../AIEVecToLLVM/mul-elem-int-aie2p.mlir      | 100 ++++++++++
+ .../VectorToAIEVec/test-muli-aie2p.mlir       | 133 +++++++++++++
+ .../test-native-lanes-aie2p.mlir              |  11 +-
+ 5 files changed, 511 insertions(+), 83 deletions(-)
+ create mode 100644 test/Conversion/AIEVecToLLVM/mul-elem-int-aie2p.mlir
+ create mode 100644 test/Conversion/VectorToAIEVec/test-muli-aie2p.mlir
+
+diff --git a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+index d7f872fcd..671c192dd 100644
+--- a/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
++++ b/lib/Conversion/AIEVecToLLVM/AIEVecToLLVM.cpp
+@@ -450,6 +450,29 @@ public:
+   }
+ };
+ 
++// Helper to pad a vector from N lanes to dstLanes using vector.shuffle
++// with poison (-1) for the upper portion.
++static Value padVectorWithPoison(ConversionPatternRewriter &rewriter,
++                                 Location loc, Value vec, int srcLanes,
++                                 int dstLanes) {
++  SmallVector<int64_t> padMask;
++  for (int i = 0; i < srcLanes; ++i)
++    padMask.push_back(i);
++  for (int i = srcLanes; i < dstLanes; ++i)
++    padMask.push_back(-1);
++  return vector::ShuffleOp::create(rewriter, loc, vec, vec, padMask);
++}
++
++// Helper to extract the first N lanes from a wider vector using
++// vector.shuffle.
++static Value extractLowerLanes(ConversionPatternRewriter &rewriter,
++                               Location loc, Value vec, int lanes) {
++  SmallVector<int64_t> extractMask;
++  for (int i = 0; i < lanes; ++i)
++    extractMask.push_back(i);
++  return vector::ShuffleOp::create(rewriter, loc, vec, vec, extractMask);
++}
++
+ // AIE2p version of AddElemOp and SubElemOp conversion for f32.
+ //
+ // AIE2p adds and subtracts f32 only on the 2048-bit accumulator, which holds
+@@ -1358,7 +1381,10 @@ public:
+       BF16_BF16_FP32_64x1x2x1, // 64-lane bf16 -> 64-lane f32
+       FP32_FP32_FP32_16x1x1x1, // 16-lane f32 -> 16-lane f32, emulated
+       FP32_FP32_FP32_32x1x2x1, // 32-lane f32 -> 32-lane f32, emulated
++      I8_I8_I32_32x1x1x1,      // 32-lane i8 -> 32-lane acc32
++      I16_I16_I32_32x1x1x1,    // 32-lane i16 -> 32-lane acc32
+       I16_I16_I32_64x1x1x1,    // 64-lane i16 -> 64-lane acc32
++      I32_I32_I64_16x1x1x1,    // 16-lane i32 -> 16-lane acc64, emulated
+       UNSUPPORTED
+     };
+     Kind kind;
+@@ -1372,17 +1398,28 @@ public:
+     unsigned lhsBitWidth = lhsScaTy.getIntOrFloatBitWidth();
+     int lhsLanes = getVectorLaneSize(lhsVecTy);
+ 
+-    // Integer types: 64 lanes of signed i16 into acc32, the multiply of
+-    // aie::mul on int16 vectors (I1024.I1024.ACC2048 with the accumulator
+-    // zeroed)
++    // Signed integers, on the multiplies of aie::mul: 64 lanes of i8 or i16
++    // into acc32 (I512.I512.ACC2048 and I1024.I1024.ACC2048 with the
++    // accumulator zeroed), of which 32 lanes use the lower half. i32 is
++    // emulated, with configurations of its own.
+     if (llvm::isa<IntegerType>(lhsScaTy)) {
+-      if (lhsBitWidth == 16 && lhsLanes == 64)
+-        return {DecodedMulElemOp::Kind::I16_I16_I32_64x1x1x1,
++      if (lhsBitWidth == 8 && lhsLanes == 32)
++        return {DecodedMulElemOp::Kind::I8_I8_I32_32x1x1x1,
++                aiev2_vmac_compute_control(
++                    /*sgn_x=*/1, /*sgn_y=*/1, /*amode=*/0, /*bmode=*/1,
++                    /*variant=*/1, /*zero_acc=*/1, /*shift16=*/0,
++                    /*sub_mul=*/0, /*sub_acc1=*/0, /*sub_acc2=*/0,
++                    /*sub_mask=*/0)};
++      if (lhsBitWidth == 16 && (lhsLanes == 32 || lhsLanes == 64))
++        return {lhsLanes == 32 ? DecodedMulElemOp::Kind::I16_I16_I32_32x1x1x1
++                               : DecodedMulElemOp::Kind::I16_I16_I32_64x1x1x1,
+                 aiev2_vmac_compute_control(
+                     /*sgn_x=*/1, /*sgn_y=*/1, /*amode=*/0, /*bmode=*/3,
+                     /*variant=*/1, /*zero_acc=*/1, /*shift16=*/0,
+                     /*sub_mul=*/0, /*sub_acc1=*/0, /*sub_acc2=*/0,
+                     /*sub_mask=*/0)};
++      if (lhsBitWidth == 32 && lhsLanes == 16)
++        return {DecodedMulElemOp::Kind::I32_I32_I64_16x1x1x1, -1};
+       return {DecodedMulElemOp::Kind::UNSUPPORTED, -1};
+     } // Float types
+     if (lhsBitWidth == 16) {
+@@ -1486,6 +1523,52 @@ public:
+     return acc;
+   }
+ 
++  // A 16-lane i32 multiply into acc64 from i16 multiplies, as aie::mul on int32
++  // vectors does it: each operand split into its upper, signed, and lower,
++  // unsigned, i16 halves,
++  //   x y = (((xh yh << 16) + xh yl + xl yh) << 16) + xl yl,
++  // where each `<< 16` is one of the accumulator in the multiply-accumulate
++  // that adds the next product. The multiplier takes 32 lanes; the upper 16 are
++  // unused.
++  static Value emulateI32Mul(ConversionPatternRewriter &rewriter, Location loc,
++                             Value x, Value y) {
++    Type i32Ty = rewriter.getI32Type();
++    auto v16i32Ty = VectorType::get({16}, i32Ty);
++    auto v32i16Ty = VectorType::get({32}, rewriter.getI16Type());
++    auto v32i64Ty = VectorType::get({32}, rewriter.getI64Type());
++    auto half = [&](Value v, bool upper) -> Value {
++      // T16_32x2_lo takes the even i16 lanes, T16_32x2_hi the odd ones
++      auto mode = LLVM::ConstantOp::create(
++          rewriter, loc, i32Ty, rewriter.getI32IntegerAttr(upper ? 3 : 2));
++      return xllvm::VectorShuffleAIE2pIntrOp::create(rewriter, loc, v16i32Ty, v,
++                                                     v, mode);
++    };
++    auto mac = [&](Value l, bool lSigned, Value r, bool rSigned, Value acc,
++                   bool zeroAcc, bool shift16) -> Value {
++      auto conf = LLVM::ConstantOp::create(
++          rewriter, loc, i32Ty,
++          rewriter.getI32IntegerAttr(aiev2_vmac_compute_control(
++              /*sgn_x=*/lSigned, /*sgn_y=*/rSigned, /*amode=*/1, /*bmode=*/3,
++              /*variant=*/2, /*zero_acc=*/zeroAcc, /*shift16=*/shift16,
++              /*sub_mul=*/0, /*sub_acc1=*/0, /*sub_acc2=*/0, /*sub_mask=*/0)));
++      return xllvm::MacConfI512ACC2048AIE2pIntrOp::create(
++          rewriter, loc, v32i64Ty, l,
++          forceCastValueToType(rewriter, loc, r, v32i16Ty), acc, conf);
++    };
++    x = forceCastValueToType(rewriter, loc, x, v16i32Ty);
++    y = forceCastValueToType(rewriter, loc, y, v16i32Ty);
++    Value xl = half(x, false), xh = half(x, true);
++    Value yl = half(y, false), yh = half(y, true);
++    Value acc = LLVM::ConstantOp::create(
++        rewriter, loc, v32i64Ty,
++        DenseElementsAttr::get(v32i64Ty, rewriter.getI64IntegerAttr(0)));
++    acc = mac(xh, true, yh, true, acc, /*zeroAcc=*/true, /*shift16=*/false);
++    acc = mac(xh, true, yl, false, acc, /*zeroAcc=*/false, /*shift16=*/true);
++    acc = mac(xl, false, yh, true, acc, /*zeroAcc=*/false, /*shift16=*/false);
++    acc = mac(xl, false, yl, false, acc, /*zeroAcc=*/false, /*shift16=*/true);
++    return extractLowerLanes(rewriter, loc, acc, 16);
++  }
++
+   LogicalResult
+   matchAndRewrite(aievec::MulElemOp op, OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const override {
+@@ -1498,6 +1581,14 @@ public:
+       return failure();
+     }
+ 
++    if (decodedMulElemOp.kind == DecodedMulElemOp::Kind::I32_I32_I64_16x1x1x1) {
++      Value product =
++          emulateI32Mul(rewriter, loc, adaptor.getLhs(), adaptor.getRhs());
++      rewriter.replaceOp(op, forceCastValueToType(rewriter, loc, product,
++                                                  op.getResult().getType()));
++      return success();
++    }
++
+     // Create constant for config
+     auto confCst = LLVM::ConstantOp::create(
+         rewriter, loc, rewriter.getI32Type(),
+@@ -1546,20 +1637,48 @@ public:
+                VectorType::get({32}, rewriter.getBF16Type()),
+                rewriter.getI32Type()}));
+     } else if (decodedMulElemOp.kind ==
+-               DecodedMulElemOp::Kind::I16_I16_I32_64x1x1x1) {
+-      // <64 x i16> x <64 x i16> -> 64 lanes of acc32 (as <32 x i64>)
++                   DecodedMulElemOp::Kind::I8_I8_I32_32x1x1x1 ||
++               decodedMulElemOp.kind ==
++                   DecodedMulElemOp::Kind::I16_I16_I32_32x1x1x1 ||
++               decodedMulElemOp.kind ==
++                   DecodedMulElemOp::Kind::I16_I16_I32_64x1x1x1) {
++      // 64 lanes of i8 or i16 -> 64 lanes of acc32 (as <32 x i64>); 32 lanes
++      // are padded, and the lower half of the result kept
++      Value lhs = adaptor.getLhs();
++      Value rhs = adaptor.getRhs();
++      bool i8 =
++          decodedMulElemOp.kind == DecodedMulElemOp::Kind::I8_I8_I32_32x1x1x1;
++      bool pad =
++          decodedMulElemOp.kind != DecodedMulElemOp::Kind::I16_I16_I32_64x1x1x1;
++      if (pad) {
++        auto flatTy = getFlattenedVectorType(cast<VectorType>(lhs.getType()));
++        lhs = forceCastValueToType(rewriter, loc, lhs, flatTy);
++        rhs = forceCastValueToType(rewriter, loc, rhs, flatTy);
++        lhs = padVectorWithPoison(rewriter, loc, lhs, 32, 64);
++        rhs = padVectorWithPoison(rewriter, loc, rhs, 32, 64);
++      }
+       auto v32i64Ty = VectorType::get({32}, rewriter.getI64Type());
+       Value zeroAcc = LLVM::ConstantOp::create(
+           rewriter, loc, v32i64Ty,
+           DenseElementsAttr::get(v32i64Ty, rewriter.getI64IntegerAttr(0)));
+-      mulElemOp = xllvm::MacConfI1024ACC2048AIE2pIntrOp::create(
+-          rewriter, loc, v32i64Ty,
+-          forceCastOperandsToSignature(
+-              rewriter, loc,
+-              {adaptor.getLhs(), adaptor.getRhs(), zeroAcc, confCst},
+-              {VectorType::get({32}, rewriter.getI32Type()),
+-               VectorType::get({64}, rewriter.getI16Type()), v32i64Ty,
+-               rewriter.getI32Type()}));
++      if (i8)
++        mulElemOp = xllvm::MacConfI512ACC2048AIE2pIntrOp::create(
++            rewriter, loc, v32i64Ty,
++            forceCastOperandsToSignature(
++                rewriter, loc, {lhs, rhs, zeroAcc, confCst},
++                {VectorType::get({16}, rewriter.getI32Type()),
++                 VectorType::get({32}, rewriter.getI16Type()), v32i64Ty,
++                 rewriter.getI32Type()}));
++      else
++        mulElemOp = xllvm::MacConfI1024ACC2048AIE2pIntrOp::create(
++            rewriter, loc, v32i64Ty,
++            forceCastOperandsToSignature(
++                rewriter, loc, {lhs, rhs, zeroAcc, confCst},
++                {VectorType::get({32}, rewriter.getI32Type()),
++                 VectorType::get({64}, rewriter.getI16Type()), v32i64Ty,
++                 rewriter.getI32Type()}));
++      if (pad)
++        mulElemOp = extractLowerLanes(rewriter, loc, mulElemOp, 16);
+     } else if (decodedMulElemOp.kind ==
+                    DecodedMulElemOp::Kind::FP32_FP32_FP32_16x1x1x1 ||
+                decodedMulElemOp.kind ==
+@@ -3175,29 +3294,6 @@ public:
+   }
+ };
+ 
+-// Helper to pad a vector from N lanes to dstLanes using vector.shuffle
+-// with poison (-1) for the upper portion.
+-static Value padVectorWithPoison(ConversionPatternRewriter &rewriter,
+-                                 Location loc, Value vec, int srcLanes,
+-                                 int dstLanes) {
+-  SmallVector<int64_t> padMask;
+-  for (int i = 0; i < srcLanes; ++i)
+-    padMask.push_back(i);
+-  for (int i = srcLanes; i < dstLanes; ++i)
+-    padMask.push_back(-1);
+-  return vector::ShuffleOp::create(rewriter, loc, vec, vec, padMask);
+-}
+-
+-// Helper to extract the first N lanes from a wider vector using
+-// vector.shuffle.
+-static Value extractLowerLanes(ConversionPatternRewriter &rewriter,
+-                               Location loc, Value vec, int lanes) {
+-  SmallVector<int64_t> extractMask;
+-  for (int i = 0; i < lanes; ++i)
+-    extractMask.push_back(i);
+-  return vector::ShuffleOp::create(rewriter, loc, vec, vec, extractMask);
+-}
+-
+ class MaxOpConversion : public mlir::ConvertOpToLLVMPattern<aievec::MaxOp> {
+ public:
+   using ConvertOpToLLVMPattern<aievec::MaxOp>::ConvertOpToLLVMPattern;
+diff --git a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+index 7b206f931..fed816d1c 100644
+--- a/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
++++ b/lib/Dialect/AIEVec/Transforms/VectorToAIEVecConversions.cpp
+@@ -1738,22 +1738,14 @@ struct ConvertMulFToAIEVecMulElemOpPattern
+ };
+ 
+ // This pattern replaces `arith.muli` on vectors with
+-// `aievec.mul_elem`. This pattern works for AIE2. With `aie2p`, it also takes
+-// a 64-lane i16 multiply, as aie::mul on int16 vectors does it on AIE2P: the
+-// 64 products into acc32 (one I1024.I1024.ACC2048 multiply), then srs back to
+-// i16 (LLVM does not legalize a <64 x i16> multiply or shift). The result is
+-// the low 16 bits of each product, as arith.muli wants, for products that fit
+-// in i16; srs saturates others.
++// `aievec.mul_elem`. This pattern works for AIE2.
+ struct ConvertMulIToAIEVecMulElemOpPattern
+     : OpConversionPattern<arith::MulIOp> {
+   using OpConversionPattern::OpConversionPattern;
+ 
+   explicit ConvertMulIToAIEVecMulElemOpPattern(MLIRContext *context,
+-                                               unsigned shiftParam = 0,
+-                                               bool aie2p = false,
+-                                               PatternBenefit benefit = 1)
+-      : OpConversionPattern(context, benefit), shiftParam(shiftParam),
+-        aie2p(aie2p) {}
++                                               unsigned shiftParam = 0)
++      : OpConversionPattern(context), shiftParam(shiftParam) {}
+ 
+   LogicalResult
+   matchAndRewrite(arith::MulIOp mulOp, OpAdaptor adaptor,
+@@ -1766,21 +1758,14 @@ struct ConvertMulIToAIEVecMulElemOpPattern
+     unsigned resultElWidth =
+         resultType.getElementType().getIntOrFloatBitWidth();
+     unsigned laneSize = getVectorLaneSize(resultType);
+-    bool i16x64 =
+-        aie2p && laneSize == 64 && resultType.getElementType().isInteger(16) &&
+-        getElementTypeOrSelf(adaptor.getLhs().getType()).isInteger(16) &&
+-        getElementTypeOrSelf(adaptor.getRhs().getType()).isInteger(16);
+ 
+-    // FIXME: Verify it is not a part of MAC (AIE2P has no 64-lane i16 MAC to
+-    // fuse into: such a multiply is lowered whatever its users)
++    // FIXME: Verify it is not a part of MAC
+     auto isAddOp = [&](Operation *op) { return isa<arith::AddIOp>(op); };
+-    if (!i16x64 && mulOp->hasOneUse() &&
+-        llvm::any_of(mulOp->getUsers(), isAddOp))
++    if (mulOp->hasOneUse() && llvm::any_of(mulOp->getUsers(), isAddOp))
+       return failure();
+ 
+     // Verify the vector type is supported by AIE2
+-    if (!i16x64 &&
+-        (laneSize != 32 || (resultElWidth != 16 && resultElWidth != 8)) &&
++    if ((laneSize != 32 || (resultElWidth != 16 && resultElWidth != 8)) &&
+         ((laneSize != 16 && laneSize != 32) || resultElWidth != 32))
+       return failure();
+ 
+@@ -1788,12 +1773,8 @@ struct ConvertMulIToAIEVecMulElemOpPattern
+     auto lval = adaptor.getLhs();
+     auto rval = adaptor.getRhs();
+ 
+-    // (the 64-lane i16 multiply takes its i16 operands as they are, widened
+-    // or not: there is no 64-lane i8 one)
+-    if (!i16x64) {
+-      lval = getSourceOfWideningOp(lval).value_or(lval);
+-      rval = getSourceOfWideningOp(rval).value_or(rval);
+-    }
++    lval = getSourceOfWideningOp(lval).value_or(lval);
++    rval = getSourceOfWideningOp(rval).value_or(rval);
+ 
+     auto lSrcType = cast<VectorType>(lval.getType());
+     auto rSrcType = cast<VectorType>(rval.getType());
+@@ -1816,7 +1797,7 @@ struct ConvertMulIToAIEVecMulElemOpPattern
+       numLanes = 16;
+     } else if (isa<IntegerType>(srcElemType) &&
+                (bitWidth == 8 || bitWidth == 16)) {
+-      numLanes = i16x64 ? 64 : 32;
++      numLanes = 32;
+     } else if (isa<IntegerType>(srcElemType) && (bitWidth == 32)) {
+       numLanes = 16;
+     } else {
+@@ -1866,7 +1847,121 @@ struct ConvertMulIToAIEVecMulElemOpPattern
+   }
+ 
+   unsigned shiftParam;
+-  bool aie2p;
++};
++
++// The operands of the `aievec.mul_elem` that computes `op` on AIE2P, or none if
++// AIE2P has no such multiply. They are the operands of `op`, or the i8 or i16
++// vectors that both of those are sign-extended from.
++static std::optional<std::pair<Value, Value>>
++getAIE2PMulElemOperands(arith::MulIOp op) {
++  auto type = dyn_cast<VectorType>(op.getType());
++  if (!type || type.isScalable() || type.getRank() != 1)
++    return std::nullopt;
++  int64_t lanes = type.getNumElements();
++  Type elemType = type.getElementType();
++  Value lhs = op.getLhs();
++  Value rhs = op.getRhs();
++  if ((lanes == 64 && elemType.isInteger(16)) ||
++      (lanes == 16 && elemType.isInteger(32)) ||
++      (lanes == 32 && elemType.isInteger(8)))
++    return std::make_pair(lhs, rhs);
++  if (lanes != 32 || !(elemType.isInteger(16) || elemType.isInteger(32)))
++    return std::nullopt;
++
++  // The multiply is signed: a zero-extended operand is taken as it is.
++  auto narrow = [](Value v) {
++    auto extOp = skipShapeCastRoundTrip(v).getDefiningOp<arith::ExtSIOp>();
++    return extOp ? extOp.getIn() : v;
++  };
++  Value lhsSrc = narrow(lhs);
++  Value rhsSrc = narrow(rhs);
++  auto srcType = dyn_cast<VectorType>(lhsSrc.getType());
++  if (srcType && srcType.getRank() == 1 && srcType == rhsSrc.getType() &&
++      (srcType.getElementType().isInteger(8) ||
++       srcType.getElementType().isInteger(16)))
++    return std::make_pair(lhsSrc, rhsSrc);
++  if (elemType.isInteger(16))
++    return std::make_pair(lhs, rhs);
++  return std::nullopt;
++}
++
++// The low bits of the integer lanes of `acc`, an accumulator on AIE2P, as a
++// `type`. Shuffles take them, and not an srs: a core has one saturation mode,
++// and an srs clamps where an op in the core needs that mode on.
++static Value takeLowBitsAIE2P(OpBuilder &b, Location loc, Value acc,
++                              VectorType type) {
++  auto accType = cast<VectorType>(acc.getType());
++  unsigned bits = accType.getElementTypeBitWidth();
++  unsigned resultBits = type.getElementTypeBitWidth();
++  auto registerType = [&](unsigned elemBits) {
++    return VectorType::get({512 / elemBits}, b.getIntegerType(elemBits));
++  };
++  Value v = aievec::CastOp::create(b, loc, accType, acc, /*isResAcc=*/false);
++  SmallVector<Value> parts;
++  for (unsigned i = 0, n = getVectorSizeInBits(accType) / 512; i < n; ++i)
++    parts.push_back(aievec::ExtOp::create(b, loc, registerType(bits), v, i));
++  // Each step takes the lower halves of the lanes of two registers.
++  for (; bits > resultBits; bits /= 2) {
++    auto mode = bits == 64   ? aievec::ShuffleMode::T32_16X2_LO
++                : bits == 32 ? aievec::ShuffleMode::T16_32X2_LO
++                             : aievec::ShuffleMode::T8_64X2_LO;
++    auto halfType = registerType(bits / 2);
++    SmallVector<Value> halves;
++    for (unsigned i = 0; i < parts.size(); i += 2) {
++      Value lhs = vector::BitCastOp::create(b, loc, halfType, parts[i]);
++      Value rhs =
++          i + 1 < parts.size()
++              ? vector::BitCastOp::create(b, loc, halfType, parts[i + 1])
++                    .getResult()
++              : lhs;
++      halves.push_back(
++          aievec::ShuffleOp::create(b, loc, halfType, lhs, rhs, mode));
++    }
++    parts = std::move(halves);
++  }
++  if (parts.size() > 1)
++    return aievec::ConcatOp::create(b, loc, type, parts);
++  if (parts[0].getType() == type)
++    return parts[0];
++  return aievec::ExtOp::create(b, loc, type, parts[0], 0);
++}
++
++// This pattern replaces `arith.muli` on vectors with `aievec.mul_elem` on
++// AIE2P, as aie::mul does it: the products go to an accumulator. If its lanes
++// are wider than those of the result, their low bits are taken, as arith.muli
++// wants. A multiply whose result is added is converted as well: AIE2P has no
++// lowering for an integer aievec.mac_elem.
++struct ConvertMulIToAIEVecMulElemOpAIE2PPattern
++    : OpConversionPattern<arith::MulIOp> {
++  using OpConversionPattern::OpConversionPattern;
++
++  LogicalResult
++  matchAndRewrite(arith::MulIOp mulOp, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override {
++    auto operands = getAIE2PMulElemOperands(mulOp);
++    if (!operands)
++      return failure();
++    auto [lhs, rhs] = *operands;
++    if (lhs == mulOp.getLhs())
++      lhs = adaptor.getLhs();
++    if (rhs == mulOp.getRhs())
++      rhs = adaptor.getRhs();
++
++    Location loc = mulOp.getLoc();
++    auto resultType = cast<VectorType>(mulOp.getType());
++    VectorType accType =
++        getVectorOpDestType(cast<VectorType>(lhs.getType()), /*AIE2=*/true);
++    auto mulElemOp =
++        aievec::MulElemOp::create(rewriter, loc, accType, lhs, rhs);
++    if (accType == resultType) {
++      rewriter.replaceOpWithNewOp<aievec::CastOp>(
++          mulOp, resultType, mulElemOp.getResult(), /*isResAcc=*/false);
++      return success();
++    }
++    rewriter.replaceOp(mulOp,
++                       takeLowBitsAIE2P(rewriter, loc, mulElemOp, resultType));
++    return success();
++  }
+ };
+ 
+ // This pattern folds an extract + broadcast feeding into an
+@@ -7534,6 +7629,13 @@ static SmallVector<int64_t, 5> getAIE2PNativeLanes(Operation *op) {
+       lanes.push_back(n);
+     return lanes;
+   }
++  // An i32 multiply takes 16 lanes, or 32 of operands widened from i8 or i16.
++  if (auto mulOp = dyn_cast<arith::MulIOp>(op)) {
++    if (elemType.isInteger(32) && type.getNumElements() > 16 &&
++        !getAIE2PMulElemOperands(mulOp))
++      return {16};
++    return {};
++  }
+   // The tanh and exp2 intrinsics take 16 lanes of accfloat, which f32 maps
+   // onto as well as bf16; 32 lanes are taken as two halves. erf is computed
+   // with tanh.
+@@ -7789,9 +7891,9 @@ static void populateAIEVecV2PConversionPatterns(
+                ConvertFMAToAIEVecFMAElemOpAIE2PPattern<math::FmaOp>,
+                ConvertMulFToAIEVecMulElemOpAIE2PPattern>(patterns.getContext(),
+                                                          /*benefit=*/2);
+-  // (before the common one, which does not take AIE2P's 64-lane i16 multiply)
+-  patterns.add<ConvertMulIToAIEVecMulElemOpPattern>(
+-      patterns.getContext(), /*shiftParam=*/0, /*aie2p=*/true, /*benefit=*/3);
++  // (before the common one, which takes other operands)
++  patterns.add<ConvertMulIToAIEVecMulElemOpAIE2PPattern>(patterns.getContext(),
++                                                         /*benefit=*/3);
+   patterns.add<LowerVectorSIToFPI16BF16AIE2pPattern,
+                LowerVectorUIToFPI16BF16AIE2pPattern>(
+       patterns.getContext(), /*accumulatorAdd=*/true, /*benefit=*/4);
+@@ -8246,16 +8348,10 @@ configureAIEVecV2PLegalizations(ConversionTarget &target,
+     return !isAIE2PFMAElem(fmaOp.getType(), fmaOp.getA(), fmaOp.getB());
+   });
+ 
+-  // A 64-lane i16 multiply is lowered whatever its users (an add that takes it
+-  // is not a MAC on AIE2P); others keep the AIE2 predicate.
++  // Not the AIE2 predicate: a multiply that AIE2P has no aievec.mul_elem for is
++  // left for LLVM.
+   target.addDynamicallyLegalOp<arith::MulIOp>(
+-      [](arith::MulIOp op) -> std::optional<bool> {
+-        auto type = dyn_cast<VectorType>(op.getType());
+-        if (type && type.getRank() == 1 && type.getNumElements() == 64 &&
+-            type.getElementType().isInteger(16))
+-          return false;
+-        return std::nullopt;
+-      });
++      [](arith::MulIOp op) { return !getAIE2PMulElemOperands(op); });
+ 
+   // AIE2P-specific legalization for tanh, erf and exp2 with LLVMIR backend
+   // bf16 and f32 scalars, and one-, 16- and 32-lane vectors are illegal (uses
+diff --git a/test/Conversion/AIEVecToLLVM/mul-elem-int-aie2p.mlir b/test/Conversion/AIEVecToLLVM/mul-elem-int-aie2p.mlir
+new file mode 100644
+index 000000000..4b87f41fc
+--- /dev/null
++++ b/test/Conversion/AIEVecToLLVM/mul-elem-int-aie2p.mlir
+@@ -0,0 +1,100 @@
++//===- mul-elem-int-aie2p.mlir ---------------------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// RUN: aie-opt %s -split-input-file -convert-aievec-to-llvm="aie-target=aie2p" | FileCheck %s
++
++// The integer aievec.mul_elem of AIE2P besides the 64-lane i16 one, which is in
++// mul-elem-i16-aie2p.mlir.
++
++// 32 lanes of i8 use the lower half of the 64-lane multiply.
++// CHECK-LABEL: func.func @mul_i8_32
++// CHECK-SAME: (%[[A:.*]]: vector<32xi8>, %[[B:.*]]: vector<32xi8>)
++// CHECK-DAG: %[[CONF:.*]] = llvm.mlir.constant(809 : i32) : i32
++// CHECK-DAG: %[[Z:.*]] = llvm.mlir.constant(dense<0> : vector<32xi64>) : vector<32xi64>
++// CHECK-DAG: %[[AP:.*]] = vector.shuffle %[[A]], %[[A]] [0, 1, {{.*}}, 31, -1, {{.*}}] : vector<32xi8>, vector<32xi8>
++// CHECK-DAG: %[[BP:.*]] = vector.shuffle %[[B]], %[[B]] [0, 1, {{.*}}, 31, -1, {{.*}}] : vector<32xi8>, vector<32xi8>
++// CHECK-DAG: %[[AC:.*]] = llvm.bitcast %[[AP]] : vector<64xi8> to vector<16xi32>
++// CHECK-DAG: %[[BC:.*]] = llvm.bitcast %[[BP]] : vector<64xi8> to vector<32xi16>
++// CHECK: %[[P:.*]] = "xllvm.intr.aie2p.I512.I512.ACC2048.mac.conf"(%[[AC]], %[[BC]], %[[Z]], %[[CONF]])
++// CHECK: %[[L:.*]] = vector.shuffle %[[P]], %[[P]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi64>, vector<32xi64>
++// CHECK: llvm.bitcast %[[L]] : vector<16xi64> to vector<32xi32>
++func.func @mul_i8_32(%a: vector<32xi8>, %b: vector<32xi8>) -> vector<32xi32> {
++  %0 = aievec.mul_elem %a, %b : vector<32xi8>, vector<32xi8>, vector<32xi32>
++  return %0 : vector<32xi32>
++}
++
++// -----
++
++// So do 32 lanes of i16.
++// CHECK-LABEL: func.func @mul_i16_32
++// CHECK-SAME: (%[[A:.*]]: vector<32xi16>, %[[B:.*]]: vector<32xi16>)
++// CHECK-DAG: %[[CONF:.*]] = llvm.mlir.constant(825 : i32) : i32
++// CHECK-DAG: %[[Z:.*]] = llvm.mlir.constant(dense<0> : vector<32xi64>) : vector<32xi64>
++// CHECK-DAG: %[[AP:.*]] = vector.shuffle %[[A]], %[[A]] [0, 1, {{.*}}, 31, -1, {{.*}}] : vector<32xi16>, vector<32xi16>
++// CHECK-DAG: %[[BP:.*]] = vector.shuffle %[[B]], %[[B]] [0, 1, {{.*}}, 31, -1, {{.*}}] : vector<32xi16>, vector<32xi16>
++// CHECK-DAG: %[[AC:.*]] = llvm.bitcast %[[AP]] : vector<64xi16> to vector<32xi32>
++// CHECK: %[[P:.*]] = "xllvm.intr.aie2p.I1024.I1024.ACC2048.mac.conf"(%[[AC]], %[[BP]], %[[Z]], %[[CONF]])
++// CHECK: %[[L:.*]] = vector.shuffle %[[P]], %[[P]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi64>, vector<32xi64>
++// CHECK: llvm.bitcast %[[L]] : vector<16xi64> to vector<32xi32>
++func.func @mul_i16_32(%a: vector<32xi16>, %b: vector<32xi16>) -> vector<32xi32> {
++  %0 = aievec.mul_elem %a, %b : vector<32xi16>, vector<32xi16>, vector<32xi32>
++  return %0 : vector<32xi32>
++}
++
++// -----
++
++// 16 lanes of i32 are multiplied by their i16 halves: upper by upper, upper by
++// lower, lower by upper, and lower by lower, the upper ones signed.
++// CHECK-LABEL: func.func @mul_i32_16
++// CHECK-SAME: (%[[A:.*]]: vector<16xi32>, %[[B:.*]]: vector<16xi32>)
++// CHECK: %[[LO:.*]] = llvm.mlir.constant(2 : i32) : i32
++// CHECK: %[[AL:.*]] = "xllvm.intr.aie2p.vshuffle"(%[[A]], %[[A]], %[[LO]])
++// CHECK: %[[HI:.*]] = llvm.mlir.constant(3 : i32) : i32
++// CHECK: %[[AH:.*]] = "xllvm.intr.aie2p.vshuffle"(%[[A]], %[[A]], %[[HI]])
++// CHECK: %[[LO2:.*]] = llvm.mlir.constant(2 : i32) : i32
++// CHECK: %[[BL:.*]] = "xllvm.intr.aie2p.vshuffle"(%[[B]], %[[B]], %[[LO2]])
++// CHECK: %[[HI2:.*]] = llvm.mlir.constant(3 : i32) : i32
++// CHECK: %[[BH:.*]] = "xllvm.intr.aie2p.vshuffle"(%[[B]], %[[B]], %[[HI2]])
++// CHECK: %[[Z:.*]] = llvm.mlir.constant(dense<0> : vector<32xi64>) : vector<32xi64>
++// CHECK: %[[C0:.*]] = llvm.mlir.constant(859 : i32) : i32
++// CHECK: %[[BH0:.*]] = llvm.bitcast %[[BH]] : vector<16xi32> to vector<32xi16>
++// CHECK: %[[P0:.*]] = "xllvm.intr.aie2p.I512.I512.ACC2048.mac.conf"(%[[AH]], %[[BH0]], %[[Z]], %[[C0]])
++// CHECK: %[[C1:.*]] = llvm.mlir.constant(1626 : i32) : i32
++// CHECK: %[[BL1:.*]] = llvm.bitcast %[[BL]] : vector<16xi32> to vector<32xi16>
++// CHECK: %[[P1:.*]] = "xllvm.intr.aie2p.I512.I512.ACC2048.mac.conf"(%[[AH]], %[[BL1]], %[[P0]], %[[C1]])
++// CHECK: %[[C2:.*]] = llvm.mlir.constant(346 : i32) : i32
++// CHECK: %[[BH2:.*]] = llvm.bitcast %[[BH]] : vector<16xi32> to vector<32xi16>
++// CHECK: %[[P2:.*]] = "xllvm.intr.aie2p.I512.I512.ACC2048.mac.conf"(%[[AL]], %[[BH2]], %[[P1]], %[[C2]])
++// CHECK: %[[C3:.*]] = llvm.mlir.constant(1114 : i32) : i32
++// CHECK: %[[BL3:.*]] = llvm.bitcast %[[BL]] : vector<16xi32> to vector<32xi16>
++// CHECK: %[[P3:.*]] = "xllvm.intr.aie2p.I512.I512.ACC2048.mac.conf"(%[[AL]], %[[BL3]], %[[P2]], %[[C3]])
++// CHECK: vector.shuffle %[[P3]], %[[P3]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi64>, vector<32xi64>
++func.func @mul_i32_16(%a: vector<16xi32>, %b: vector<16xi32>) -> vector<16xi64> {
++  %0 = aievec.mul_elem %a, %b : vector<16xi32>, vector<16xi32>, vector<16xi64>
++  return %0 : vector<16xi64>
++}
++
++// -----
++
++// Operands of more dimensions are flattened before they are padded.
++// CHECK-LABEL: func.func @mul_i8_4x8
++// CHECK-COUNT-2: vector.shuffle %{{.*}}, %{{.*}} [0, 1, {{.*}}, 31, -1, {{.*}}] : vector<32xi8>, vector<32xi8>
++// CHECK: "xllvm.intr.aie2p.I512.I512.ACC2048.mac.conf"
++func.func @mul_i8_4x8(%a: vector<4x8xi8>, %b: vector<4x8xi8>) -> vector<4x8xi32> {
++  %0 = aievec.mul_elem %a, %b : vector<4x8xi8>, vector<4x8xi8>, vector<4x8xi32>
++  return %0 : vector<4x8xi32>
++}
++
++// -----
++
++// CHECK-LABEL: func.func @mul_i16_2x16
++// CHECK-COUNT-2: vector.shuffle %{{.*}}, %{{.*}} [0, 1, {{.*}}, 31, -1, {{.*}}] : vector<32xi16>, vector<32xi16>
++// CHECK: "xllvm.intr.aie2p.I1024.I1024.ACC2048.mac.conf"
++func.func @mul_i16_2x16(%a: vector<2x16xi16>, %b: vector<2x16xi16>) -> vector<2x16xi32> {
++  %0 = aievec.mul_elem %a, %b : vector<2x16xi16>, vector<2x16xi16>, vector<2x16xi32>
++  return %0 : vector<2x16xi32>
++}
+diff --git a/test/Conversion/VectorToAIEVec/test-muli-aie2p.mlir b/test/Conversion/VectorToAIEVec/test-muli-aie2p.mlir
+new file mode 100644
+index 000000000..397d91f5e
+--- /dev/null
++++ b/test/Conversion/VectorToAIEVec/test-muli-aie2p.mlir
+@@ -0,0 +1,133 @@
++//===- test-muli-aie2p.mlir ------------------------------------*- MLIR -*-===//
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++// RUN: aie-opt %s --convert-vector-to-aievec="aie-target=aie2p" | FileCheck %s
++
++// The integer multiplies AIE2P has an aievec.mul_elem for, besides the 64-lane
++// i16 one in test-native-lanes-aie2p.mlir. Shuffles take the low bits of the
++// products: an srs would clamp them in a core that saturates.
++// CHECK-NOT: aievec.srs
++
++// CHECK-LABEL: func.func @muli_v32i8
++// CHECK: %[[P:.*]] = aievec.mul_elem %{{.*}}, %{{.*}} : vector<32xi8>, vector<32xi8>, vector<32xi32>
++// CHECK: %[[V:.*]] = aievec.cast %[[P]] {isResAcc = false} : vector<32xi32>, vector<32xi32>
++// CHECK: %[[L:.*]] = aievec.ext %[[V]] {index = 0 : i8} : vector<32xi32>, vector<16xi32>
++// CHECK: %[[H:.*]] = aievec.ext %[[V]] {index = 1 : i8} : vector<32xi32>, vector<16xi32>
++// CHECK: %[[L16:.*]] = vector.bitcast %[[L]] : vector<16xi32> to vector<32xi16>
++// CHECK: %[[H16:.*]] = vector.bitcast %[[H]] : vector<16xi32> to vector<32xi16>
++// CHECK: %[[S16:.*]] = aievec.shuffle %[[L16]], %[[H16]] [t16_32x2_lo] : vector<32xi16>
++// CHECK: %[[B:.*]] = vector.bitcast %[[S16]] : vector<32xi16> to vector<64xi8>
++// CHECK: %[[S8:.*]] = aievec.shuffle %[[B]], %[[B]] [t8_64x2_lo] : vector<64xi8>
++// CHECK: %[[R:.*]] = aievec.ext %[[S8]] {index = 0 : i8} : vector<64xi8>, vector<32xi8>
++// CHECK: return %[[R]]
++func.func @muli_v32i8(%a: vector<32xi8>, %b: vector<32xi8>) -> vector<32xi8> {
++  %0 = arith.muli %a, %b : vector<32xi8>
++  return %0 : vector<32xi8>
++}
++
++// CHECK-LABEL: func.func @muli_v32i16
++// CHECK: %[[P:.*]] = aievec.mul_elem %{{.*}}, %{{.*}} : vector<32xi16>, vector<32xi16>, vector<32xi32>
++// CHECK: %[[V:.*]] = aievec.cast %[[P]] {isResAcc = false} : vector<32xi32>, vector<32xi32>
++// CHECK: %[[S:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
++// CHECK: return %[[S]]
++func.func @muli_v32i16(%a: vector<32xi16>, %b: vector<32xi16>) -> vector<32xi16> {
++  %0 = arith.muli %a, %b : vector<32xi16>
++  return %0 : vector<32xi16>
++}
++
++// Also when the product is added: there is no integer aievec.mac_elem.
++// CHECK-LABEL: func.func @muli_addi_v16i32
++// CHECK: %[[P:.*]] = aievec.mul_elem %{{.*}}, %{{.*}} : vector<16xi32>, vector<16xi32>, vector<16xi64>
++// CHECK: %[[V:.*]] = aievec.cast %[[P]] {isResAcc = false} : vector<16xi64>, vector<16xi64>
++// CHECK: %[[S:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t32_16x2_lo] : vector<16xi32>
++// CHECK: arith.addi %[[S]], %{{.*}} : vector<16xi32>
++func.func @muli_addi_v16i32(%a: vector<16xi32>, %b: vector<16xi32>, %c: vector<16xi32>) -> vector<16xi32> {
++  %0 = arith.muli %a, %b : vector<16xi32>
++  %1 = arith.addi %0, %c : vector<16xi32>
++  return %1 : vector<16xi32>
++}
++
++// 32 lanes of i32 are multiplied as two halves,
++// CHECK-LABEL: func.func @muli_v32i32
++// CHECK-COUNT-2: aievec.mul_elem %{{.*}}, %{{.*}} : vector<16xi32>, vector<16xi32>, vector<16xi64>
++// CHECK: aievec.concat
++// CHECK-NOT: arith.muli
++func.func @muli_v32i32(%a: vector<32xi32>, %b: vector<32xi32>) -> vector<32xi32> {
++  %0 = arith.muli %a, %b : vector<32xi32>
++  return %0 : vector<32xi32>
++}
++
++// or as i16 when they are sign-extended from it,
++// CHECK-LABEL: func.func @muli_v32i32_sext
++// CHECK-SAME: (%[[A:.*]]: vector<32xi16>, %[[B:.*]]: vector<32xi16>)
++// CHECK: %[[P:.*]] = aievec.mul_elem %[[A]], %[[B]] : vector<32xi16>, vector<32xi16>, vector<32xi32>
++// CHECK: aievec.cast %[[P]] {isResAcc = false} : vector<32xi32>, vector<32xi32>
++func.func @muli_v32i32_sext(%a: vector<32xi16>, %b: vector<32xi16>) -> vector<32xi32> {
++  %0 = arith.extsi %a : vector<32xi16> to vector<32xi32>
++  %1 = arith.extsi %b : vector<32xi16> to vector<32xi32>
++  %2 = arith.muli %0, %1 : vector<32xi32>
++  return %2 : vector<32xi32>
++}
++
++// but not when they are zero-extended: aievec.mul_elem is signed.
++// CHECK-LABEL: func.func @muli_v32i32_zext
++// CHECK-COUNT-2: aievec.mul_elem %{{.*}}, %{{.*}} : vector<16xi32>, vector<16xi32>, vector<16xi64>
++func.func @muli_v32i32_zext(%a: vector<32xi16>, %b: vector<32xi16>) -> vector<32xi32> {
++  %0 = arith.extui %a : vector<32xi16> to vector<32xi32>
++  %1 = arith.extui %b : vector<32xi16> to vector<32xi32>
++  %2 = arith.muli %0, %1 : vector<32xi32>
++  return %2 : vector<32xi32>
++}
++
++// CHECK-LABEL: func.func @muli_v32i16_zext
++// CHECK: aievec.mul_elem %{{.*}}, %{{.*}} : vector<32xi16>, vector<32xi16>, vector<32xi32>
++func.func @muli_v32i16_zext(%a: vector<32xi8>, %b: vector<32xi8>) -> vector<32xi16> {
++  %0 = arith.extui %a : vector<32xi8> to vector<32xi16>
++  %1 = arith.extui %b : vector<32xi8> to vector<32xi16>
++  %2 = arith.muli %0, %1 : vector<32xi16>
++  return %2 : vector<32xi16>
++}
++
++// An i16 result of operands that are sign-extended from i8 is multiplied as i8,
++// CHECK-LABEL: func.func @muli_v32i16_sext
++// CHECK-SAME: (%[[A:.*]]: vector<32xi8>, %[[B:.*]]: vector<32xi8>)
++// CHECK: %[[P:.*]] = aievec.mul_elem %[[A]], %[[B]] : vector<32xi8>, vector<32xi8>, vector<32xi32>
++// CHECK: aievec.cast %[[P]] {isResAcc = false} : vector<32xi32>, vector<32xi32>
++// CHECK: aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
++func.func @muli_v32i16_sext(%a: vector<32xi8>, %b: vector<32xi8>) -> vector<32xi16> {
++  %0 = arith.extsi %a : vector<32xi8> to vector<32xi16>
++  %1 = arith.extsi %b : vector<32xi8> to vector<32xi16>
++  %2 = arith.muli %0, %1 : vector<32xi16>
++  return %2 : vector<32xi16>
++}
++
++// but not when the operands were of different widths.
++// CHECK-LABEL: func.func @muli_v32i32_mixed
++// CHECK-COUNT-2: aievec.mul_elem %{{.*}}, %{{.*}} : vector<16xi32>, vector<16xi32>, vector<16xi64>
++func.func @muli_v32i32_mixed(%a: vector<32xi8>, %b: vector<32xi16>) -> vector<32xi32> {
++  %0 = arith.extsi %a : vector<32xi8> to vector<32xi32>
++  %1 = arith.extsi %b : vector<32xi16> to vector<32xi32>
++  %2 = arith.muli %0, %1 : vector<32xi32>
++  return %2 : vector<32xi32>
++}
++
++// CHECK-LABEL: func.func @muli_v64i32
++// CHECK-COUNT-4: aievec.mul_elem %{{.*}}, %{{.*}} : vector<16xi32>, vector<16xi32>, vector<16xi64>
++// CHECK-NOT: arith.muli
++// CHECK: return
++func.func @muli_v64i32(%a: vector<64xi32>, %b: vector<64xi32>) -> vector<64xi32> {
++  %0 = arith.muli %a, %b : vector<64xi32>
++  return %0 : vector<64xi32>
++}
++
++// A multiply AIE2P has no aievec.mul_elem for is left for LLVM.
++// CHECK-LABEL: func.func @muli_v16i16
++// CHECK: arith.muli %{{.*}}, %{{.*}} : vector<16xi16>
++func.func @muli_v16i16(%a: vector<16xi16>, %b: vector<16xi16>) -> vector<16xi16> {
++  %0 = arith.muli %a, %b : vector<16xi16>
++  return %0 : vector<16xi16>
++}
+diff --git a/test/Conversion/VectorToAIEVec/test-native-lanes-aie2p.mlir b/test/Conversion/VectorToAIEVec/test-native-lanes-aie2p.mlir
+index 055a86778..424f3c83b 100644
+--- a/test/Conversion/VectorToAIEVec/test-native-lanes-aie2p.mlir
++++ b/test/Conversion/VectorToAIEVec/test-native-lanes-aie2p.mlir
+@@ -697,14 +697,17 @@ func.func @minmax_v64i16(%a: vector<64xi16>, %b: vector<64xi16>) -> (vector<64xi
+ 
+ // -----
+ 
+-// A 64-lane i16 multiply: one 64-lane mul_elem into acc32, then srs back to
+-// i16; lowered whatever its users (AIE2P has no 64-lane i16 MAC to fuse into).
++// A 64-lane i16 multiply: one 64-lane mul_elem into acc32, then shuffles for
++// the low 16 bits; lowered whatever its users (AIE2P has no 64-lane i16 MAC to fuse into).
+ // CHECK-LABEL: func.func @muli_v64i16
+ // CHECK-SAME: (%[[A:.*]]: vector<64xi16>, %[[B:.*]]: vector<64xi16>, %[[C:.*]]: vector<64xi16>)
+ // CHECK: %[[P:.*]] = aievec.mul_elem %[[A]], %[[B]] : vector<64xi16>, vector<64xi16>, vector<64xi32>
+-// CHECK: %[[S:.*]] = aievec.srs %[[P]], %{{.*}} : vector<64xi32>, i32, vector<64xi16>
++// CHECK: %[[V:.*]] = aievec.cast %[[P]] {isResAcc = false} : vector<64xi32>, vector<64xi32>
++// CHECK: %[[S0:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
++// CHECK: %[[S1:.*]] = aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
++// CHECK: aievec.concat %[[S0]], %[[S1]] : vector<32xi16>, vector<64xi16>
+ // CHECK: %[[Q:.*]] = aievec.mul_elem %[[A]], %[[C]] : vector<64xi16>, vector<64xi16>, vector<64xi32>
+-// CHECK: %[[T:.*]] = aievec.srs %[[Q]], %{{.*}} : vector<64xi32>, i32, vector<64xi16>
++// CHECK-COUNT-2: aievec.shuffle %{{.*}}, %{{.*}} [t16_32x2_lo] : vector<32xi16>
+ // CHECK-NOT: arith.muli
+ // AIE2-LABEL: func.func @muli_v64i16
+ // AIE2-COUNT-2: arith.muli

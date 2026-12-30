@@ -31,7 +31,7 @@ could not select.
 
 Assisted-by: Claude Opus 5.5
 ---
-Upstream: https://github.com/Xilinx/llvm-aie/pull/{{pr:aie2p-vector-fcmp-fminmax}}
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1652
  llvm/lib/Target/AIE/AIELegalizerHelper.cpp    | 416 ++++++++
  llvm/lib/Target/AIE/AIELegalizerHelper.h      |   4 +
  .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |  34 +-

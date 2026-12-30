@@ -1,4 +1,5 @@
-# Builds a MemorySanitizer libstdc++ for `x86_64-linux-gnu-sanitize+memory`.
+# Builds a MemorySanitizer libstdc++ for `x86_64-linux-gnu-sanitize+memory_retval` and
+# `x86_64-linux-gnu-sanitize+memory_retval_origins`.
 # GCC cannot build with MemorySanitizer, so this builds only libstdc++,
 # standalone and with clang.
 

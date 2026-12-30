@@ -1,5 +1,5 @@
 name = "LLD"
-llvm_full_version = v"15.0.7+14"
+llvm_full_version = v"15.0.7+15"
 libllvm_version = v"15.0.7+14"
 
 using BinaryBuilder, Pkg

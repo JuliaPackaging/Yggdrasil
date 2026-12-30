@@ -6,7 +6,7 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "LLVMGPU"
-version = v"1.6.1"
+version = v"1.6.3"
 llvm_version = v"23.1.4"
 
 # This JLL ships `libLLVMGPU`, a shared library that statically links a patched
@@ -37,7 +37,7 @@ mv llvm-project-* llvm-project
 LLVM_SRCDIR=${WORKSPACE}/srcdir/llvm-project/llvm
 install_license ${LLVM_SRCDIR}/LICENSE.TXT
 
-# The patches are copies of those of the back-end recipes, which describe what
+# Most patches are copies of those of the back-end recipes, which describe what
 # each of them does; keep them in sync. They are applied in the same order, and
 # from the same directory, as there (NVPTX and SPIR-V from `llvm/`, AMDGPU from
 # the monorepo root):
@@ -52,17 +52,25 @@ install_license ${LLVM_SRCDIR}/LICENSE.TXT
 #   intrinsics. The last comes with two fixes to the widened memset.pattern
 #   lowering, which AMDGPU uses as well. Its allow-ftz-atomics-by-default patch
 #   is part of 23.1.4.
+#   Two patches are only here: marking the mma and wmma intrinsics convergent.
+#   NVPTX_LLVM_Backend only generates code, and it's the optimizer that moves
+#   such operations into branches.
 # - AMDGPU_LLVM_Backend: the i128 datalayout default (which changes the default
 #   for every target, not only AMDGPU), the si-pre-emit-peephole and usub_sat
 #   fixes, endpgm in divergent code, and the `i128:64` ABI name.
 # - SPIRV_LLVM_Backend: building with an old macOS SDK, and its back-end fixes.
+# The irce patches are only here, as the other recipes don't run that pass. They
+# keep inductive range check elimination from splitting a loop with a convergent
+# operation, e.g. a barrier, at an iteration that differs between threads, which
+# deadlocks them (llvm/llvm-project#151062 and the changes it builds on, without
+# #217916, which relaxes the check for token values).
 cd ${LLVM_SRCDIR}
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/no-process-wide-handlers.patch
 for f in lower-allocas-to-local-as escape-debug-str-comments \
          pre-sm70-ordered-atomics pre-sm70-ordered-loads-stores atomic-fsub-to-fadd \
          reemit-inlined-at-parents line0-reinstate-inlined-at \
          byval-unhandled-uses memset-pattern-stride memset-pattern-bitcastable \
-         memcpy-loop-lowering-type; do
+         memcpy-loop-lowering-type mma-convergent wmma-ldst-convergent; do
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/nvptx/${f}.patch
 done
 for f in avoid_builtin_available minmax_i1 nested_aggregate_insertvalue \
@@ -71,8 +79,13 @@ for f in avoid_builtin_available minmax_i1 nested_aggregate_insertvalue \
          bool_vector_bitcast_wide fp_fast_math_default_type copysign_shader \
          fminimum_fmaximum phi_select_retyped_operands bool_switch_selector \
          loop_merge_switch_header smul_overflow_flag resort_blocks_after_loopsimplify \
-         clamp_access_alignment merge_terminators; do
+         clamp_access_alignment merge_terminators \
+         nested_types_constant_aggregates; do
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/spirv/${f}.patch
+done
+for f in 211089-discard-speculative-expansions 217884-factor-out-clone-legality \
+         151062-check-clone-legality; do
+    atomic_patch -p1 ${WORKSPACE}/srcdir/patches/irce/${f}.patch
 done
 cd ${WORKSPACE}/srcdir/llvm-project
 for f in 214518-i128-datalayout-default 215829-amdgpu-fix-si-pre-emit-peephole-scc \

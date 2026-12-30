@@ -26,8 +26,9 @@ sources = [
 script = gcc_script()
 platforms = [
     gcc_platforms()...,
-    # The MemorySanitizer libstdc++ (see `bundled/libstdcxx_sanitized.sh`)
-    CrossPlatform(Platform("x86_64", "linux") => Platform("x86_64", "linux"; sanitize="memory")),
+    # The MemorySanitizer libstdc++s (see `bundled/libstdcxx_sanitized.sh`)
+    CrossPlatform(Platform("x86_64", "linux") => Platform("x86_64", "linux"; sanitize="memory_retval")),
+    CrossPlatform(Platform("x86_64", "linux") => Platform("x86_64", "linux"; sanitize="memory_retval_origins")),
 ]
 products = gcc_products
 

@@ -1,0 +1,129 @@
+diff --git a/include/llvm/Transforms/Utils/LoopConstrainer.h b/include/llvm/Transforms/Utils/LoopConstrainer.h
+index 1e9a715..d8d3475 100644
+--- a/include/llvm/Transforms/Utils/LoopConstrainer.h
++++ b/include/llvm/Transforms/Utils/LoopConstrainer.h
+@@ -24,6 +24,7 @@ class LoopInfo;
+ class PHINode;
+ class ScalarEvolution;
+ class SCEV;
++class SCEVExpander;
+ class Value;
+ 
+ // Keeps track of the structure of a loop.  This is similar to llvm::Loop,
+@@ -80,8 +81,12 @@ struct LoopStructure {
+     return Result;
+   }
+ 
++  /// Parse \p L and use \p Expander to materialize values needed by the parsed
++  /// structure. This allows the caller to discard speculative expansions with
++  /// a SCEVExpanderCleaner if the transformation is not committed.
+   LLVM_ABI static std::optional<LoopStructure>
+-  parseLoopStructure(ScalarEvolution &, Loop &, bool, const char *&);
++  parseLoopStructure(SCEVExpander &Expander, Loop &L,
++                     bool AllowUnsignedLatchCond, const char *&FailureReason);
+ };
+ 
+ /// This class is used to constrain loops to run within a given iteration space.
+diff --git a/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp b/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp
+index 98da1e9..3f6f721 100644
+--- a/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp
++++ b/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp
+@@ -84,6 +84,7 @@
+ #include "llvm/Transforms/Utils/LoopConstrainer.h"
+ #include "llvm/Transforms/Utils/LoopSimplify.h"
+ #include "llvm/Transforms/Utils/LoopUtils.h"
++#include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
+ #include "llvm/Transforms/Utils/ValueMapper.h"
+ #include <algorithm>
+ #include <cassert>
+@@ -1033,8 +1034,11 @@ bool InductiveRangeCheckElimination::run(
+     PrintRecognizedRangeChecks(errs());
+ 
+   const char *FailureReason = nullptr;
++  SCEVExpander LoopStructureExpander(SE, "loop-constrainer");
++  SCEVExpanderCleaner LoopStructureExpanderCleaner(LoopStructureExpander);
+   std::optional<LoopStructure> MaybeLoopStructure =
+-      LoopStructure::parseLoopStructure(SE, *L, AllowUnsignedLatchCondition,
++      LoopStructure::parseLoopStructure(LoopStructureExpander, *L,
++                                        AllowUnsignedLatchCondition,
+                                         FailureReason);
+   if (!MaybeLoopStructure) {
+     LLVM_DEBUG(dbgs() << "irce: could not parse loop structure: "
+@@ -1076,13 +1080,15 @@ bool InductiveRangeCheckElimination::run(
+       calculateSubRanges(SE, *L, *SafeIterRange, LS);
+   if (!MaybeSR) {
+     LLVM_DEBUG(dbgs() << "irce: could not compute subranges\n");
+-    return false;
++    return Changed;
+   }
+ 
+   LoopConstrainer LC(*L, LI, LPMAddNewLoop, LS, SE, DT,
+                      SafeIterRange->getBegin()->getType(), *MaybeSR);
+ 
+   if (LC.run()) {
++    LoopStructureExpanderCleaner.markResultUsed();
++    LS.IndVarStart->setName("indvar.start");
+     Changed = true;
+ 
+     auto PrintConstrainedLoopInfo = [L]() {
+diff --git a/lib/Transforms/Utils/LoopConstrainer.cpp b/lib/Transforms/Utils/LoopConstrainer.cpp
+index 72fae62..cd4228d 100644
+--- a/lib/Transforms/Utils/LoopConstrainer.cpp
++++ b/lib/Transforms/Utils/LoopConstrainer.cpp
+@@ -128,9 +128,10 @@ static const SCEV *getNarrowestLatchMaxTakenCountEstimate(ScalarEvolution &SE,
+ }
+ 
+ std::optional<LoopStructure>
+-LoopStructure::parseLoopStructure(ScalarEvolution &SE, Loop &L,
++LoopStructure::parseLoopStructure(SCEVExpander &Expander, Loop &L,
+                                   bool AllowUnsignedLatchCond,
+                                   const char *&FailureReason) {
++  ScalarEvolution &SE = *Expander.getSE();
+   if (!L.isLoopSimplifyForm()) {
+     FailureReason = "loop not in LoopSimplify form";
+     return std::nullopt;
+@@ -403,7 +404,6 @@ LoopStructure::parseLoopStructure(ScalarEvolution &SE, Loop &L,
+   BasicBlock *LatchExit = LatchBr->getSuccessor(LatchBrExitIdx);
+ 
+   assert(!L.contains(LatchExit) && "expected an exit block!");
+-  SCEVExpander Expander(SE, "loop-constrainer");
+   Instruction *Ins = Preheader->getTerminator();
+ 
+   if (FixedRightSCEV)
+@@ -411,7 +411,6 @@ LoopStructure::parseLoopStructure(ScalarEvolution &SE, Loop &L,
+         Expander.expandCodeFor(FixedRightSCEV, FixedRightSCEV->getType(), Ins);
+ 
+   Value *IndVarStartV = Expander.expandCodeFor(IndVarStart, IndVarTy, Ins);
+-  IndVarStartV->setName("indvar.start");
+ 
+   LoopStructure Result;
+ 
+@@ -739,6 +738,7 @@ bool LoopConstrainer::run() {
+   IntegerType *IVTy = cast<IntegerType>(RangeTy);
+ 
+   SCEVExpander Expander(SE, "loop-constrainer");
++  SCEVExpanderCleaner ExpanderCleaner(Expander);
+   Instruction *InsertPt = OriginalPreheader->getTerminator();
+ 
+   // It would have been better to make `PreLoop' and `PostLoop'
+@@ -779,7 +779,6 @@ bool LoopConstrainer::run() {
+     }
+ 
+     ExitPreLoopAt = Expander.expandCodeFor(ExitPreLoopAtSCEV, IVTy, InsertPt);
+-    ExitPreLoopAt->setName("exit.preloop.at");
+   }
+ 
+   if (NeedsPostLoop) {
+@@ -809,6 +808,12 @@ bool LoopConstrainer::run() {
+     ExitMainLoopAt->setName("exit.mainloop.at");
+   }
+ 
++  // All checks which can fail after expanding SCEVs are complete. Keep the
++  // expansions now that the loop transformation is guaranteed to proceed.
++  ExpanderCleaner.markResultUsed();
++  if (ExitPreLoopAt)
++    ExitPreLoopAt->setName("exit.preloop.at");
++
+   // We clone these ahead of time so that we don't have to deal with changing
+   // and temporarily invalid IR as we transform the loops.
+   if (NeedsPreLoop)
