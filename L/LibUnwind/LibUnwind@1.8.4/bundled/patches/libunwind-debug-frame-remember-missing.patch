@@ -1,5 +1,5 @@
 dwarf: remember objects without a .debug_frame section
-No upstream commit, libunwind 1.10 has the same problem
+https://github.com/libunwind/libunwind/pull/1178
 
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 Subject: [PATCH] dwarf: remember objects without a .debug_frame section
