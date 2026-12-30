@@ -40,6 +40,7 @@ Signed-off-by: Stephen M. Webb <stephen.webb@bregmasoft.ca>
 (cherry picked from commit a42a35f4dfa84883afb67eb8f6729d713d077188)
 
 Backport to 1.8.4: dropped the or1k part, 1.8 has no such target.
+riscv has the same bug, see libunwind-riscv-getfp.patch.
 ---
  include/tdep-aarch64/libunwind_i.h | 10 +++++-----
  include/tdep-arm/libunwind_i.h     | 10 +++++-----

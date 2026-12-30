@@ -27,17 +27,24 @@ if [[ ${target} == aarch64-linux-musl ]]; then
 fi
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/libunwind-disable-initial-exec-tls.patch
 
-# Security and memory-safety fixes from libunwind 1.10.0 that are missing from 1.8.4.
+# Memory-safety and crash fixes from libunwind 1.10.0 that are missing from 1.8.4.
+# coredump-program-headers is our own, 1.10.0 removed the code it fixes.
 # The order matters, several of these change the same files.
 for fix in \
     minidebuginfo-allocator \
     section-table-overflow \
     dwarf-getfp \
-    debuglink-crc \
+    riscv-getfp \
     debug-frame-bounds \
     dynamic-symbol-bounds \
     coredump-note-bounds \
-    coredump-empty-filename
+    coredump-empty-filename \
+    aarch64-sigreturn-match \
+    aarch64-signal-records \
+    aarch64-vg-location \
+    eh-frame-hdr-no-table \
+    coredump-program-headers \
+    eh-valid-mask
 do
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/libunwind-${fix}.patch
 done

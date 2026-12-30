@@ -41,6 +41,7 @@ Backport to 1.8.4: dropped the tests and added src/elfxx_i.h, which 1.8
 does not have. Also use get_program_segment() for the .eh_frame_hdr and
 build-id note segments (from upstream fb917e18), and check the program
 header table in load_debug_frame(), which 1.10 no longer reads there.
+See libunwind-coredump-program-headers.patch for two more places.
 ---
  src/dwarf/Gfind_proc_info-lsb.c |   4 +-
  src/dwarf/Gfind_unwind_table.c  |  26 ++++--
@@ -121,7 +122,7 @@ index a7c4dfd3..91172fbf 100644
          {
            Debug (1, "table `%s' has unexpected version %d\n",
 diff --git a/src/elfxx.c b/src/elfxx.c
-index e6fb64e8..44ae034b 100644
+index 6e504d60..dc865cba 100644
 --- a/src/elfxx.c
 +++ b/src/elfxx.c
 @@ -25,6 +25,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
