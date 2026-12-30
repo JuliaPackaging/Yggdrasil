@@ -14,6 +14,10 @@ using Base.BinaryPlatforms
 # Version of the hdf5_plugins release (tag `2.2.0`, which targets HDF5 2.2.0)
 const hdf5_plugins_version = v"2.2.0"
 
+# Version of the JLLs. This is `hdf5_plugins_version` plus a bump whenever a recipe
+# changes without a new hdf5_plugins release (e.g. a dependency compat change).
+const hdf5_plugins_ygg_version = v"2.2.1"
+
 hdf5_plugins_sources() = [
     GitSource("https://github.com/HDFGroup/hdf5_plugins.git",
               "2b62ec75a6ea848899ef61bee8e034f8bab01f52"),
@@ -43,16 +47,17 @@ hdf5_plugin_product(libname) =
     LibraryProduct(libname, Symbol(libname), ["lib/plugin", "bin/plugin"])
 
 # Every filter is built against HDF5_jll for `H5PLextern.h` and the `H5Z`/`H5E`
-# API. The coupling is tight on purpose: the plugin release `2.2.x` targets
-# HDF5 `2.2.x`, so only HDF5_jll 2.2.* is allowed; `2.2.3` is the first build that is
-# published for all platforms (same HDF5 2.2.0 library). Bump both together.
+# API. The plugins are compiled against HDF5 2.2.3 (the first HDF5_jll build that is
+# published for all platforms), and link to `libhdf5.so.320` (the same soname for
+# all HDF5 2.x releases), so any HDF5_jll >= 2.2.3 and < 3 is compatible. Raise the
+# lower bound if the plugins are rebuilt against newer HDF5 headers.
 #
 # HDF5_jll is only published as MPI variants and its headers include `mpi.h`
 # (which of the variants is installed at build time does not matter). The plugin
 # never calls the MPI parts of the API, so an MPI implementation is only needed
 # for its header at build time and is not a dependency of the resulting JLL.
 hdf5_plugin_dependencies(platforms, deps...) = [
-    Dependency("HDF5_jll"; compat="~2.2.3"),
+    Dependency("HDF5_jll"; compat="2.2.3"),
     deps...,
     BuildDependency("MPICH_jll"; platforms=filter(!Sys.iswindows, platforms)),
     BuildDependency("MicrosoftMPI_jll"; platforms=filter(Sys.iswindows, platforms)),

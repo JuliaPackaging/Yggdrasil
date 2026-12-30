@@ -5,7 +5,7 @@ include("../common.jl")
 
 # C implementation of the HDF5 BLOSC filter from HDFGroup/hdf5_plugins
 name = "H5ZbloscC"
-version = hdf5_plugins_version
+version = hdf5_plugins_ygg_version
 
 sources = hdf5_plugins_sources()
 

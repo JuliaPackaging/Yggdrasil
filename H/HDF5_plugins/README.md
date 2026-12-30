@@ -22,7 +22,11 @@ JLL names are `H5Z<filter>C`: the `H5Z` prefix is HDF5's filter namespace and th
 ## Versioning and HDF5_jll
 
 All recipes share `common.jl`. They are versioned like the hdf5_plugins release
-(`2.2.0`) and depend on `HDF5_jll` with `compat = "~2.2.3"`: bump both together.
+(`2.2.x`; the patch version is bumped when a recipe changes without a new release) and
+depend on `HDF5_jll` with `compat = "2.2.3"`, i.e. any HDF5 2.x from 2.2.3 on. The
+plugins are built against the 2.2.3 headers and link to `libhdf5.so.320`, the soname
+of HDF5 2.1 through 2.3 on Linux, so a newer HDF5 2.x library can be used without
+rebuilding. Raise the lower bound if the plugins are rebuilt against newer headers.
 
 The plugins do not use MPI, so they are built once per platform, not once per MPI
 variant, and work with every HDF5_jll variant. HDF5_jll's headers include `mpi.h`,

@@ -5,7 +5,7 @@ include("../common.jl")
 
 # C implementation of the HDF5 ZFP filter from HDFGroup/hdf5_plugins
 name = "H5ZzfpC"
-version = hdf5_plugins_version
+version = hdf5_plugins_ygg_version
 
 sources = hdf5_plugins_sources()
 
