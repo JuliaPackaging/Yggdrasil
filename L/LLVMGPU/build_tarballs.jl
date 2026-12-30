@@ -6,7 +6,7 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "LLVMGPU"
-version = v"1.6.1"
+version = v"1.6.2"
 llvm_version = v"23.1.4"
 
 # This JLL ships `libLLVMGPU`, a shared library that statically links a patched
@@ -52,6 +52,9 @@ install_license ${LLVM_SRCDIR}/LICENSE.TXT
 #   intrinsics. The last comes with two fixes to the widened memset.pattern
 #   lowering, which AMDGPU uses as well. Its allow-ftz-atomics-by-default patch
 #   is part of 23.1.4.
+#   Two patches are only here: marking the mma and wmma intrinsics convergent.
+#   NVPTX_LLVM_Backend only generates code, and it's the optimizer that moves
+#   such operations into branches.
 # - AMDGPU_LLVM_Backend: the i128 datalayout default (which changes the default
 #   for every target, not only AMDGPU), the si-pre-emit-peephole and usub_sat
 #   fixes, endpgm in divergent code, and the `i128:64` ABI name.
@@ -62,7 +65,7 @@ for f in lower-allocas-to-local-as escape-debug-str-comments \
          pre-sm70-ordered-atomics pre-sm70-ordered-loads-stores atomic-fsub-to-fadd \
          reemit-inlined-at-parents line0-reinstate-inlined-at \
          byval-unhandled-uses memset-pattern-stride memset-pattern-bitcastable \
-         memcpy-loop-lowering-type; do
+         memcpy-loop-lowering-type mma-convergent wmma-ldst-convergent; do
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/nvptx/${f}.patch
 done
 for f in avoid_builtin_available minmax_i1 nested_aggregate_insertvalue \
