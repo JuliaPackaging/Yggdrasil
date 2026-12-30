@@ -298,10 +298,10 @@ version = "1.8.0"
 
 [[deps.JSON]]
 deps = ["Dates", "Logging", "Parsers", "PrecompileTools", "StructUtils", "UUIDs", "Unicode"]
-git-tree-sha1 = "4cd7f6d1d468bbc41941a25015962e4d6a7f0442"
+git-tree-sha1 = "20bd8fbd8f6c9ec2e6d7e6f5ce31230016d7582c"
 registries = "General"
 uuid = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
-version = "1.14.0"
+version = "1.15.0"
 
     [deps.JSON.extensions]
     JSONArrowExt = ["ArrowTypes"]
@@ -350,10 +350,10 @@ version = "1.3.0"
 
 [[deps.LazyJLLWrappers]]
 deps = ["Artifacts", "Libdl", "Pkg", "Preferences", "TOML"]
-git-tree-sha1 = "4753919f2a12d14862eab9e4e4cfa2ed08af48d3"
+git-tree-sha1 = "1494ac2ac753a4a06751f9b311db4fc8083f82f5"
 registries = "General"
 uuid = "21706172-204c-4d4f-5420-656854206f44"
-version = "1.2.7"
+version = "1.2.8"
 
 [[deps.LibCURL]]
 deps = ["LibCURL_jll", "MozillaCACerts_jll"]
@@ -408,11 +408,11 @@ uuid = "e6f89c97-d47a-5376-807f-9c37f3926c36"
 version = "1.3.0"
 
 [[deps.Lz4_jll]]
-deps = ["Artifacts", "JLLWrappers", "Libdl"]
-git-tree-sha1 = "7dc3b0621d7942324cc3ed3272b4a491fd5cffa7"
+deps = ["Artifacts", "LazyJLLWrappers", "Libdl"]
+git-tree-sha1 = "f62e9d0e29689890d6e0276ff70c826674197da8"
 registries = "General"
 uuid = "5ced341a-0733-55b8-9ab6-a4889d929147"
-version = "1.11.1+0"
+version = "1.12.0"
 
 [[deps.MacroTools]]
 git-tree-sha1 = "8411b920f59d8c0e5bab56748e0619275dc13bbb"
@@ -733,10 +733,10 @@ version = "1.11.1"
 
 [[deps.StructUtils]]
 deps = ["Dates", "UUIDs"]
-git-tree-sha1 = "d9cfc07e1d1a8985aa9d03870d642b5d7ab2cf33"
+git-tree-sha1 = "e55e357772dd3b17e104c5a121e525c6f2173586"
 registries = "General"
 uuid = "ec057cc2-7a8d-4b58-b3b3-92acb9f63b42"
-version = "2.12.1"
+version = "2.13.1"
 
     [deps.StructUtils.extensions]
     StructUtilsDBInterfaceExt = ["DBInterface", "Tables"]
@@ -835,10 +835,10 @@ version = "0.11.3"
 
 [[deps.URIs]]
 deps = ["Serialization"]
-git-tree-sha1 = "ee4b889033ad0f46b3f32b0f43dd3609494beaed"
+git-tree-sha1 = "0a90f22045ab5e6a76b04698c74588ccd96de0a8"
 registries = "General"
 uuid = "5c2747f8-b7ea-4ff2-ba2e-563bfd36b1d4"
-version = "1.8.0"
+version = "1.8.1"
 
 [[deps.UUIDs]]
 deps = ["Random", "SHA"]
