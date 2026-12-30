@@ -3,7 +3,7 @@ using Pkg
 using BinaryBuilderBase: sanitize
 
 name = "LibSSH2"
-version = v"1.11.104"
+version = v"1.11.105"
 upstream = VersionNumber(version.major, version.minor, version.patch÷100)
 # Collection of sources required to build LibSSH2
 sources = [
@@ -16,7 +16,10 @@ sources = [
 script = raw"""
 cd $WORKSPACE/srcdir/libssh2*
 
-# Security patches from https://udd.debian.org/patches.cgi?src=libssh2&version=1.11.1-5
+# Security patches from https://udd.debian.org/patches.cgi?src=libssh2&version=1.11.1-6
+# (`CVE-*` and `libssh-unconst-backport`), and backports from upstream's master branch of
+# fixes that have no CVE (`upstream-*`). Drop them all with the next upstream release.
+# `yggdrasil-*` is our own fix; drop it when upstream has one.
 for f in ${WORKSPACE}/srcdir/patches/*.patch; do
     atomic_patch -p1 "${f}"
 done
