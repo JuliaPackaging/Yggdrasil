@@ -36,11 +36,12 @@ cmake -S solver -B build -G Ninja \
 cmake --build build -j ${nproc}
 cmake --install build
 
-install_license LICENSE
 install_license solver/third_party/LICENSE-Apache-2.0.txt
 install_license solver/third_party/LICENSE-hsl_ma97d.txt
-install_license solver/third_party/metis/LICENSE
 install_license solver/third_party/gklib/LICENSE.txt
+# Last, so that no other file named LICENSE replaces it. The one of METIS is
+# in share/doc/smf/third_party.
+install_license LICENSE
 """
 
 # libc++ with C++20's std::bit_cast and std::span
