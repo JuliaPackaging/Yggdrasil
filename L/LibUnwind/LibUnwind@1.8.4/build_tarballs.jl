@@ -3,8 +3,9 @@ using BinaryBuilderBase: sanitize
 
 name = "LibUnwind"
 version = v"1.8.4"
-# The JLL version is ahead of upstream: 1.8.5 raised julia_compat, 1.8.6 added the backported fixes
-ygg_version = v"1.8.6"
+# The JLL version is ahead of upstream: 1.8.5 raised julia_compat, 1.8.6 added the backported fixes,
+# 1.8.7 made `.debug_frame` work
+ygg_version = v"1.8.7"
 
 # Collection of sources required to build libunwind
 sources = [
@@ -47,6 +48,12 @@ for fix in \
     eh-valid-mask
 do
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/libunwind-${fix}.patch
+done
+
+# Make `--enable-debug_frame` work. Only the lock is an upstream commit: upstream's fix
+# for load-offset breaks the ABI, and remember-missing isn't fixed there.
+for fix in load-offset lock remember-missing; do
+    atomic_patch -p1 ${WORKSPACE}/srcdir/patches/libunwind-debug-frame-${fix}.patch
 done
 
 if [[ ${bb_full_target} == *-sanitize+memory* ]]; then

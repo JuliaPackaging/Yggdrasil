@@ -1,0 +1,132 @@
+dwarf: find the FDEs in .debug_frame again
+Upstream fixed this in 62dfb323 and cf8cd46d, which break the ABI: https://github.com/libunwind/libunwind/commit/62dfb323390c0b81dc1b9777258fc4f4080cb254
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] dwarf: find the FDEs in .debug_frame again
+
+load_debug_frame() set load_offset to segbase - p_vaddr, and
+dwarf_search_unwind_table() looks up ip - segbase - load_offset. That
+subtracts the load address twice, or adds the link address of a non-PIE
+executable. So no lookup in .debug_frame ever found the right entry.
+
+Upstream reverted the two commits that added load_offset, which also
+removes the field from the public struct unw_dyn_info_t. Keep the field, so
+that the ABI stays the same, and set it to 0.
+---
+ include/dwarf.h                 |  2 --
+ src/dwarf/Gfind_proc_info-lsb.c | 34 ++++++----------------------------
+ 2 files changed, 6 insertions(+), 30 deletions(-)
+
+diff --git a/include/dwarf.h b/include/dwarf.h
+index 4fd1dba..3fc6bce 100644
+--- a/include/dwarf.h
++++ b/include/dwarf.h
+@@ -371,8 +371,6 @@ struct unw_debug_frame_list
+     /* The start (inclusive) and end (exclusive) of the described region.  */
+     unw_word_t start;
+     unw_word_t end;
+-    /* ELF load offset */
+-    unw_word_t load_offset;
+     /* The debug frame itself.  */
+     char *debug_frame;
+     size_t debug_frame_size;
+diff --git a/src/dwarf/Gfind_proc_info-lsb.c b/src/dwarf/Gfind_proc_info-lsb.c
+index 4268c2a..75f35f3 100644
+--- a/src/dwarf/Gfind_proc_info-lsb.c
++++ b/src/dwarf/Gfind_proc_info-lsb.c
+@@ -107,18 +107,13 @@ linear_search (unw_addr_space_t as, unw_word_t ip,
+ /* XXX: Could use mmap; but elf_map_image keeps tons mapped in.  */
+ 
+ static int
+-load_debug_frame (const char *file, char **buf, size_t *bufsize, int is_local,
+-                  unw_word_t segbase, unw_word_t *load_offset)
++load_debug_frame (const char *file, char **buf, size_t *bufsize, int is_local)
+ {
+   struct elf_image ei;
+-  Elf_W (Ehdr) *ehdr;
+-  Elf_W (Phdr) *phdr;
+   Elf_W (Shdr) *shdr;
+-  int i;
+   int ret;
+ 
+   ei.image = NULL;
+-  *load_offset = 0;
+ 
+   ret = elf_w (load_debuginfo) (file, &ei, is_local);
+   if (ret != 0)
+@@ -201,19 +196,6 @@ load_debug_frame (const char *file, char **buf, size_t *bufsize, int is_local,
+     }
+ #endif
+ 
+-  ehdr = ei.image;
+-  phdr = elf_w (program_header_table) (&ei);
+-
+-  for (i = 0; phdr && i < ehdr->e_phnum; ++i)
+-    if (phdr[i].p_type == PT_LOAD)
+-      {
+-        *load_offset = segbase - phdr[i].p_vaddr;
+-
+-        Debug (4, "%s load offset is 0x%zx\n", file, *load_offset);
+-
+-        break;
+-      }
+-
+   mi_munmap(ei.image, ei.size);
+   return 0;
+ }
+@@ -257,8 +239,8 @@ find_binary_for_address (unw_word_t ip, char *name, size_t name_size)
+    pointer to debug frame descriptor, or zero if not found.  */
+ 
+ static struct unw_debug_frame_list *
+-locate_debug_info (unw_addr_space_t as, unw_word_t addr, unw_word_t segbase,
+-                   const char *dlname, unw_word_t start, unw_word_t end)
++locate_debug_info (unw_addr_space_t as, unw_word_t addr, const char *dlname,
++                   unw_word_t start, unw_word_t end)
+ {
+   struct unw_debug_frame_list *w, *fdesc = 0;
+   char path[PATH_MAX];
+@@ -266,7 +248,6 @@ locate_debug_info (unw_addr_space_t as, unw_word_t addr, unw_word_t segbase,
+   int err;
+   char *buf;
+   size_t bufsize;
+-  unw_word_t load_offset;
+ 
+   /* First, see if we loaded this frame already.  */
+ 
+@@ -293,8 +274,7 @@ locate_debug_info (unw_addr_space_t as, unw_word_t addr, unw_word_t segbase,
+   else
+     name = (char*) dlname;
+ 
+-  err = load_debug_frame (name, &buf, &bufsize, as == unw_local_addr_space,
+-                          segbase, &load_offset);
++  err = load_debug_frame (name, &buf, &bufsize, as == unw_local_addr_space);
+ 
+   if (!err)
+     {
+@@ -307,7 +287,6 @@ locate_debug_info (unw_addr_space_t as, unw_word_t addr, unw_word_t segbase,
+ 
+       fdesc->start = start;
+       fdesc->end = end;
+-      fdesc->load_offset = load_offset;
+       fdesc->debug_frame = buf;
+       fdesc->debug_frame_size = bufsize;
+       fdesc->index = NULL;
+@@ -486,8 +465,7 @@ dwarf_find_debug_frame (int found, unw_dyn_info_t *di_debug, unw_word_t ip,
+ 
+   Debug (15, "Trying to find .debug_frame for %s\n", obj_name);
+ 
+-  fdesc = locate_debug_info (unw_local_addr_space, ip, segbase, obj_name, start,
+-                             end);
++  fdesc = locate_debug_info (unw_local_addr_space, ip, obj_name, start, end);
+ 
+   if (!fdesc)
+     {
+@@ -545,7 +523,7 @@ dwarf_find_debug_frame (int found, unw_dyn_info_t *di_debug, unw_word_t ip,
+   di->format = UNW_INFO_FORMAT_TABLE;
+   di->start_ip = fdesc->start;
+   di->end_ip = fdesc->end;
+-  di->load_offset = fdesc->load_offset;
++  di->load_offset = 0;          /* segbase already is the load address */
+   di->u.ti.name_ptr = (unw_word_t) (uintptr_t) obj_name;
+   di->u.ti.table_data = (unw_word_t *) fdesc;
+   di->u.ti.table_len = sizeof (*fdesc) / sizeof (unw_word_t);
