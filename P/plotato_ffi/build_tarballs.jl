@@ -3,13 +3,13 @@
 using BinaryBuilder
 
 name = "plotato_ffi"
-version = v"0.6.0"
+version = v"0.9.0"
 
 # Collection of sources required to complete build
 sources = [
     GitSource(
         "https://github.com/cvanelteren/plotato.git",
-        "71235990a1da4fdb5aed2a91fd0c9f75b56f321e",
+        "7a5e998def4504b355d076bb796e63d64b45f652",
     ),
 ]
 
