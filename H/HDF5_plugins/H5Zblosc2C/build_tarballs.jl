@@ -6,9 +6,6 @@ include("../common.jl")
 # C implementation of the HDF5 BLOSC2 filter from HDFGroup/hdf5_plugins
 name = "H5Zblosc2C"
 version = hdf5_plugins_version
-# Blosc2_jll moved to a new major version (302); a compat change needs a new JLL version.
-# 2.2.2: relaxed the HDF5_jll compat to "2.2.3" (see common.jl)
-ygg_version = v"2.2.2"
 
 sources = hdf5_plugins_sources()
 
@@ -24,5 +21,5 @@ products = [
 dependencies = hdf5_plugin_dependencies(platforms,
     Dependency("Blosc2_jll"; compat="302.500.0"))
 
-build_tarballs(ARGS, name, ygg_version, sources, script, platforms, products, dependencies;
+build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
                julia_compat="1.10")

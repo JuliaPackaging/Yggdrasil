@@ -5,7 +5,7 @@ include("../common.jl")
 
 # C implementation of the HDF5 BZIP2 filter from HDFGroup/hdf5_plugins
 name = "H5Zbzip2C"
-version = hdf5_plugins_ygg_version
+version = hdf5_plugins_version
 
 sources = hdf5_plugins_sources()
 
