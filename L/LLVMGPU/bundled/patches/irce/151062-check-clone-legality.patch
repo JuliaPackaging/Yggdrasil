@@ -1,0 +1,18 @@
+diff --git a/lib/Transforms/Utils/LoopConstrainer.cpp b/lib/Transforms/Utils/LoopConstrainer.cpp
+index cd4228d9f..885f1ae10 100644
+--- a/lib/Transforms/Utils/LoopConstrainer.cpp
++++ b/lib/Transforms/Utils/LoopConstrainer.cpp
+@@ -755,6 +755,13 @@ bool LoopConstrainer::run() {
+   const SCEVConstant *MinusOneS =
+       cast<SCEVConstant>(SE.getConstant(IVTy, -1, true /* isSigned */));
+ 
++  if ((NeedsPreLoop || NeedsPostLoop) &&
++      !OriginalLoop.isSafeToCloneConditionally()) {
++    LLVM_DEBUG(dbgs() << "cannot clone loop " << OriginalLoop.getName()
++                      << " because it is not safe to clone.\n");
++    return false;
++  }
++
+   if (NeedsPreLoop) {
+     const SCEV *ExitPreLoopAtSCEV = nullptr;
+ 

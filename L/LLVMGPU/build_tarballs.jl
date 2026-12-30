@@ -6,7 +6,7 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "LLVMGPU"
-version = v"1.6.2"
+version = v"1.6.3"
 llvm_version = v"23.1.4"
 
 # This JLL ships `libLLVMGPU`, a shared library that statically links a patched
@@ -37,7 +37,7 @@ mv llvm-project-* llvm-project
 LLVM_SRCDIR=${WORKSPACE}/srcdir/llvm-project/llvm
 install_license ${LLVM_SRCDIR}/LICENSE.TXT
 
-# The patches are copies of those of the back-end recipes, which describe what
+# Most patches are copies of those of the back-end recipes, which describe what
 # each of them does; keep them in sync. They are applied in the same order, and
 # from the same directory, as there (NVPTX and SPIR-V from `llvm/`, AMDGPU from
 # the monorepo root):
@@ -59,6 +59,11 @@ install_license ${LLVM_SRCDIR}/LICENSE.TXT
 #   for every target, not only AMDGPU), the si-pre-emit-peephole and usub_sat
 #   fixes, endpgm in divergent code, and the `i128:64` ABI name.
 # - SPIRV_LLVM_Backend: building with an old macOS SDK, and its back-end fixes.
+# The irce patches are only here, as the other recipes don't run that pass. They
+# keep inductive range check elimination from splitting a loop with a convergent
+# operation, e.g. a barrier, at an iteration that differs between threads, which
+# deadlocks them (llvm/llvm-project#151062 and the changes it builds on, without
+# #217916, which relaxes the check for token values).
 cd ${LLVM_SRCDIR}
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/no-process-wide-handlers.patch
 for f in lower-allocas-to-local-as escape-debug-str-comments \
@@ -77,6 +82,10 @@ for f in avoid_builtin_available minmax_i1 nested_aggregate_insertvalue \
          clamp_access_alignment merge_terminators \
          nested_types_constant_aggregates; do
     atomic_patch -p1 ${WORKSPACE}/srcdir/patches/spirv/${f}.patch
+done
+for f in 211089-discard-speculative-expansions 217884-factor-out-clone-legality \
+         151062-check-clone-legality; do
+    atomic_patch -p1 ${WORKSPACE}/srcdir/patches/irce/${f}.patch
 done
 cd ${WORKSPACE}/srcdir/llvm-project
 for f in 214518-i128-datalayout-default 215829-amdgpu-fix-si-pre-emit-peephole-scc \
