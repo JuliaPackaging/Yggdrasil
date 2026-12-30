@@ -41,7 +41,7 @@ function build_abort_std(ARGS, version, commit, rustup_source)
     sources = [
         rustup_source,
         ArchiveSource("https://static.rust-lang.org/dist/rustc-$(version)-src.tar.xz",
-                      "de002ee301c1b7422b0a7b09d7c4cb4924cd3224e6cfb24f065dad786dd3ed12"),
+                      "90dab90b8084eb57c35ae2b1d0b70c8e5138ace6023b22c60a5a400f586f63b2"),
         DirectorySource("./bundled"),
     ]
     script = "version=$(version)\ncommit=$(commit)\n" * abort_std_script
