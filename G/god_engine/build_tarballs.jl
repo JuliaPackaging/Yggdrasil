@@ -37,14 +37,18 @@ fi
 install_license LICENSE NOTICE
 """
 
-platforms = supported_platforms()
+# CompilerSupportLibraries_jll 1.0.5 has nothing for these two.
+platforms = filter(p -> arch(p) != "riscv64" && !(Sys.isfreebsd(p) && arch(p) == "aarch64"), supported_platforms())
 
 products = [
     ExecutableProduct("god-cli", :god_cli),
     LibraryProduct("libgod_engine", :libgod_engine),
 ]
 
-dependencies = Dependency[]
+dependencies = [
+    # Rust links to libgcc_s for unwinding on Linux and FreeBSD. Julia 1.10.0 ships version 1.0.5.
+    Dependency("CompilerSupportLibraries_jll"; compat="1.0.5", platforms=filter(p -> Sys.islinux(p) || Sys.isfreebsd(p), platforms)),
+]
 
 # GrammarOfData.jl needs Julia 1.10, and it is the package that uses this one.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
