@@ -1,5 +1,12 @@
-include("../common.jl")
+using BinaryBuilder2
 
-build_csl(ARGS, v"1.2.0"; preferred_gcc_version=v"13", unix_staticlibs=false, windows_staticlibs=true, julia_compat="1.12")
+include("../common_bb2.jl")
 
-# Build trigger: 0
+# CompilerSupportLibraries for Julia 1.12 with GCC 13's runtime libraries, also for
+# libgfortran 3 and 4
+build_csl_bb2(v"1.2.1";
+    gcc_major = p -> 13,
+    unix_staticlibs = false,
+    julia_compat = "1.12",
+    libgfortran_versions = [3, 4, 5],
+)
