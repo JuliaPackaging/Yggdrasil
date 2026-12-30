@@ -1,0 +1,22 @@
+driver-aarch64: Fix `aarch64-linux => aarch64-apple` cross compile
+
+Select the driver code that detects the CPU with `sysctlbyname()` by whether the host
+runs macOS (`__APPLE__`), not by whether the target is Mach-O: a compiler that runs on
+aarch64 Linux reads `/proc/cpuinfo` whatever it targets.
+
+Like Elliot Saba's GCC 14 patch (gcc-1403).
+
+diff --git a/gcc/config/aarch64/driver-aarch64.c b/gcc/config/aarch64/driver-aarch64.c
+index 4d213cc..fa83aa9 100644
+--- a/gcc/config/aarch64/driver-aarch64.c
++++ b/gcc/config/aarch64/driver-aarch64.c
+@@ -29,3 +29,3 @@
+ 
+-#if TARGET_MACHO
++#if defined(__APPLE__)
+ # include <sys/types.h>
+@@ -35,3 +35,3 @@
+ 
+-#if TARGET_MACHO
++#if defined(__APPLE__)
+ 
