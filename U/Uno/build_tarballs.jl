@@ -4,12 +4,12 @@ using BinaryBuilder, Pkg
 
 name = "Uno"
 
-version = v"3.0.0"
+version = v"3.0.1"
 
 sources = [
     GitSource(
         "https://github.com/cvanaret/Uno.git",
-        "283f3b15f4150d74c39d3e2e608e38f01c7750dd";
+        "9d631f683256521b4f0990b98aadf91774345a32";
         tag = "v$(version)",
     ),
 ]
@@ -88,7 +88,7 @@ dependencies = [
     Dependency(PackageSpec(name="HiGHS_jll", uuid="8fd58aa0-07eb-5a78-9b36-339c94fd15ea"), compat="=1.16.0"),
     Dependency(PackageSpec(name="HSL_jll", uuid="017b0a0e-03f4-516a-9b91-836bbd1904dd")),
     Dependency(PackageSpec(name="METIS_jll", uuid="d00139f3-1899-568f-a2f0-47f597d42d70")),
-    Dependency(PackageSpec(name="ASL2_jll", uuid="2f3db21a-0c85-5023-a422-9ffa9a70cfd3"), compat="2025.11.21"),
+    Dependency(PackageSpec(name="ASL2_jll", uuid="2f3db21a-0c85-5023-a422-9ffa9a70cfd3"), compat="2026.11.11"),
     Dependency(PackageSpec(name="MUMPS_seq_jll", uuid="d7ed1dd3-d0ae-5e8e-bfb4-87a502085b8d"), compat="~500.900.100"),
     Dependency(PackageSpec(name="SPRAL_jll", uuid="319450e9-13b8-58e8-aa9f-8fd1420848ab")),
     Dependency(PackageSpec(name="libblastrampoline_jll", uuid="8e850b90-86db-534c-a0d3-1478176c7d93"), compat="5.4.0"),
