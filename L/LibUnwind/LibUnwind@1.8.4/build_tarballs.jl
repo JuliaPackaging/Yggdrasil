@@ -3,8 +3,8 @@ using BinaryBuilderBase: sanitize
 
 name = "LibUnwind"
 version = v"1.8.4"
-# Raising julia_compat needs a new JLL version: compat bounds cannot tell build numbers apart
-ygg_version = v"1.8.5"
+# The JLL version is ahead of upstream: 1.8.5 raised julia_compat, 1.8.6 added the backported fixes
+ygg_version = v"1.8.6"
 
 # Collection of sources required to build libunwind
 sources = [
@@ -26,6 +26,28 @@ if [[ ${target} == aarch64-linux-musl ]]; then
     popd
 fi
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/libunwind-disable-initial-exec-tls.patch
+
+# Memory-safety and crash fixes from libunwind 1.10.0 that are missing from 1.8.4.
+# coredump-program-headers is our own, 1.10.0 removed the code it fixes.
+# The order matters, several of these change the same files.
+for fix in \
+    minidebuginfo-allocator \
+    section-table-overflow \
+    dwarf-getfp \
+    riscv-getfp \
+    debug-frame-bounds \
+    dynamic-symbol-bounds \
+    coredump-note-bounds \
+    coredump-empty-filename \
+    aarch64-sigreturn-match \
+    aarch64-signal-records \
+    aarch64-vg-location \
+    eh-frame-hdr-no-table \
+    coredump-program-headers \
+    eh-valid-mask
+do
+    atomic_patch -p1 ${WORKSPACE}/srcdir/patches/libunwind-${fix}.patch
+done
 
 if [[ ${bb_full_target} == *-sanitize+memory* ]]; then
     # Install msan runtime (for clang)
