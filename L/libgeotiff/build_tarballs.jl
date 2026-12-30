@@ -1,7 +1,7 @@
 using BinaryBuilder, Pkg
 
 name = "libgeotiff"
-upstream_version = v"1.7.4"
+upstream_version = v"1.7.5"
 version_offset = v"0.2.0"
 version = VersionNumber(upstream_version.major * 100 + version_offset.major,
                         upstream_version.minor * 100 + version_offset.minor,
@@ -10,7 +10,8 @@ version = VersionNumber(upstream_version.major * 100 + version_offset.major,
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/OSGeo/libgeotiff.git",
-        "96024f677642486f97cac43659bef57f4ed0590b"),
+        "30af28d73aa19fa13f0b3ae7f3831fda33eca4f3";
+        tag="$(upstream_version)"),
 ]
 
 # Bash recipe for building across all platforms
@@ -47,10 +48,10 @@ products = [
 
 # Dependencies that must be installed before this package can be built
 dependencies = [
-    Dependency("JpegTurbo_jll"; compat="3.1.1"),
+    Dependency("JpegTurbo_jll"; compat="3.2.2"),
     Dependency("LibCURL_jll"; compat="7.73,8"),
-    Dependency("Libtiff_jll"; compat="4.7.1"),
-    Dependency("PROJ_jll"; compat="902.500.100"),
+    Dependency("Libtiff_jll"; compat="4.7.3"),
+    Dependency("PROJ_jll"; compat="902.900.100"),
     Dependency("Zlib_jll"; compat="1.2.12"),
 ]
 
