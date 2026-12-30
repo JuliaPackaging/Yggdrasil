@@ -4,11 +4,11 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "smf"
-version = v"0.3.5"
+version = v"0.3.6"
 
 sources = [
     GitSource("https://github.com/danlil240/smf-solver.git",
-              "0d260e96ddc2cd8b14924c8cdb4659c49b2dbc74"; tag="v$(version)"),
+              "e9524c32970dc6556e7f03d05bf93881e5afe055"; tag="v$(version)"),
 ]
 
 script = raw"""
@@ -38,6 +38,7 @@ cmake --install build
 
 install_license LICENSE
 install_license solver/third_party/LICENSE-Apache-2.0.txt
+install_license solver/third_party/LICENSE-hsl_ma97d.txt
 install_license solver/third_party/metis/LICENSE
 install_license solver/third_party/gklib/LICENSE.txt
 """
