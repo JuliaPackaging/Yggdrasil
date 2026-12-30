@@ -1,13 +1,13 @@
 using BinaryBuilder, Pkg
 
 name = "VTK_julia"
-version = v"0.1.0"
+version = v"0.2.0"
 
 sources = [
     GitSource(
         "https://github.com/ffrancesco94/VTK_cxxwrap.git",
-        "c4e77590ee854480821233058304bf30fbfb5f21";
-        tag="v$(version)+vtk9.7",
+        "14aaafb11e8dea70b3ea18f490fff237eaa92544";
+        tag="v0.2.0+vtk9.7",
     ),
 ]
 
