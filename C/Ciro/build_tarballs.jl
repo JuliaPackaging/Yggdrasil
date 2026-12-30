@@ -1,10 +1,12 @@
 using BinaryBuilder, Pkg
 
 name = "Ciro"
-version = v"0.1.0"
+# Ciro_jll is versioned independently from the Ciro.jl package; the major
+# tracks the native ABI (first public ABI = 1).
+version = v"1.0.0"
 
 sources = [
-    GitSource("https://github.com/AbrJA/Ciro.jl.git", "d0e553fb7f41c1298f4e03a05e8a900a20304773"),
+    GitSource("https://github.com/AbrJA/Ciro.jl.git", "3185bfb39a506af4ee14c4cafd1c2d9192c6fac5"),
 ]
 
 script = raw"""
