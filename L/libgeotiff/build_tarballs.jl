@@ -56,5 +56,6 @@ dependencies = [
 ]
 
 # Build the tarballs, and possibly a `build.jl` as well.
+# PROJ_jll is built with GCC 11, and we need a libstdc++ at least as new to link against it
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-    julia_compat="1.6", preferred_gcc_version=v"8")
+    julia_compat="1.10", preferred_gcc_version=v"11")
