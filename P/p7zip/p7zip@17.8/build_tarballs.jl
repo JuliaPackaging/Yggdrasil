@@ -5,14 +5,14 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "p7zip"
 # Upstream uses CalVer
-upstream_version = "26.06"
+upstream_version = "26.07"
 compact_version = replace(upstream_version, "."=>"")
-version = v"17.8.6"
+version = v"17.8.7"
 
 # Collection of sources required to build p7zip
 sources = [
     ArchiveSource("https://github.com/ip7z/7zip/releases/download/$(upstream_version)/7z$(compact_version)-src.tar.xz",
-                  "a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4";
+                  "f1ed25ecc098873afa6de38ebc19c796920f43b28521cd93019a4141da9bebe7";
                   unpack_target="7z"),
 ]
 
