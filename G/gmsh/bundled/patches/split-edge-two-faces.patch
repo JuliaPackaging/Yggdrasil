@@ -1,0 +1,12 @@
+Do not split an edge that does not have exactly two faces
+--- a/src/mesh/BDS.cpp
++++ b/src/mesh/BDS.cpp
+@@ -776,6 +776,8 @@
+   BDS_Point *p1 = e->p1;
+   BDS_Point *p2 = e->p2;
+ 
++  if(e->numfaces() != 2) return false;
++
+   e->oppositeof(op);
+   if(!op[0] || !op[1]) return false;
+ 
