@@ -7,12 +7,12 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "Kiwi"
-version = v"0.25.0"
+version = v"0.26.0"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/bab2min/Kiwi.git",
-              "6ffacb7c59da6fabf3cc7a6e6ee3652126fc6004"; tag="v$(version)"),
+              "15e2036afdbf2c81164417685457054a01b50260"; tag="v$(version)"),
     # Header-only B-tree fork vendored by Kiwi as a git submodule; no JLL exists.
     GitSource("https://github.com/bab2min/cpp-btree.git",
               "226ce3aed24702bef1b03dba4b3cb55bc0bf31dd"),
