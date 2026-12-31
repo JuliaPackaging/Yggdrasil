@@ -54,6 +54,9 @@ install_license LICENSE-APACHE LICENSE-MIT NOTICE.md
 """
 
 platforms = supported_platforms()
+# iceoryx2 doesn't compile: 32-bit `time_t` mismatches in its POSIX layer
+filter!(p -> !(libc(p) == "musl" && nbits(p) == 32), platforms)
+filter!(p -> !(Sys.iswindows(p) && nbits(p) == 32), platforms)
 
 products = [
     LibraryProduct("libiceoryx2_ffi_c", :libiceoryx2_ffi_c),
