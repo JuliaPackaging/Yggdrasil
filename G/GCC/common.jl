@@ -59,6 +59,13 @@ for f in $(find . -name configure); do
     sed -i.bak -e 's&is_cross_compiler=no&is_cross_compiler=yes&g' "${f}"
 done
 
+# Make all static target libraries PIC (`--with-pic` breaks `libgomp.a`, as it also defines `PIC`)
+if [[ "${target}" == *-linux-* || "${target}" == *-freebsd* ]]; then
+    export CFLAGS_FOR_TARGET="-g -O2 -fPIC"
+    export CXXFLAGS_FOR_TARGET="-g -O2 -fPIC"
+    export FCFLAGS="-g -O2 -fPIC"
+fi
+
 GCC_CONF_ARGS=()
 
 ## Architecture-dependent arguments
