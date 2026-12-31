@@ -7,12 +7,12 @@ include(joinpath(YGGDRASIL_DIR, "fancy_toys.jl"))
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "Kiwi"
-version = v"0.25.0"
+version = v"0.26.0"
 
 # Collection of sources required to complete build
 sources = [
     GitSource("https://github.com/bab2min/Kiwi.git",
-              "6ffacb7c59da6fabf3cc7a6e6ee3652126fc6004"; tag="v$(version)"),
+              "15e2036afdbf2c81164417685457054a01b50260"; tag="v$(version)"),
     # Header-only B-tree fork vendored by Kiwi as a git submodule; no JLL exists.
     GitSource("https://github.com/bab2min/cpp-btree.git",
               "226ce3aed24702bef1b03dba4b3cb55bc0bf31dd"),
@@ -46,9 +46,10 @@ if [[ "${target}" == *-mingw32 ]]; then
     # encodes string table offsets above 9999999 in base64 ("string table overflow" otherwise).
     export CXXFLAGS="-Wa,-mbig-obj"
 fi
-if [[ "${target}" == x86_64-w64-mingw32 ]]; then
-    # Compiling CoNgramModel.cpp, Knlm.cpp and SkipBigramModel.cpp here takes up to 9.5, 5.3
-    # and 3.0 GB; with ${nproc} jobs CI killed cc1plus for lack of memory.
+if [[ "${target}" == x86_64-* ]]; then
+    # x86_64 builds every SIMD variant of the kernels: compiling CoNgramModel.cpp, Knlm.cpp and
+    # SkipBigramModel.cpp takes up to 9.5, 5.3 and 3.0 GB; with ${nproc} jobs CI killed cc1plus
+    # for lack of memory (mingw32 since v0.25, linux-gnu and linux-musl since v0.26).
     jobs=1
 fi
 
