@@ -3,12 +3,12 @@
 using BinaryBuilder
 
 name = "Xorg_xorgproto"
-version = v"2026.1"
+version = v"2026.2"
 
 # Collection of sources required to build xproto
 sources = [
     ArchiveSource("https://www.x.org/archive/individual/proto/xorgproto-$(version.major).$(version.minor).tar.gz",
-                  "7fa90e48cbaca6bc4c99d176e88c5c147ab0ed42358e14a0869ee9c8a610ae7e"),
+                  "0e015dd622e1e06fc6dade914623a4ab3438e2010d7462ac9b920b0b07de1ac1"),
 ]
 
 # Bash recipe for building across all platforms
