@@ -1,0 +1,79 @@
+dwarf: serialize .debug_frame loading with a lock
+https://github.com/libunwind/libunwind/commit/500d4cb58f07c4b6f55a035a94264913668aa6a6
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matt Turner <mattst88@gmail.com>
+Date: Fri, 25 Sep 2026 14:16:48 -0400
+Subject: [PATCH] dwarf: serialize .debug_frame loading with a lock
+
+dwarf_find_debug_frame adds entries to the address space's
+debug_frames list and builds each entry's FDE index on first use,
+without any locking. That is safe only when its callers run inside
+glibc's dl_iterate_phdr, which holds dl_load_write_lock across the
+callbacks. An application-supplied iterate_phdr function gives no such
+guarantee, and neither will _dl_find_object, which a following change
+uses to find the object containing an IP.
+
+A thread that finds fdesc->index set while another thread is still
+filling and sorting it binary-searches a zeroed index and parses a
+bogus FDE. With _dl_find_object, Gtest-concurrent under qemu-arm then
+fails with "only found 1 frames" or crashes with SIGSEGV. Racing
+threads can also lose each other's insertions into the list, leaking
+the entries.
+
+Take a lock around the whole lookup, blocking signals while it is held
+as elsewhere.
+
+unw_flush_cache still frees the list without the lock. That race is
+older than this change, and the lock would not fix it, since callers
+use the entries after the lock is dropped.
+
+(cherry picked from commit 500d4cb58f07c4b6f55a035a94264913668aa6a6)
+---
+ src/dwarf/Gfind_proc_info-lsb.c | 26 ++++++++++++++++++++++----
+ 1 file changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/src/dwarf/Gfind_proc_info-lsb.c b/src/dwarf/Gfind_proc_info-lsb.c
+index 75f35f3..e352c57 100644
+--- a/src/dwarf/Gfind_proc_info-lsb.c
++++ b/src/dwarf/Gfind_proc_info-lsb.c
+@@ -455,10 +455,10 @@ debug_frame_index_sort (struct unw_debug_frame_list *fdesc)
+     }
+ }
+ 
+-int
+-dwarf_find_debug_frame (int found, unw_dyn_info_t *di_debug, unw_word_t ip,
+-                        unw_word_t segbase, const char* obj_name,
+-                        unw_word_t start, unw_word_t end)
++static int
++find_debug_frame_locked (int found, unw_dyn_info_t *di_debug, unw_word_t ip,
++                         unw_word_t segbase, const char* obj_name,
++                         unw_word_t start, unw_word_t end)
+ {
+   unw_dyn_info_t *di = di_debug;
+   struct unw_debug_frame_list *fdesc;
+@@ -539,6 +539,24 @@ dwarf_find_debug_frame (int found, unw_dyn_info_t *di_debug, unw_word_t ip,
+   return found;
+ }
+ 
++/* Protects the debug_frames list and the FDE indexes of its entries.
++   Callers are not serialized by dl_iterate_phdr's lock. */
++static define_lock (debug_frame_lock);
++
++int
++dwarf_find_debug_frame (int found, unw_dyn_info_t *di_debug, unw_word_t ip,
++                        unw_word_t segbase, const char* obj_name,
++                        unw_word_t start, unw_word_t end)
++{
++  intrmask_t saved_mask;
++
++  lock_acquire (&debug_frame_lock, saved_mask);
++  found = find_debug_frame_locked (found, di_debug, ip, segbase, obj_name,
++                                   start, end);
++  lock_release (&debug_frame_lock, saved_mask);
++  return found;
++}
++
+ #endif /* CONFIG_DEBUG_FRAME */
+ 
+ #ifndef UNW_REMOTE_ONLY

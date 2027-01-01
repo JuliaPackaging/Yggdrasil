@@ -1,0 +1,37 @@
+dwarf: remember objects without a .debug_frame section
+https://github.com/libunwind/libunwind/pull/1178
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] dwarf: remember objects without a .debug_frame section
+
+load_debug_frame() is documented to succeed when the file contains no
+.debug_frame, and its callers handle a section of size 0, but it returned an
+error. The object was then not added to the debug_frames list, so its file
+was opened, mapped and searched again for every IP that is not in the
+register state cache, with signals blocked and debug_frame_lock held.
+---
+ src/dwarf/Gfind_proc_info-lsb.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/dwarf/Gfind_proc_info-lsb.c b/src/dwarf/Gfind_proc_info-lsb.c
+index e352c57..c9ea1f6 100644
+--- a/src/dwarf/Gfind_proc_info-lsb.c
++++ b/src/dwarf/Gfind_proc_info-lsb.c
+@@ -120,8 +120,15 @@ load_debug_frame (const char *file, char **buf, size_t *bufsize, int is_local)
+     return ret;
+ 
+   shdr = elf_w (find_section) (&ei, ".debug_frame");
+-  if (!shdr ||
+-      (shdr->sh_offset + shdr->sh_size > ei.size))
++  if (!shdr)
++    {
++      /* Let the caller remember this, else it reads the file every time.  */
++      mi_munmap(ei.image, ei.size);
++      *buf = NULL;
++      *bufsize = 0;
++      return 0;
++    }
++  if (shdr->sh_offset + shdr->sh_size > ei.size)
+     {
+       mi_munmap(ei.image, ei.size);
+       return 1;
