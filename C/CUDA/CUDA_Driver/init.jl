@@ -1,4 +1,14 @@
 
+if SYSTEM_DRIVER_ONLY
+    # The user disallows the compat driver: keep it out of LIBPATH, so that
+    # dependents and child processes don't load it either.
+    compat_libdir = dirname(libcuda_compat)
+    filter!(!=(compat_libdir), LIBPATH_list)
+    LIBPATH[] = join(filter(!=(compat_libdir), split(LIBPATH[], JLLWrappers.pathsep)), JLLWrappers.pathsep)
+    @debug "User disallows using forward-compatible driver."
+    return
+end
+
 # manual use of preferences, as we can't depend on additional packages in JLLs.
 CUDA_Driver_jll_uuid = Base.UUID("4ee394cb-3365-5eb0-8335-949819d2adfc")
 preferences = Base.get_preferences(CUDA_Driver_jll_uuid)
