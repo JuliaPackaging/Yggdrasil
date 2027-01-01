@@ -1,0 +1,1744 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Thu, 31 Dec 2026 12:07:16 +0000
+Subject: [PATCH] [AIE] Expand srem by a power of two
+
+It became a call of `__modsi3` or `__moddi3`. Take over the rule
+`srem_pow2_to_mask` of upstream LLVM's 4e200b58ff20
+(llvm/llvm-project#194673, by Alex MacLean), which is not in this LLVM, and
+use it. The mask of a constant divisor is computed in the rule, as
+`CSEMIRBuilder` has no fold for `G_ABS` here.
+
+Drop `div_rem_to_divrem`: its `G_SDIVREM` became two calls, also for
+operands whose division alone becomes shifts.
+
+As such an `srem` of i32 has no call any more, allow it in zero-overhead
+loops.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1679 (open). Its two commits are one patch here.
+
+ .../llvm/CodeGen/GlobalISel/CombinerHelper.h       |  11 +-
+ llvm/include/llvm/CodeGen/GlobalISel/Utils.h       |   7 +-
+ llvm/include/llvm/Target/GlobalISel/Combine.td     |  11 +-
+ llvm/lib/CodeGen/GlobalISel/CombinerHelper.cpp     |  49 ++-
+ llvm/lib/CodeGen/GlobalISel/Utils.cpp              |  12 +-
+ llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp |  23 +-
+ llvm/lib/Target/AIE/AIECombine.td                  |   6 +-
+ .../prelegalizercombiner-srem-by-pow2.mir          | 349 +++++++++++++++++
+ llvm/test/CodeGen/AIE/aie2/extract.ll              | 185 +++------
+ llvm/test/CodeGen/AIE/aie2/set.ll                  | 178 +++------
+ .../AIE/hardware-loops/zol-inline-ops-allowed.ll   |  65 ++--
+ llvm/test/CodeGen/AIE/srem-by-pow2.ll              | 428 +++++++++++++++++++++
+ 12 files changed, 1039 insertions(+), 285 deletions(-)
+ create mode 100644 llvm/test/CodeGen/AIE/GlobalISel/prelegalizercombiner-srem-by-pow2.mir
+ create mode 100644 llvm/test/CodeGen/AIE/srem-by-pow2.ll
+
+diff --git a/llvm/include/llvm/CodeGen/GlobalISel/CombinerHelper.h b/llvm/include/llvm/CodeGen/GlobalISel/CombinerHelper.h
+index cd0754d14799a455e7c285c0acf375da6800472a..549b02650ba90f51df75211a3c2dac94600d4973 100644
+--- a/llvm/include/llvm/CodeGen/GlobalISel/CombinerHelper.h
++++ b/llvm/include/llvm/CodeGen/GlobalISel/CombinerHelper.h
+@@ -535,9 +535,11 @@ public:
+   /// Check if operand \p OpIdx is undef.
+   bool matchOperandIsUndef(MachineInstr &MI, unsigned OpIdx) const;
+ 
+-  /// Check if operand \p OpIdx is known to be a power of 2.
+-  bool matchOperandIsKnownToBeAPowerOfTwo(MachineInstr &MI,
+-                                          unsigned OpIdx) const;
++  /// Check if operand \p MO is known to be a power of 2. When \p OrNegative
++  /// is true, also match operands whose negation is a power of 2 (i.e. whose
++  /// absolute value is a power of 2).
++  bool matchOperandIsKnownToBeAPowerOfTwo(const MachineOperand &MO,
++                                          bool OrNegative = false) const;
+ 
+   /// Erase \p MI
+   void eraseInst(MachineInstr &MI) const;
+@@ -753,6 +755,9 @@ public:
+   /// return expressions that implements it by shifting.
+   void applyUDivByPow2(MachineInstr &MI) const;
+ 
++  /// Combine G_SREM x, (+/-2^k) to a bias-and-mask sequence.
++  void applySimplifySRemByPow2(MachineInstr &MI) const;
++
+   // G_UMULH x, (1 << c)) -> x >> (bitwidth - c)
+   bool matchUMulHToLShr(MachineInstr &MI) const;
+   void applyUMulHToLShr(MachineInstr &MI) const;
+diff --git a/llvm/include/llvm/CodeGen/GlobalISel/Utils.h b/llvm/include/llvm/CodeGen/GlobalISel/Utils.h
+index da2742e089f8f27d8b51a0a28f04c8edc3df27c7..2c1f3fb0974d7ea2cf38947cc93db634a0a4d672 100644
+--- a/llvm/include/llvm/CodeGen/GlobalISel/Utils.h
++++ b/llvm/include/llvm/CodeGen/GlobalISel/Utils.h
+@@ -335,10 +335,13 @@ ConstantFoldICmp(unsigned Pred, const Register Op1, const Register Op2,
+ 
+ /// Test if the given value is known to have exactly one bit set. This differs
+ /// from computeKnownBits in that it doesn't necessarily determine which bit is
+-/// set.
++/// set. When \p OrNegative is true, the value is also considered a power of two
++/// if its negation is a power of two (i.e. its absolute value is a power of
++/// two).
+ LLVM_ABI bool
+ isKnownToBeAPowerOfTwo(Register Val, const MachineRegisterInfo &MRI,
+-                       GISelValueTracking *ValueTracking = nullptr);
++                       GISelValueTracking *ValueTracking = nullptr,
++                       bool OrNegative = false);
+ 
+ /// Returns true if \p Val can be assumed to never be a NaN. If \p SNaN is true,
+ /// this returns if \p Val can be assumed to never be a signaling NaN.
+diff --git a/llvm/include/llvm/Target/GlobalISel/Combine.td b/llvm/include/llvm/Target/GlobalISel/Combine.td
+index 98f70bc807ac182a922e456f7b2a9cf9724e2c0e..b74eda2de8c8f83f4635f4d4fc0ed9829b241b1d 100644
+--- a/llvm/include/llvm/Target/GlobalISel/Combine.td
++++ b/llvm/include/llvm/Target/GlobalISel/Combine.td
+@@ -621,8 +621,8 @@ def binop_left_to_zero: GICombineRule<
+ 
+ def urem_pow2_to_mask : GICombineRule<
+   (defs root:$root),
+-  (match (wip_match_opcode G_UREM):$root,
+-    [{ return Helper.matchOperandIsKnownToBeAPowerOfTwo(*${root}, 2); }]),
++  (match (G_UREM $dst, $x, $y):$root,
++    [{ return Helper.matchOperandIsKnownToBeAPowerOfTwo(${y}); }]),
+   (apply [{ Helper.applySimplifyURemByPow2(*${root}); }])
+ >;
+ 
+@@ -1251,6 +1251,13 @@ def srem_by_const : GICombineRule<
+    [{ return Helper.matchSDivOrSRemByConst(*${root}); }]),
+   (apply [{ Helper.applySDivOrSRemByConst(*${root}); }])>;
+ 
++def srem_pow2_to_mask : GICombineRule<
++  (defs root:$root),
++  (match (G_SREM $dst, $x, $y):$root,
++   [{ return Helper.matchOperandIsKnownToBeAPowerOfTwo(${y},
++                                                      /*OrNegative=*/true); }]),
++  (apply [{ Helper.applySimplifySRemByPow2(*${root}); }])>;
++
+ def intrem_combines : GICombineGroup<[urem_by_const, srem_by_const]>;
+ 
+ def reassoc_ptradd : GICombineRule<
+diff --git a/llvm/lib/CodeGen/GlobalISel/CombinerHelper.cpp b/llvm/lib/CodeGen/GlobalISel/CombinerHelper.cpp
+index 9db9d0291df83ee0de7c84c7c8213874c9798e4a..6ed3c8e222c5959851199670c7a1b053ffcb95f0 100644
+--- a/llvm/lib/CodeGen/GlobalISel/CombinerHelper.cpp
++++ b/llvm/lib/CodeGen/GlobalISel/CombinerHelper.cpp
+@@ -3103,10 +3103,9 @@ bool CombinerHelper::matchOperandIsUndef(MachineInstr &MI,
+          getOpcodeDef(TargetOpcode::G_IMPLICIT_DEF, MO.getReg(), MRI);
+ }
+ 
+-bool CombinerHelper::matchOperandIsKnownToBeAPowerOfTwo(MachineInstr &MI,
+-                                                        unsigned OpIdx) const {
+-  MachineOperand &MO = MI.getOperand(OpIdx);
+-  return isKnownToBeAPowerOfTwo(MO.getReg(), MRI, VT);
++bool CombinerHelper::matchOperandIsKnownToBeAPowerOfTwo(
++    const MachineOperand &MO, bool OrNegative) const {
++  return isKnownToBeAPowerOfTwo(MO.getReg(), MRI, VT, OrNegative);
+ }
+ 
+ void CombinerHelper::replaceInstWithFConstant(MachineInstr &MI,
+@@ -6051,6 +6050,48 @@ void CombinerHelper::applyUDivByPow2(MachineInstr &MI) const {
+   MI.eraseFromParent();
+ }
+ 
++void CombinerHelper::applySimplifySRemByPow2(MachineInstr &MI) const {
++  assert(MI.getOpcode() == TargetOpcode::G_SREM && "Expected SREM");
++  auto &SRem = cast<GBinOp>(MI);
++  Register Dst = SRem.getReg(0);
++  Register LHS = SRem.getLHSReg();
++  Register RHS = SRem.getRHSReg();
++  LLT Ty = MRI.getType(Dst);
++  LLT ShiftAmtTy = getTargetLowering().getPreferredShiftAmountTy(Ty);
++
++  // Effectively we want to lower G_SREM %lhs, %rhs, where %rhs is +/- a power
++  // of 2, to the following branch-free bias-and-mask version:
++  //
++  // %abs = G_ABS %rhs
++  // %mask = G_SUB %abs, 1
++  // %sign = G_ASHR %lhs, $(bitwidth - 1)
++  // %bias = G_AND %sign, %mask
++  // %biased = G_ADD %lhs, %bias
++  // %masked = G_AND %biased, %mask
++  // %res = G_SUB %masked, %bias
++  //
++  // The bias adds (|%rhs| - 1) for negative %lhs, correcting rounding towards
++  // zero (instead of towards -inf that a plain mask would give). The mask of a
++  // constant divisor is a single G_CONSTANT. CSEMIRBuilder does not fold G_ABS,
++  // so it is computed here.
++
++  unsigned BitWidth = Ty.getScalarSizeInBits();
++  Register Mask;
++  if (auto Divisor = getIConstantVRegVal(RHS, MRI)) {
++    Mask = Builder.buildConstant(Ty, Divisor->abs() - 1).getReg(0);
++  } else {
++    auto AbsRHS = Builder.buildAbs(Ty, RHS);
++    Mask = Builder.buildSub(Ty, AbsRHS, Builder.buildConstant(Ty, 1)).getReg(0);
++  }
++  auto BWMinusOne = Builder.buildConstant(ShiftAmtTy, BitWidth - 1);
++  auto Sign = Builder.buildAShr(Ty, LHS, BWMinusOne);
++  auto Bias = Builder.buildAnd(Ty, Sign, Mask);
++  auto Biased = Builder.buildAdd(Ty, LHS, Bias);
++  auto Masked = Builder.buildAnd(Ty, Biased, Mask);
++  Builder.buildSub(Dst, Masked, Bias);
++  MI.eraseFromParent();
++}
++
+ bool CombinerHelper::matchUMulHToLShr(MachineInstr &MI) const {
+   assert(MI.getOpcode() == TargetOpcode::G_UMULH);
+   Register RHS = MI.getOperand(2).getReg();
+diff --git a/llvm/lib/CodeGen/GlobalISel/Utils.cpp b/llvm/lib/CodeGen/GlobalISel/Utils.cpp
+index 15e81f5773b69e81e05e372ebc8d28eeea65ffa8..69a57324cd07d30271eb651bd987a3f7a19ea2a4 100644
+--- a/llvm/lib/CodeGen/GlobalISel/Utils.cpp
++++ b/llvm/lib/CodeGen/GlobalISel/Utils.cpp
+@@ -1115,7 +1115,7 @@ llvm::ConstantFoldICmp(unsigned Pred, const Register Op1, const Register Op2,
+ }
+ 
+ bool llvm::isKnownToBeAPowerOfTwo(Register Reg, const MachineRegisterInfo &MRI,
+-                                  GISelValueTracking *VT) {
++                                  GISelValueTracking *VT, bool OrNegative) {
+   std::optional<DefinitionAndSourceRegister> DefSrcReg =
+       getDefSrcRegIgnoringCopies(Reg, MRI);
+   if (!DefSrcReg)
+@@ -1124,11 +1124,15 @@ bool llvm::isKnownToBeAPowerOfTwo(Register Reg, const MachineRegisterInfo &MRI,
+   const MachineInstr &MI = *DefSrcReg->MI;
+   const LLT Ty = MRI.getType(Reg);
+ 
++  auto IsPow2 = [OrNegative](const APInt &V) {
++    return V.isPowerOf2() || (OrNegative && V.isNegatedPowerOf2());
++  };
++
+   switch (MI.getOpcode()) {
+   case TargetOpcode::G_CONSTANT: {
+     unsigned BitWidth = Ty.getScalarSizeInBits();
+     const ConstantInt *CI = MI.getOperand(1).getCImm();
+-    return CI->getValue().zextOrTrunc(BitWidth).isPowerOf2();
++    return IsPow2(CI->getValue().zextOrTrunc(BitWidth));
+   }
+   case TargetOpcode::G_SHL: {
+     // A left-shift of a constant one will have exactly one bit set because
+@@ -1154,7 +1158,7 @@ bool llvm::isKnownToBeAPowerOfTwo(Register Reg, const MachineRegisterInfo &MRI,
+     // TODO: Probably should have a recursion depth guard since you could have
+     // bitcasted vector elements.
+     for (const MachineOperand &MO : llvm::drop_begin(MI.operands()))
+-      if (!isKnownToBeAPowerOfTwo(MO.getReg(), MRI, VT))
++      if (!isKnownToBeAPowerOfTwo(MO.getReg(), MRI, VT, OrNegative))
+         return false;
+ 
+     return true;
+@@ -1165,7 +1169,7 @@ bool llvm::isKnownToBeAPowerOfTwo(Register Reg, const MachineRegisterInfo &MRI,
+     const unsigned BitWidth = Ty.getScalarSizeInBits();
+     for (const MachineOperand &MO : llvm::drop_begin(MI.operands())) {
+       auto Const = getIConstantVRegVal(MO.getReg(), MRI);
+-      if (!Const || !Const->zextOrTrunc(BitWidth).isPowerOf2())
++      if (!Const || !IsPow2(Const->zextOrTrunc(BitWidth)))
+         return false;
+     }
+ 
+diff --git a/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp b/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
+index 428131d1b94f9640a4719d48d66530943a5045ba..fca73c32af44562ad6f66070c0f9602495c07cae 100644
+--- a/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
++++ b/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
+@@ -215,26 +215,27 @@ bool AIETTICommon::isAllowedInZOL(Instruction &I) const {
+   case Instruction::SIToFP:
+     return false;
+   case Instruction::SDiv:
++  case Instruction::SRem:
+   case Instruction::UDiv: {
+-    // Division by a constant power of two (negated, for sdiv) becomes shifts,
+-    // but only through the pre-legalizer combiner's sdiv_by_pow2 and
+-    // udiv_by_pow2, which fire unconditionally; the legalizer turns any
+-    // division left over into a libcall. That combiner and HardwareLoops both
+-    // run only above -O0. Exact divisions skip those rules and go through
+-    // sdiv_by_const/udiv_by_const instead, which bail out on minsize
+-    // functions, so they are rejected (InstCombine turns them into shifts
+-    // anyway).
++    // Division by a constant power of two (negated, if signed) becomes shifts,
++    // and srem a mask, but only through the pre-legalizer combiner's
++    // sdiv_by_pow2, srem_pow2_to_mask and udiv_by_pow2, which fire
++    // unconditionally; the legalizer turns any division left over into a
++    // libcall. That combiner and HardwareLoops both run only above -O0. Exact
++    // divisions skip those rules and go through sdiv_by_const/udiv_by_const
++    // instead, which bail out on minsize functions, so they are rejected
++    // (InstCombine turns them into shifts anyway).
+     const auto *Divisor = dyn_cast<ConstantInt>(I.getOperand(1));
+-    if (!Divisor || I.isExact() || Ty->isVectorTy() ||
++    const auto *Div = dyn_cast<PossiblyExactOperator>(&I);
++    if (!Divisor || (Div && Div->isExact()) || Ty->isVectorTy() ||
+         Ty->getScalarSizeInBits() > 32)
+       return false;
+     const APInt &D = Divisor->getValue();
+     if (D.isPowerOf2() ||
+-        (I.getOpcode() == Instruction::SDiv && D.isNegatedPowerOf2()))
++        (I.getOpcode() != Instruction::UDiv && D.isNegatedPowerOf2()))
+       break;
+     return false;
+   }
+-  case Instruction::SRem:
+   case Instruction::URem:
+     return false;
+   case Instruction::Mul:
+diff --git a/llvm/lib/Target/AIE/AIECombine.td b/llvm/lib/Target/AIE/AIECombine.td
+index f5175e95d097000105c3c4c13febdfda520dd900..e9cfb70e67c499f2660961d8265edabadcc5dda7 100644
+--- a/llvm/lib/Target/AIE/AIECombine.td
++++ b/llvm/lib/Target/AIE/AIECombine.td
+@@ -36,6 +36,8 @@ def aie_merge_combines : GICombineGroup<[
+   merge_of_x_and_zero
+ ]>;
+ 
++// Without div_rem_to_divrem: a G_SDIVREM becomes two calls, also where the
++// division alone becomes shifts or a multiplication.
+ def aie_generic_combines : GICombineGroup<[trivial_combines, vector_ops_combines,
+   insert_vec_elt_combines, extract_vec_elt_combines, combines_for_extload,
+   combine_extracted_vector_load,
+@@ -49,10 +51,10 @@ def aie_generic_combines : GICombineGroup<[trivial_combines, vector_ops_combines
+   trunc_shift, aie_merge_combines,
+   const_combines, xor_of_and_with_same_reg, ptr_add_with_zero,
+   shift_immed_chain, shift_of_shifted_logic_chain, load_or_combine,
+-  div_rem_to_divrem, funnel_shift_combines, commute_shift,
++  funnel_shift_combines, commute_shift,
+   form_bitfield_extract, constant_fold_binops, constant_fold_fma,
+   constant_fold_cast_op, fabs_fneg_fold,
+-  intdiv_combines, mulh_combines, redundant_neg_operands,
++  intdiv_combines, srem_pow2_to_mask, mulh_combines, redundant_neg_operands,
+   and_or_disjoint_mask, fma_combines, fold_binop_into_select,
+   sub_add_reg, select_to_minmax, cmp_combines,
+   fsub_to_fneg, commute_constant_to_rhs, match_ands, match_ors,
+diff --git a/llvm/test/CodeGen/AIE/GlobalISel/prelegalizercombiner-srem-by-pow2.mir b/llvm/test/CodeGen/AIE/GlobalISel/prelegalizercombiner-srem-by-pow2.mir
+new file mode 100644
+index 0000000000000000000000000000000000000000..cea8c59f099751646cf39036774e54c4a175297f
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/GlobalISel/prelegalizercombiner-srem-by-pow2.mir
+@@ -0,0 +1,349 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++#
++# This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++# See https://llvm.org/LICENSE.txt for license information.
++# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#
++# (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++
++# G_SREM by a power of two, or by a negated one, becomes a mask with the bias of
++# negative numbers. G_SDIV and G_SREM of the same operands do not become a
++# G_SDIVREM then.
++
++# RUN: llc -mtriple=aie2 -run-pass=aie-prelegalizer-combiner %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple=aie2p -run-pass=aie-prelegalizer-combiner %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple=aie2ps -run-pass=aie-prelegalizer-combiner %s -verify-machineinstrs -o - | FileCheck %s
++# RUN: llc -mtriple=aie4 -run-pass=aie-prelegalizer-combiner %s -verify-machineinstrs -o - | FileCheck %s
++
++---
++name: srem_s32_by_1
++body: |
++  bb.0:
++    liveins: $r0
++    ; CHECK-LABEL: name: srem_s32_by_1
++    ; CHECK: liveins: $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 0
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[C]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = G_CONSTANT i32 1
++    %2:_(s32) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s32_by_2
++body: |
++  bb.0:
++    liveins: $r0
++    ; CHECK-LABEL: name: srem_s32_by_2
++    ; CHECK: liveins: $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 1
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[COPY]], [[C1]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s32) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = G_CONSTANT i32 2
++    %2:_(s32) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s32_by_8
++body: |
++  bb.0:
++    liveins: $r0
++    ; CHECK-LABEL: name: srem_s32_by_8
++    ; CHECK: liveins: $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 7
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[COPY]], [[C1]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s32) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = G_CONSTANT i32 8
++    %2:_(s32) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s32_by_neg_8
++body: |
++  bb.0:
++    liveins: $r0
++    ; CHECK-LABEL: name: srem_s32_by_neg_8
++    ; CHECK: liveins: $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 7
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[COPY]], [[C1]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s32) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = G_CONSTANT i32 -8
++    %2:_(s32) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s32_by_int_min
++body: |
++  bb.0:
++    liveins: $r0
++    ; CHECK-LABEL: name: srem_s32_by_int_min
++    ; CHECK: liveins: $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 2147483647
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[COPY]], [[C1]](s32)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s32) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = G_CONSTANT i32 -2147483648
++    %2:_(s32) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: sdiv_and_srem_s32_by_8
++body: |
++  bb.0:
++    liveins: $r0
++    ; CHECK-LABEL: name: sdiv_and_srem_s32_by_8
++    ; CHECK: liveins: $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 3
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s32) = G_CONSTANT i32 29
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s32) = G_CONSTANT i32 31
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s32) = G_ASHR [[COPY]], [[C2]](s32)
++    ; CHECK-NEXT: [[LSHR:%[0-9]+]]:_(s32) = G_LSHR [[ASHR]], [[C1]](s32)
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s32) = G_ADD [[COPY]], [[LSHR]]
++    ; CHECK-NEXT: [[ASHR1:%[0-9]+]]:_(s32) = G_ASHR [[ADD]], [[C]](s32)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s32) = G_CONSTANT i32 7
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s32) = G_AND [[ASHR]], [[C3]]
++    ; CHECK-NEXT: [[ADD1:%[0-9]+]]:_(s32) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s32) = G_AND [[ADD1]], [[C3]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s32) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[ASHR1]](s32), implicit [[SUB]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = G_CONSTANT i32 8
++    %2:_(s32) = G_SDIV %0, %1
++    %3:_(s32) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2, implicit %3
++...
++
++---
++name: srem_s32_by_7
++body: |
++  bb.0:
++    liveins: $r0
++    ; CHECK-LABEL: name: srem_s32_by_7
++    ; CHECK: liveins: $r0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s32) = COPY $r0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s32) = G_CONSTANT i32 7
++    ; CHECK-NEXT: [[SREM:%[0-9]+]]:_(s32) = G_SREM [[COPY]], [[C]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SREM]](s32)
++    %0:_(s32) = COPY $r0
++    %1:_(s32) = G_CONSTANT i32 7
++    %2:_(s32) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s64_by_1
++body: |
++  bb.0:
++    liveins: $l0
++    ; CHECK-LABEL: name: srem_s64_by_1
++    ; CHECK: liveins: $l0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 0
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[C]](s64)
++    %0:_(s64) = COPY $l0
++    %1:_(s64) = G_CONSTANT i64 1
++    %2:_(s64) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s64_by_2
++body: |
++  bb.0:
++    liveins: $l0
++    ; CHECK-LABEL: name: srem_s64_by_2
++    ; CHECK: liveins: $l0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s64) = COPY $l0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 1
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s64) = G_CONSTANT i64 63
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s64) = G_ASHR [[COPY]], [[C1]](s64)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s64) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s64) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s64) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s64) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s64)
++    %0:_(s64) = COPY $l0
++    %1:_(s64) = G_CONSTANT i64 2
++    %2:_(s64) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s64_by_8
++body: |
++  bb.0:
++    liveins: $l0
++    ; CHECK-LABEL: name: srem_s64_by_8
++    ; CHECK: liveins: $l0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s64) = COPY $l0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 7
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s64) = G_CONSTANT i64 63
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s64) = G_ASHR [[COPY]], [[C1]](s64)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s64) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s64) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s64) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s64) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s64)
++    %0:_(s64) = COPY $l0
++    %1:_(s64) = G_CONSTANT i64 8
++    %2:_(s64) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s64_by_neg_8
++body: |
++  bb.0:
++    liveins: $l0
++    ; CHECK-LABEL: name: srem_s64_by_neg_8
++    ; CHECK: liveins: $l0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s64) = COPY $l0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 7
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s64) = G_CONSTANT i64 63
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s64) = G_ASHR [[COPY]], [[C1]](s64)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s64) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s64) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s64) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s64) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s64)
++    %0:_(s64) = COPY $l0
++    %1:_(s64) = G_CONSTANT i64 -8
++    %2:_(s64) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s64_by_2_40
++body: |
++  bb.0:
++    liveins: $l0
++    ; CHECK-LABEL: name: srem_s64_by_2_40
++    ; CHECK: liveins: $l0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s64) = COPY $l0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 1099511627775
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s64) = G_CONSTANT i64 63
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s64) = G_ASHR [[COPY]], [[C1]](s64)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s64) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s64) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s64) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s64) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s64)
++    %0:_(s64) = COPY $l0
++    %1:_(s64) = G_CONSTANT i64 1099511627776
++    %2:_(s64) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: srem_s64_by_int_min
++body: |
++  bb.0:
++    liveins: $l0
++    ; CHECK-LABEL: name: srem_s64_by_int_min
++    ; CHECK: liveins: $l0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s64) = COPY $l0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 9223372036854775807
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s64) = G_CONSTANT i64 63
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s64) = G_ASHR [[COPY]], [[C1]](s64)
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s64) = G_AND [[ASHR]], [[C]]
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s64) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s64) = G_AND [[ADD]], [[C]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s64) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SUB]](s64)
++    %0:_(s64) = COPY $l0
++    %1:_(s64) = G_CONSTANT i64 -9223372036854775808
++    %2:_(s64) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
++
++---
++name: sdiv_and_srem_s64_by_8
++body: |
++  bb.0:
++    liveins: $l0
++    ; CHECK-LABEL: name: sdiv_and_srem_s64_by_8
++    ; CHECK: liveins: $l0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s64) = COPY $l0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 3
++    ; CHECK-NEXT: [[C1:%[0-9]+]]:_(s64) = G_CONSTANT i64 61
++    ; CHECK-NEXT: [[C2:%[0-9]+]]:_(s64) = G_CONSTANT i64 63
++    ; CHECK-NEXT: [[ASHR:%[0-9]+]]:_(s64) = G_ASHR [[COPY]], [[C2]](s64)
++    ; CHECK-NEXT: [[LSHR:%[0-9]+]]:_(s64) = G_LSHR [[ASHR]], [[C1]](s64)
++    ; CHECK-NEXT: [[ADD:%[0-9]+]]:_(s64) = G_ADD [[COPY]], [[LSHR]]
++    ; CHECK-NEXT: [[ASHR1:%[0-9]+]]:_(s64) = G_ASHR [[ADD]], [[C]](s64)
++    ; CHECK-NEXT: [[C3:%[0-9]+]]:_(s64) = G_CONSTANT i64 7
++    ; CHECK-NEXT: [[AND:%[0-9]+]]:_(s64) = G_AND [[ASHR]], [[C3]]
++    ; CHECK-NEXT: [[ADD1:%[0-9]+]]:_(s64) = G_ADD [[COPY]], [[AND]]
++    ; CHECK-NEXT: [[AND1:%[0-9]+]]:_(s64) = G_AND [[ADD1]], [[C3]]
++    ; CHECK-NEXT: [[SUB:%[0-9]+]]:_(s64) = G_SUB [[AND1]], [[AND]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[ASHR1]](s64), implicit [[SUB]](s64)
++    %0:_(s64) = COPY $l0
++    %1:_(s64) = G_CONSTANT i64 8
++    %2:_(s64) = G_SDIV %0, %1
++    %3:_(s64) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2, implicit %3
++...
++
++---
++name: srem_s64_by_7
++body: |
++  bb.0:
++    liveins: $l0
++    ; CHECK-LABEL: name: srem_s64_by_7
++    ; CHECK: liveins: $l0
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(s64) = COPY $l0
++    ; CHECK-NEXT: [[C:%[0-9]+]]:_(s64) = G_CONSTANT i64 7
++    ; CHECK-NEXT: [[SREM:%[0-9]+]]:_(s64) = G_SREM [[COPY]], [[C]]
++    ; CHECK-NEXT: PseudoRET implicit $lr, implicit [[SREM]](s64)
++    %0:_(s64) = COPY $l0
++    %1:_(s64) = G_CONSTANT i64 7
++    %2:_(s64) = G_SREM %0, %1
++    PseudoRET implicit $lr, implicit %2
++...
+diff --git a/llvm/test/CodeGen/AIE/aie2/extract.ll b/llvm/test/CodeGen/AIE/aie2/extract.ll
+index 220b8e83f119cbb6d907b24d6103371e41f247ab..08528766fbffb8b84277e893a88a19a4e56672d0 100644
+--- a/llvm/test/CodeGen/AIE/aie2/extract.ll
++++ b/llvm/test/CodeGen/AIE/aie2/extract.ll
+@@ -68,19 +68,16 @@ entry:
+ define dso_local noundef <32 x i8> @_Z30test_extract_v64uint4_256_1024Dv128_DU8_i(<128 x i8> noundef %a, i32 noundef %idx) local_unnamed_addr #1 {
+ ; CHECK-LABEL: _Z30test_extract_v64uint4_256_1024Dv128_DU8_i:
+ ; CHECK:       // %bb.0: // %entry
+-; CHECK-NEXT:    paddb [sp], #160; nopx
+-; CHECK-NEXT:    mova r2, #4
+-; CHECK-NEXT:    mov r1, r0
+-; CHECK-NEXT:    st r16, [sp, #-28] // 4-byte Folded Spill
+-; CHECK-NEXT:    vst wl4, [sp, #-160] // 32-byte Folded Spill
+-; CHECK-NEXT:    jl #__modsi3
+-; CHECK-NEXT:    vst wh4, [sp, #-128] // 32-byte Folded Spill Delay Slot 5
+-; CHECK-NEXT:    vst wl5, [sp, #-96] // 32-byte Folded Spill Delay Slot 4
+-; CHECK-NEXT:    st lr, [sp, #-32] // 4-byte Folded Spill Delay Slot 3
+-; CHECK-NEXT:    vst wh5, [sp, #-64] // 32-byte Folded Spill Delay Slot 2
+-; CHECK-NEXT:    mova r16, #2 // Delay Slot 1
+-; CHECK-NEXT:    nopb ; nopa ; nops ; eq r1, r0, r16; nopm ; nopv
+-; CHECK-NEXT:    nop ; jnz r1, #.LBB2_5
++; CHECK-NEXT:    mova r1, #2; nopb ; nopx
++; CHECK-NEXT:    mova r2, #3
++; CHECK-NEXT:    mova r3, #-31
++; CHECK-NEXT:    ashl r3, r0, r3
++; CHECK-NEXT:    and r3, r3, r2
++; CHECK-NEXT:    add r0, r0, r3
++; CHECK-NEXT:    and r0, r0, r2
++; CHECK-NEXT:    sub r0, r0, r3
++; CHECK-NEXT:    eq r1, r0, r1
++; CHECK-NEXT:    jnz r1, #.LBB2_5
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+@@ -100,47 +97,31 @@ define dso_local noundef <32 x i8> @_Z30test_extract_v64uint4_256_1024Dv128_DU8_
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    vlda wh5, [sp, #-64] // 32-byte Folded Reload Delay Slot 2
+-; CHECK-NEXT:    vlda wl4, [sp, #-160] // 32-byte Folded Reload Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.3: // %if.else.i
+-; CHECK-NEXT:    j #.LBB2_6
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov wl4, wh5 // Delay Slot 1
++; CHECK-NEXT:    vmov wl0, wh5 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB2_4: // %if.then3.i
+-; CHECK-NEXT:    vlda wh4, [sp, #-128]; nopb ; nopxm // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    j #.LBB2_6
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov wl4, wh4 // Delay Slot 1
++; CHECK-NEXT:    vmov wl0, wh4 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB2_5: // %if.then7.i
+-; CHECK-NEXT:    nopb ; vlda wl5, [sp, #-96]; nops ; nopxm ; nopv // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    vmov wl4, wl5
++; CHECK-NEXT:    nopb ; nopa ; nops ; nopx ; vmov wl4, wl5; nopv
+ ; CHECK-NEXT:  .LBB2_6: // %_ZL16extract_v64uint4Dv128_DU8_i.exit
+-; CHECK-NEXT:    nopb ; lda lr, [sp, #-32]; nops ; nopxm ; nopv // 4-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    lda r16, [sp, #-28] // 4-byte Folded Reload
+ ; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    vmov wl0, wl4 // Delay Slot 2
+-; CHECK-NEXT:    paddb [sp], #-160 // Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 1
+ entry:
+   %rem.i = srem i32 %idx, 4
+   switch i32 %rem.i, label %if.else.i [
+@@ -413,23 +394,20 @@ entry:
+ define dso_local noundef <4 x i64> @_Z20test_extract_v8acc32Dv32_u7__acc32i(<16 x i64> noundef %a, i32 noundef %idx) local_unnamed_addr #1 {
+ ; CHECK-LABEL: _Z20test_extract_v8acc32Dv32_u7__acc32i:
+ ; CHECK:       // %bb.0: // %entry
+-; CHECK-NEXT:    paddb [sp], #160; nopx
+-; CHECK-NEXT:    mova r2, #4
+-; CHECK-NEXT:    mov r1, r0
+-; CHECK-NEXT:    st r16, [sp, #-28] // 4-byte Folded Spill
+-; CHECK-NEXT:    vst amll1, [sp, #-160] // 32-byte Folded Spill
+-; CHECK-NEXT:    jl #__modsi3
+-; CHECK-NEXT:    vst amlh1, [sp, #-128] // 32-byte Folded Spill Delay Slot 5
+-; CHECK-NEXT:    vst amhl1, [sp, #-96] // 32-byte Folded Spill Delay Slot 4
+-; CHECK-NEXT:    st lr, [sp, #-32] // 4-byte Folded Spill Delay Slot 3
+-; CHECK-NEXT:    vst amhh1, [sp, #-64] // 32-byte Folded Spill Delay Slot 2
+-; CHECK-NEXT:    mova r16, #2 // Delay Slot 1
+-; CHECK-NEXT:    nopb ; nopa ; nops ; eq r1, r0, r16; nopm ; nopv
+-; CHECK-NEXT:    nop ; jnz r1, #.LBB13_5
++; CHECK-NEXT:    mova r1, #2; nopx
++; CHECK-NEXT:    mova r2, #3
++; CHECK-NEXT:    mova r3, #-31
++; CHECK-NEXT:    ashl r3, r0, r3
++; CHECK-NEXT:    and r3, r3, r2
++; CHECK-NEXT:    add r0, r0, r3
++; CHECK-NEXT:    and r0, r0, r2
++; CHECK-NEXT:    sub r0, r0, r3
++; CHECK-NEXT:    eq r1, r0, r1
++; CHECK-NEXT:    jnz r1, #.LBB13_5
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
++; CHECK-NEXT:    vmov cm0, cm1 // Delay Slot 2
+ ; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.1: // %entry
+ ; CHECK-NEXT:    mova r1, #1
+@@ -445,47 +423,31 @@ define dso_local noundef <4 x i64> @_Z20test_extract_v8acc32Dv32_u7__acc32i(<16
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    vlda amhh0, [sp, #-64] // 32-byte Folded Reload Delay Slot 2
+-; CHECK-NEXT:    vlda amll0, [sp, #-160] // 32-byte Folded Reload Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.3: // %if.else.i
+-; CHECK-NEXT:    j #.LBB13_6
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov amll0, amhh0 // Delay Slot 1
++; CHECK-NEXT:    vmov amll0, amhh0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB13_4: // %if.then3.i
+-; CHECK-NEXT:    vlda amlh0, [sp, #-128]; nopb ; nopxm // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    j #.LBB13_6
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov amll0, amlh0 // Delay Slot 1
++; CHECK-NEXT:    vmov amll0, amlh0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB13_5: // %if.then7.i
+-; CHECK-NEXT:    nopb ; vlda amhl0, [sp, #-96]; nops ; nopxm ; nopv // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    vmov amll0, amhl0
++; CHECK-NEXT:    nopb ; nopa ; nops ; nopx ; vmov amll0, amhl0; nopv
+ ; CHECK-NEXT:  .LBB13_6: // %_ZL15extract_v8acc32Dv32_u7__acc32i.exit
+-; CHECK-NEXT:    nopb ; lda lr, [sp, #-32]; nops ; nopxm ; nopv // 4-byte Folded Reload
+-; CHECK-NEXT:    nopx
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    lda r16, [sp, #-28] // 4-byte Folded Reload
+-; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    nopa ; ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    paddb [sp], #-160 // Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 1
+ entry:
+   %rem.i = srem i32 %idx, 4
+   switch i32 %rem.i, label %if.else.i [
+@@ -633,23 +595,20 @@ entry:
+ define dso_local noundef <4 x i64> @_Z20test_extract_v4acc64Dv16_u7__acc64i(<16 x i64> noundef %a, i32 noundef %idx) local_unnamed_addr #1 {
+ ; CHECK-LABEL: _Z20test_extract_v4acc64Dv16_u7__acc64i:
+ ; CHECK:       // %bb.0: // %entry
+-; CHECK-NEXT:    paddb [sp], #160; nopx
+-; CHECK-NEXT:    mova r2, #4
+-; CHECK-NEXT:    mov r1, r0
+-; CHECK-NEXT:    st r16, [sp, #-28] // 4-byte Folded Spill
+-; CHECK-NEXT:    vst amll1, [sp, #-160] // 32-byte Folded Spill
+-; CHECK-NEXT:    jl #__modsi3
+-; CHECK-NEXT:    vst amlh1, [sp, #-128] // 32-byte Folded Spill Delay Slot 5
+-; CHECK-NEXT:    vst amhl1, [sp, #-96] // 32-byte Folded Spill Delay Slot 4
+-; CHECK-NEXT:    st lr, [sp, #-32] // 4-byte Folded Spill Delay Slot 3
+-; CHECK-NEXT:    vst amhh1, [sp, #-64] // 32-byte Folded Spill Delay Slot 2
+-; CHECK-NEXT:    mova r16, #2 // Delay Slot 1
+-; CHECK-NEXT:    nopb ; nopa ; nops ; eq r1, r0, r16; nopm ; nopv
+-; CHECK-NEXT:    nop ; jnz r1, #.LBB20_5
++; CHECK-NEXT:    mova r1, #2; nopx
++; CHECK-NEXT:    mova r2, #3
++; CHECK-NEXT:    mova r3, #-31
++; CHECK-NEXT:    ashl r3, r0, r3
++; CHECK-NEXT:    and r3, r3, r2
++; CHECK-NEXT:    add r0, r0, r3
++; CHECK-NEXT:    and r0, r0, r2
++; CHECK-NEXT:    sub r0, r0, r3
++; CHECK-NEXT:    eq r1, r0, r1
++; CHECK-NEXT:    jnz r1, #.LBB20_5
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
++; CHECK-NEXT:    vmov cm0, cm1 // Delay Slot 2
+ ; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.1: // %entry
+ ; CHECK-NEXT:    mova r1, #1
+@@ -665,47 +624,31 @@ define dso_local noundef <4 x i64> @_Z20test_extract_v4acc64Dv16_u7__acc64i(<16
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    vlda amhh0, [sp, #-64] // 32-byte Folded Reload Delay Slot 2
+-; CHECK-NEXT:    vlda amll0, [sp, #-160] // 32-byte Folded Reload Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.3: // %if.else.i
+-; CHECK-NEXT:    j #.LBB20_6
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov amll0, amhh0 // Delay Slot 1
++; CHECK-NEXT:    vmov amll0, amhh0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB20_4: // %if.then3.i
+-; CHECK-NEXT:    vlda amlh0, [sp, #-128]; nopb ; nopxm // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    j #.LBB20_6
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov amll0, amlh0 // Delay Slot 1
++; CHECK-NEXT:    vmov amll0, amlh0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB20_5: // %if.then7.i
+-; CHECK-NEXT:    nopb ; vlda amhl0, [sp, #-96]; nops ; nopxm ; nopv // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    vmov amll0, amhl0
++; CHECK-NEXT:    nopb ; nopa ; nops ; nopx ; vmov amll0, amhl0; nopv
+ ; CHECK-NEXT:  .LBB20_6: // %_ZL15extract_v4acc64Dv16_u7__acc64i.exit
+-; CHECK-NEXT:    nopb ; lda lr, [sp, #-32]; nops ; nopxm ; nopv // 4-byte Folded Reload
+-; CHECK-NEXT:    nopx
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    lda r16, [sp, #-28] // 4-byte Folded Reload
+-; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    nopa ; ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    paddb [sp], #-160 // Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 1
+ entry:
+   %rem.i = srem i32 %idx, 4
+   switch i32 %rem.i, label %if.else.i [
+diff --git a/llvm/test/CodeGen/AIE/aie2/set.ll b/llvm/test/CodeGen/AIE/aie2/set.ll
+index 294939198b689c5adc6a9d93dcd8bcc50762483d..387963d4bede4161fcf3fa5dc15b4fc9e45b2146 100644
+--- a/llvm/test/CodeGen/AIE/aie2/set.ll
++++ b/llvm/test/CodeGen/AIE/aie2/set.ll
+@@ -68,20 +68,20 @@ entry:
+ define dso_local noundef <128 x i8> @_Z27test_set_v256uint4_1024_256iDv32_DU8_(i32 noundef %idx, <32 x i8> noundef %b) local_unnamed_addr #1 {
+ ; CHECK-LABEL: _Z27test_set_v256uint4_1024_256iDv32_DU8_:
+ ; CHECK:       // %bb.0: // %entry
+-; CHECK-NEXT:    paddb [sp], #64; nopa ; nops ; nopxm ; nopv
+-; CHECK-NEXT:    mova r2, #4; nopx
+-; CHECK-NEXT:    jl #__modsi3
+-; CHECK-NEXT:    mov r1, r0 // Delay Slot 5
+-; CHECK-NEXT:    st r16, [sp, #-28] // 4-byte Folded Spill Delay Slot 4
+-; CHECK-NEXT:    st lr, [sp, #-32] // 4-byte Folded Spill Delay Slot 3
+-; CHECK-NEXT:    vst wl0, [sp, #-64] // 32-byte Folded Spill Delay Slot 2
+-; CHECK-NEXT:    mova r16, #2 // Delay Slot 1
+-; CHECK-NEXT:    eq r1, r0, r16
++; CHECK-NEXT:    mova r1, #2; nopx
++; CHECK-NEXT:    mova r2, #3
++; CHECK-NEXT:    mova r3, #-31
++; CHECK-NEXT:    ashl r3, r0, r3
++; CHECK-NEXT:    and r3, r3, r2
++; CHECK-NEXT:    add r0, r0, r3
++; CHECK-NEXT:    and r0, r0, r2
++; CHECK-NEXT:    sub r0, r0, r3
++; CHECK-NEXT:    eq r1, r0, r1
+ ; CHECK-NEXT:    jnz r1, #.LBB2_5
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
++; CHECK-NEXT:    vmov wh5, wl0 // Delay Slot 2
+ ; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.1: // %entry
+ ; CHECK-NEXT:    mova r1, #1
+@@ -97,47 +97,31 @@ define dso_local noundef <128 x i8> @_Z27test_set_v256uint4_1024_256iDv32_DU8_(i
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    vlda wh5, [sp, #-64] // 32-byte Folded Reload Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 2
+ ; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.3: // %if.then.i
+-; CHECK-NEXT:    j #.LBB2_6
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov wl4, wh5 // Delay Slot 1
++; CHECK-NEXT:    vmov wl4, wh5 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB2_4: // %if.then3.i
+-; CHECK-NEXT:    vlda wh5, [sp, #-64]; nopb ; nopxm // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    j #.LBB2_6
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov wh4, wh5 // Delay Slot 1
++; CHECK-NEXT:    vmov wh4, wh5 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB2_5: // %if.then7.i
+-; CHECK-NEXT:    nopb ; vlda wh5, [sp, #-64]; nops ; nopxm ; nopv // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    vmov wl5, wh5
++; CHECK-NEXT:    nopb ; nopa ; nops ; nopx ; vmov wl5, wh5; nopv
+ ; CHECK-NEXT:  .LBB2_6: // %_ZL13set_v256uint4iDv32_DU8_.exit
+-; CHECK-NEXT:    nopb ; lda lr, [sp, #-32]; nops ; nopxm ; nopv // 4-byte Folded Reload
+-; CHECK-NEXT:    nopx
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    lda r16, [sp, #-28] // 4-byte Folded Reload
+-; CHECK-NEXT:    ret lr
++; CHECK-NEXT:    nopa ; ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    paddb [sp], #-64 // Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 1
+ entry:
+   %rem.i = srem i32 %idx, 4
+   switch i32 %rem.i, label %if.else.i [
+@@ -359,21 +343,21 @@ entry:
+ define dso_local noundef <16 x i64> @_Z17test_set_v32acc32iDv8_u7__acc32(i32 noundef %idx, <4 x i64> noundef %b) local_unnamed_addr #1 {
+ ; CHECK-LABEL: _Z17test_set_v32acc32iDv8_u7__acc32:
+ ; CHECK:       // %bb.0: // %entry
+-; CHECK-NEXT:    paddb [sp], #64; nopa ; nops ; nopxm ; nopv
+-; CHECK-NEXT:    mova r2, #4; nopx
+-; CHECK-NEXT:    jl #__modsi3
+-; CHECK-NEXT:    mov r1, r0 // Delay Slot 5
+-; CHECK-NEXT:    st r16, [sp, #-28] // 4-byte Folded Spill Delay Slot 4
+-; CHECK-NEXT:    st lr, [sp, #-32] // 4-byte Folded Spill Delay Slot 3
+-; CHECK-NEXT:    vst amll1, [sp, #-64] // 32-byte Folded Spill Delay Slot 2
+-; CHECK-NEXT:    mova r16, #2 // Delay Slot 1
+-; CHECK-NEXT:    nopb ; nopa ; nops ; eq r1, r0, r16; nopm ; nopv
+-; CHECK-NEXT:    nop ; jnz r1, #.LBB10_5
++; CHECK-NEXT:    mova r1, #2; nopx
++; CHECK-NEXT:    mova r2, #3
++; CHECK-NEXT:    mova r3, #-31
++; CHECK-NEXT:    ashl r3, r0, r3
++; CHECK-NEXT:    and r3, r3, r2
++; CHECK-NEXT:    add r0, r0, r3
++; CHECK-NEXT:    and r0, r0, r2
++; CHECK-NEXT:    sub r0, r0, r3
++; CHECK-NEXT:    eq r1, r0, r1
++; CHECK-NEXT:    jnz r1, #.LBB10_6
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    nop // Delay Slot 1
++; CHECK-NEXT:    vmov amhl0, amll1 // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.1: // %entry
+ ; CHECK-NEXT:    mova r1, #1
+ ; CHECK-NEXT:    eq r1, r0, r1
+@@ -384,52 +368,35 @@ define dso_local noundef <16 x i64> @_Z17test_set_v32acc32iDv8_u7__acc32(i32 nou
+ ; CHECK-NEXT:    nop // Delay Slot 2
+ ; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.2: // %entry
+-; CHECK-NEXT:    vlda amhl0, [sp, #-64] // 32-byte Folded Reload
+-; CHECK-NEXT:    jnz r0, #.LBB10_6
++; CHECK-NEXT:    jnz r0, #.LBB10_5
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+ ; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.3: // %if.then.i
+-; CHECK-NEXT:    j #.LBB10_7
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov amll0, amhl0 // Delay Slot 1
++; CHECK-NEXT:    vmov amll0, amhl0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB10_4: // %if.then3.i
+-; CHECK-NEXT:    vlda amhl0, [sp, #-64]; nopb ; nopxm // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    j #.LBB10_7
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov amlh0, amhl0 // Delay Slot 1
+-; CHECK-NEXT:  .LBB10_5: // %if.then7.i
+-; CHECK-NEXT:    nopb ; nopa ; nops ; j #.LBB10_7; nopv
+-; CHECK-NEXT:    nopa ; nopx // Delay Slot 5
+-; CHECK-NEXT:    nop // Delay Slot 4
+-; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vlda amhl0, [sp, #-64] // 32-byte Folded Reload Delay Slot 1
+-; CHECK-NEXT:  .LBB10_6: // %if.else.i
++; CHECK-NEXT:    vmov amlh0, amhl0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++; CHECK-NEXT:  .LBB10_5: // %if.else.i
+ ; CHECK-NEXT:    nopb ; nopa ; nops ; nopx ; vmov amhh0, amhl0; nopv
+-; CHECK-NEXT:  .LBB10_7: // %_ZL12set_v32acc32iDv8_u7__acc32.exit
+-; CHECK-NEXT:    nopb ; lda lr, [sp, #-32]; nops ; nopxm ; nopv // 4-byte Folded Reload
+-; CHECK-NEXT:    nopx
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    lda r16, [sp, #-28] // 4-byte Folded Reload
+-; CHECK-NEXT:    ret lr
++; CHECK-NEXT:  .LBB10_6: // %_ZL12set_v32acc32iDv8_u7__acc32.exit
++; CHECK-NEXT:    nopa ; ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    paddb [sp], #-64 // Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 1
+ entry:
+   %rem.i = srem i32 %idx, 4
+   switch i32 %rem.i, label %if.else.i [
+@@ -532,21 +499,21 @@ entry:
+ define dso_local noundef <16 x i64> @_Z17test_set_v16acc64iDv4_u7__acc64(i32 noundef %idx, <4 x i64> noundef %b) local_unnamed_addr #1 {
+ ; CHECK-LABEL: _Z17test_set_v16acc64iDv4_u7__acc64:
+ ; CHECK:       // %bb.0: // %entry
+-; CHECK-NEXT:    paddb [sp], #64; nopa ; nops ; nopxm ; nopv
+-; CHECK-NEXT:    mova r2, #4; nopx
+-; CHECK-NEXT:    jl #__modsi3
+-; CHECK-NEXT:    mov r1, r0 // Delay Slot 5
+-; CHECK-NEXT:    st r16, [sp, #-28] // 4-byte Folded Spill Delay Slot 4
+-; CHECK-NEXT:    st lr, [sp, #-32] // 4-byte Folded Spill Delay Slot 3
+-; CHECK-NEXT:    vst amll1, [sp, #-64] // 32-byte Folded Spill Delay Slot 2
+-; CHECK-NEXT:    mova r16, #2 // Delay Slot 1
+-; CHECK-NEXT:    nopb ; nopa ; nops ; eq r1, r0, r16; nopm ; nopv
+-; CHECK-NEXT:    nop ; jnz r1, #.LBB14_5
++; CHECK-NEXT:    mova r1, #2; nopx
++; CHECK-NEXT:    mova r2, #3
++; CHECK-NEXT:    mova r3, #-31
++; CHECK-NEXT:    ashl r3, r0, r3
++; CHECK-NEXT:    and r3, r3, r2
++; CHECK-NEXT:    add r0, r0, r3
++; CHECK-NEXT:    and r0, r0, r2
++; CHECK-NEXT:    sub r0, r0, r3
++; CHECK-NEXT:    eq r1, r0, r1
++; CHECK-NEXT:    jnz r1, #.LBB14_6
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    nop // Delay Slot 1
++; CHECK-NEXT:    vmov amhl0, amll1 // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.1: // %entry
+ ; CHECK-NEXT:    mova r1, #1
+ ; CHECK-NEXT:    eq r1, r0, r1
+@@ -557,52 +524,35 @@ define dso_local noundef <16 x i64> @_Z17test_set_v16acc64iDv4_u7__acc64(i32 nou
+ ; CHECK-NEXT:    nop // Delay Slot 2
+ ; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.2: // %entry
+-; CHECK-NEXT:    vlda amhl0, [sp, #-64] // 32-byte Folded Reload
+-; CHECK-NEXT:    jnz r0, #.LBB14_6
++; CHECK-NEXT:    jnz r0, #.LBB14_5
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+ ; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  // %bb.3: // %if.then.i
+-; CHECK-NEXT:    j #.LBB14_7
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov amll0, amhl0 // Delay Slot 1
++; CHECK-NEXT:    vmov amll0, amhl0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
+ ; CHECK-NEXT:  .LBB14_4: // %if.then3.i
+-; CHECK-NEXT:    vlda amhl0, [sp, #-64]; nopb ; nopxm // 32-byte Folded Reload
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    j #.LBB14_7
++; CHECK-NEXT:    ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vmov amlh0, amhl0 // Delay Slot 1
+-; CHECK-NEXT:  .LBB14_5: // %if.then7.i
+-; CHECK-NEXT:    nopb ; nopa ; nops ; j #.LBB14_7; nopv
+-; CHECK-NEXT:    nopa ; nopx // Delay Slot 5
+-; CHECK-NEXT:    nop // Delay Slot 4
+-; CHECK-NEXT:    nop // Delay Slot 3
+-; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    vlda amhl0, [sp, #-64] // 32-byte Folded Reload Delay Slot 1
+-; CHECK-NEXT:  .LBB14_6: // %if.else.i
++; CHECK-NEXT:    vmov amlh0, amhl0 // Delay Slot 2
++; CHECK-NEXT:    nop // Delay Slot 1
++; CHECK-NEXT:  .LBB14_5: // %if.else.i
+ ; CHECK-NEXT:    nopb ; nopa ; nops ; nopx ; vmov amhh0, amhl0; nopv
+-; CHECK-NEXT:  .LBB14_7: // %_ZL12set_v16acc64iDv4_u7__acc64.exit
+-; CHECK-NEXT:    nopb ; lda lr, [sp, #-32]; nops ; nopxm ; nopv // 4-byte Folded Reload
+-; CHECK-NEXT:    nopx
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    nop
+-; CHECK-NEXT:    lda r16, [sp, #-28] // 4-byte Folded Reload
+-; CHECK-NEXT:    ret lr
++; CHECK-NEXT:  .LBB14_6: // %_ZL12set_v16acc64iDv4_u7__acc64.exit
++; CHECK-NEXT:    nopa ; ret lr
+ ; CHECK-NEXT:    nop // Delay Slot 5
+ ; CHECK-NEXT:    nop // Delay Slot 4
+ ; CHECK-NEXT:    nop // Delay Slot 3
+ ; CHECK-NEXT:    nop // Delay Slot 2
+-; CHECK-NEXT:    paddb [sp], #-64 // Delay Slot 1
++; CHECK-NEXT:    nop // Delay Slot 1
+ entry:
+   %rem.i = srem i32 %idx, 4
+   switch i32 %rem.i, label %if.else.i [
+diff --git a/llvm/test/CodeGen/AIE/hardware-loops/zol-inline-ops-allowed.ll b/llvm/test/CodeGen/AIE/hardware-loops/zol-inline-ops-allowed.ll
+index f93c2740cf868ef2cb2325400ce0539104e9e19d..67d8f4e65c8aea5e649ffd28e386a25b45d2b31b 100644
+--- a/llvm/test/CodeGen/AIE/hardware-loops/zol-inline-ops-allowed.ll
++++ b/llvm/test/CodeGen/AIE/hardware-loops/zol-inline-ops-allowed.ll
+@@ -23,7 +23,7 @@
+ 
+ ; Operations that lower inline on every AIE target with hardware loops, even
+ ; though their neighbours are libcalls: scalar f32 add/sub/neg, and integer
+-; division by a constant power of two, or its negation for sdiv.
++; division by a constant power of two, or its negation for sdiv and srem.
+ ; A loop body made only of them must become a zero-overhead loop (CHECK run:
+ ; the hallmark intrinsics), and its legalized body must hold no call (LEGAL
+ ; run: PseudoJL is the AIE call opcode used for libcalls).
+@@ -74,27 +74,6 @@ for.cond.cleanup:
+   ret i32 %d
+ }
+ 
+-; srem by a power of two is not expanded and lowers to __modsi3.
+-; CHECK-LABEL: srem_pow2
+-; CHECK-NOT: call void @llvm.set.loop.iterations
+-; LEGAL-LABEL: name: srem_pow2
+-; LEGAL: PseudoJL &__modsi3
+-define dso_local i32 @srem_pow2(i32 noundef %n) local_unnamed_addr {
+-entry:
+-  br label %for.body
+-
+-for.body:
+-  %i = phi i32 [ 0, %entry ], [ %inc, %for.body ]
+-  %a = phi i32 [ 1000, %entry ], [ %r, %for.body ]
+-  %r = srem i32 %a, 8
+-  %inc = add nuw nsw i32 %i, 1
+-  %exitcond.not = icmp eq i32 %inc, %n
+-  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
+-
+-for.cond.cleanup:
+-  ret i32 %r
+-}
+-
+ ; sdiv by a constant that is not a power of two lowers to __divsi3.
+ ; CHECK-LABEL: sdiv_const
+ ; CHECK-NOT: call void @llvm.set.loop.iterations
+@@ -375,6 +354,48 @@ for.cond.cleanup:
+ 
+ ; udiv by a power of two is normally an lshr by the time it reaches codegen,
+ ; but the combiner expands it as well.
++; CHECK-LABEL: srem_pow2
++; CHECK: call void @llvm.set.loop.iterations
++; CHECK: call i1 @llvm.loop.decrement
++; LEGAL-LABEL: name: srem_pow2
++; LEGAL-NOT: PseudoJL
++define dso_local i32 @srem_pow2(i32 noundef %n) local_unnamed_addr {
++entry:
++  br label %for.body
++
++for.body:
++  %i = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %a = phi i32 [ 1000, %entry ], [ %r, %for.body ]
++  %r = srem i32 %a, 8
++  %inc = add nuw nsw i32 %i, 1
++  %exitcond.not = icmp eq i32 %inc, %n
++  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
++
++for.cond.cleanup:
++  ret i32 %r
++}
++
++; CHECK-LABEL: srem_neg_pow2
++; CHECK: call void @llvm.set.loop.iterations
++; CHECK: call i1 @llvm.loop.decrement
++; LEGAL-LABEL: name: srem_neg_pow2
++; LEGAL-NOT: PseudoJL
++define dso_local i32 @srem_neg_pow2(i32 noundef %n) local_unnamed_addr {
++entry:
++  br label %for.body
++
++for.body:
++  %i = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %a = phi i32 [ 1000, %entry ], [ %r, %for.body ]
++  %r = srem i32 %a, -8
++  %inc = add nuw nsw i32 %i, 1
++  %exitcond.not = icmp eq i32 %inc, %n
++  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
++
++for.cond.cleanup:
++  ret i32 %r
++}
++
+ ; CHECK-LABEL: udiv_pow2
+ ; CHECK: call void @llvm.set.loop.iterations
+ ; CHECK: call i1 @llvm.loop.decrement
+diff --git a/llvm/test/CodeGen/AIE/srem-by-pow2.ll b/llvm/test/CodeGen/AIE/srem-by-pow2.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..d113cc015fb9fd20f97a43c80f94a5cacc315c61
+--- /dev/null
++++ b/llvm/test/CodeGen/AIE/srem-by-pow2.ll
+@@ -0,0 +1,428 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; This file is licensed under the Apache License v2.0 with LLVM Exceptions.
++; See https://llvm.org/LICENSE.txt for license information.
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++;
++; (c) Copyright 2026 Advanced Micro Devices, Inc. or its affiliates
++; RUN: llc -mtriple=aie2 -O2 %s -o - | FileCheck %s --check-prefix=AIE2
++; RUN: llc -mtriple=aie2p -O2 %s -o - | FileCheck %s --check-prefix=AIE2P
++; RUN: llc -mtriple=aie2ps -O2 %s -o - | FileCheck %s --check-prefix=AIE2PS
++
++; A signed remainder by a power of two needs no call of __modsi3 or __moddi3.
++
++define i32 @srem_i32_by_1(i32 %x) {
++; AIE2-LABEL: srem_i32_by_1:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    nop // Delay Slot 5
++; AIE2-NEXT:    nop // Delay Slot 4
++; AIE2-NEXT:    nop // Delay Slot 3
++; AIE2-NEXT:    nop // Delay Slot 2
++; AIE2-NEXT:    mova r0, #0 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i32_by_1:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    nop // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    nop // Delay Slot 2
++; AIE2P-NEXT:    mova r0, #0 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i32_by_1:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    nop // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    nop // Delay Slot 2
++; AIE2PS-NEXT:    mova r0, #0 // Delay Slot 1
++  %r = srem i32 %x, 1
++  ret i32 %r
++}
++
++define i32 @srem_i32_by_2(i32 %x) {
++; AIE2-LABEL: srem_i32_by_2:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    mova r0, #-31; ret lr ; nopm
++; AIE2-NEXT:    mova r2, #1; ashl r0, r1, r0 // Delay Slot 5
++; AIE2-NEXT:    and r0, r0, r2 // Delay Slot 4
++; AIE2-NEXT:    add r1, r1, r0 // Delay Slot 3
++; AIE2-NEXT:    and r1, r1, r2 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r1, r0 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i32_by_2:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-31; ret lr; nopm
++; AIE2P-NEXT:    mova r2, #1; ashl r0, r1, r0 // Delay Slot 5
++; AIE2P-NEXT:    and r0, r0, r2 // Delay Slot 4
++; AIE2P-NEXT:    add r1, r1, r0 // Delay Slot 3
++; AIE2P-NEXT:    and r1, r1, r2 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r1, r0 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i32_by_2:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-31; ret lr; nopm
++; AIE2PS-NEXT:    mova r2, #1; ashl r0, r1, r0 // Delay Slot 5
++; AIE2PS-NEXT:    and r0, r0, r2 // Delay Slot 4
++; AIE2PS-NEXT:    add r4, r1, r0 // Delay Slot 3
++; AIE2PS-NEXT:    and r2, r4, r2 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r2, r0 // Delay Slot 1
++  %r = srem i32 %x, 2
++  ret i32 %r
++}
++
++define i32 @srem_i32_by_8(i32 %x) {
++; AIE2-LABEL: srem_i32_by_8:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    mova r0, #-31; ret lr ; nopm
++; AIE2-NEXT:    mova r2, #7; ashl r0, r1, r0 // Delay Slot 5
++; AIE2-NEXT:    and r0, r0, r2 // Delay Slot 4
++; AIE2-NEXT:    add r1, r1, r0 // Delay Slot 3
++; AIE2-NEXT:    and r1, r1, r2 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r1, r0 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i32_by_8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-31; ret lr; nopm
++; AIE2P-NEXT:    mova r2, #7; ashl r0, r1, r0 // Delay Slot 5
++; AIE2P-NEXT:    and r0, r0, r2 // Delay Slot 4
++; AIE2P-NEXT:    add r1, r1, r0 // Delay Slot 3
++; AIE2P-NEXT:    and r1, r1, r2 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r1, r0 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i32_by_8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-31; ret lr; nopm
++; AIE2PS-NEXT:    mova r2, #7; ashl r0, r1, r0 // Delay Slot 5
++; AIE2PS-NEXT:    and r0, r0, r2 // Delay Slot 4
++; AIE2PS-NEXT:    add r4, r1, r0 // Delay Slot 3
++; AIE2PS-NEXT:    and r2, r4, r2 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r2, r0 // Delay Slot 1
++  %r = srem i32 %x, 8
++  ret i32 %r
++}
++
++define i32 @srem_i32_by_int_min(i32 %x) {
++; AIE2-LABEL: srem_i32_by_int_min:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    movxm r0, #2147483647
++; AIE2-NEXT:    mova r2, #-31; ret lr
++; AIE2-NEXT:    ashl r2, r1, r2 // Delay Slot 5
++; AIE2-NEXT:    and r2, r2, r0 // Delay Slot 4
++; AIE2-NEXT:    add r1, r1, r2 // Delay Slot 3
++; AIE2-NEXT:    and r0, r1, r0 // Delay Slot 2
++; AIE2-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i32_by_int_min:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    movxm r0, #2147483647
++; AIE2P-NEXT:    mova r2, #-31; ret lr
++; AIE2P-NEXT:    ashl r2, r1, r2 // Delay Slot 5
++; AIE2P-NEXT:    and r2, r2, r0 // Delay Slot 4
++; AIE2P-NEXT:    add r1, r1, r2 // Delay Slot 3
++; AIE2P-NEXT:    and r0, r1, r0 // Delay Slot 2
++; AIE2P-NEXT:    sub r0, r0, r2 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i32_by_int_min:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    movxm r0, #2147483647
++; AIE2PS-NEXT:    mova r2, #-31; ret lr
++; AIE2PS-NEXT:    ashl r2, r1, r2 // Delay Slot 5
++; AIE2PS-NEXT:    and r2, r2, r0 // Delay Slot 4
++; AIE2PS-NEXT:    add r4, r1, r2 // Delay Slot 3
++; AIE2PS-NEXT:    and r0, r4, r0 // Delay Slot 2
++; AIE2PS-NEXT:    sub r0, r0, r2 // Delay Slot 1
++  %r = srem i32 %x, -2147483648
++  ret i32 %r
++}
++
++define i32 @srem_i32_by_8_is_zero(i32 %x) {
++; AIE2-LABEL: srem_i32_by_8_is_zero:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; mova r0, #-31; nops ; nopxm ; nopv
++; AIE2-NEXT:    nopa ; ashl r0, r1, r0
++; AIE2-NEXT:    mova r2, #7; ret lr
++; AIE2-NEXT:    and r0, r0, r2 // Delay Slot 5
++; AIE2-NEXT:    add r1, r1, r0 // Delay Slot 4
++; AIE2-NEXT:    and r1, r1, r2 // Delay Slot 3
++; AIE2-NEXT:    sub r0, r1, r0 // Delay Slot 2
++; AIE2-NEXT:    eqz r0, r0 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i32_by_8_is_zero:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-31; nopb ; nops ; nopxm ; nopv
++; AIE2P-NEXT:    nopa ; ashl r0, r1, r0
++; AIE2P-NEXT:    mova r2, #7; ret lr
++; AIE2P-NEXT:    and r0, r0, r2 // Delay Slot 5
++; AIE2P-NEXT:    add r1, r1, r0 // Delay Slot 4
++; AIE2P-NEXT:    and r1, r1, r2 // Delay Slot 3
++; AIE2P-NEXT:    sub r0, r1, r0 // Delay Slot 2
++; AIE2P-NEXT:    eqz r0, r0 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i32_by_8_is_zero:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-31; nopb ; nops ; nopxm ; nopv
++; AIE2PS-NEXT:    nopa ; ashl r0, r1, r0
++; AIE2PS-NEXT:    mova r2, #7; ret lr
++; AIE2PS-NEXT:    and r0, r0, r2 // Delay Slot 5
++; AIE2PS-NEXT:    add r4, r1, r0 // Delay Slot 4
++; AIE2PS-NEXT:    and r2, r4, r2 // Delay Slot 3
++; AIE2PS-NEXT:    sub r0, r2, r0 // Delay Slot 2
++; AIE2PS-NEXT:    eqz r0, r0 // Delay Slot 1
++  %r = srem i32 %x, 8
++  %c = icmp eq i32 %r, 0
++  %z = zext i1 %c to i32
++  ret i32 %z
++}
++
++define i64 @srem_i64_by_1(i64 %x) {
++; AIE2-LABEL: srem_i64_by_1:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; nopa ; nops ; ret lr ; nopm ; nopv
++; AIE2-NEXT:    nopx // Delay Slot 5
++; AIE2-NEXT:    nop // Delay Slot 4
++; AIE2-NEXT:    nop // Delay Slot 3
++; AIE2-NEXT:    nop // Delay Slot 2
++; AIE2-NEXT:    mova r1, #0; movx r0, #0 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i64_by_1:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2P-NEXT:    nopx // Delay Slot 5
++; AIE2P-NEXT:    nop // Delay Slot 4
++; AIE2P-NEXT:    nop // Delay Slot 3
++; AIE2P-NEXT:    nop // Delay Slot 2
++; AIE2P-NEXT:    mova r1, #0; movx r0, #0 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i64_by_1:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    nopa ; nopb ; nops ; ret lr; nopm ; nopv
++; AIE2PS-NEXT:    nopx // Delay Slot 5
++; AIE2PS-NEXT:    nop // Delay Slot 4
++; AIE2PS-NEXT:    nop // Delay Slot 3
++; AIE2PS-NEXT:    nop // Delay Slot 2
++; AIE2PS-NEXT:    mova r1, #0; movx r0, #0 // Delay Slot 1
++  %r = srem i64 %x, 1
++  ret i64 %r
++}
++
++define i64 @srem_i64_by_2(i64 %x) {
++; AIE2-LABEL: srem_i64_by_2:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    mova r0, #-31; nopb ; nopxm
++; AIE2-NEXT:    mova r1, #1; ashl r0, r3, r0
++; AIE2-NEXT:    and r3, r0, r1
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    add r0, r2, r3 // Delay Slot 5
++; AIE2-NEXT:    and r1, r0, r1 // Delay Slot 4
++; AIE2-NEXT:    sub r0, r1, r3 // Delay Slot 3
++; AIE2-NEXT:    mova r2, #0; ltu r1, r1, r3 // Delay Slot 2
++; AIE2-NEXT:    sub r1, r2, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i64_by_2:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-31; nopb ; nopxm
++; AIE2P-NEXT:    mova r1, #1; ashl r0, r3, r0
++; AIE2P-NEXT:    and r3, r0, r1
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    add r0, r2, r3 // Delay Slot 5
++; AIE2P-NEXT:    and r1, r0, r1 // Delay Slot 4
++; AIE2P-NEXT:    sub r0, r1, r3 // Delay Slot 3
++; AIE2P-NEXT:    mova r2, #0; ltu r1, r1, r3 // Delay Slot 2
++; AIE2P-NEXT:    sub r1, r2, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i64_by_2:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-31; nopb ; nopxm
++; AIE2PS-NEXT:    mova r4, #1; ashl r0, r3, r0
++; AIE2PS-NEXT:    and r6, r0, r4
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    add r0, r2, r6 // Delay Slot 5
++; AIE2PS-NEXT:    and r2, r0, r4 // Delay Slot 4
++; AIE2PS-NEXT:    sub r0, r2, r6 // Delay Slot 3
++; AIE2PS-NEXT:    mova r4, #0; ltu r2, r2, r6 // Delay Slot 2
++; AIE2PS-NEXT:    sub r1, r4, r2 // Delay Slot 1
++  %r = srem i64 %x, 2
++  ret i64 %r
++}
++
++define i64 @srem_i64_by_8(i64 %x) {
++; AIE2-LABEL: srem_i64_by_8:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    mova r0, #-31; nopb ; nopxm
++; AIE2-NEXT:    mova r1, #7; ashl r0, r3, r0
++; AIE2-NEXT:    and r3, r0, r1
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    add r0, r2, r3 // Delay Slot 5
++; AIE2-NEXT:    and r1, r0, r1 // Delay Slot 4
++; AIE2-NEXT:    sub r0, r1, r3 // Delay Slot 3
++; AIE2-NEXT:    mova r2, #0; ltu r1, r1, r3 // Delay Slot 2
++; AIE2-NEXT:    sub r1, r2, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i64_by_8:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-31; nopb ; nopxm
++; AIE2P-NEXT:    mova r1, #7; ashl r0, r3, r0
++; AIE2P-NEXT:    and r3, r0, r1
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    add r0, r2, r3 // Delay Slot 5
++; AIE2P-NEXT:    and r1, r0, r1 // Delay Slot 4
++; AIE2P-NEXT:    sub r0, r1, r3 // Delay Slot 3
++; AIE2P-NEXT:    mova r2, #0; ltu r1, r1, r3 // Delay Slot 2
++; AIE2P-NEXT:    sub r1, r2, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i64_by_8:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-31; nopb ; nopxm
++; AIE2PS-NEXT:    mova r4, #7; ashl r0, r3, r0
++; AIE2PS-NEXT:    and r6, r0, r4
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    add r0, r2, r6 // Delay Slot 5
++; AIE2PS-NEXT:    and r2, r0, r4 // Delay Slot 4
++; AIE2PS-NEXT:    sub r0, r2, r6 // Delay Slot 3
++; AIE2PS-NEXT:    mova r4, #0; ltu r2, r2, r6 // Delay Slot 2
++; AIE2PS-NEXT:    sub r1, r4, r2 // Delay Slot 1
++  %r = srem i64 %x, 8
++  ret i64 %r
++}
++
++define i64 @srem_i64_by_2_40(i64 %x) {
++; AIE2-LABEL: srem_i64_by_2_40:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    mova r0, #-31
++; AIE2-NEXT:    ashl r1, r3, r0
++; AIE2-NEXT:    extend.u8 r4, r1
++; AIE2-NEXT:    add r2, r2, r1; mov r0, r2
++; AIE2-NEXT:    ltu r1, r2, r1
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    add r2, r3, r4 // Delay Slot 5
++; AIE2-NEXT:    add r2, r2, r1 // Delay Slot 4
++; AIE2-NEXT:    extend.u8 r2, r2 // Delay Slot 3
++; AIE2-NEXT:    sub r2, r2, r4 // Delay Slot 2
++; AIE2-NEXT:    sub r1, r2, r1 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i64_by_2_40:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-31; nopx
++; AIE2P-NEXT:    ashl r1, r3, r0
++; AIE2P-NEXT:    extend.u8 r4, r1
++; AIE2P-NEXT:    add r2, r2, r1; mov r0, r2
++; AIE2P-NEXT:    ltu r1, r2, r1
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    add r2, r3, r4 // Delay Slot 5
++; AIE2P-NEXT:    add r2, r2, r1 // Delay Slot 4
++; AIE2P-NEXT:    extend.u8 r2, r2 // Delay Slot 3
++; AIE2P-NEXT:    sub r2, r2, r4 // Delay Slot 2
++; AIE2P-NEXT:    sub r1, r2, r1 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i64_by_2_40:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-31; nopx
++; AIE2PS-NEXT:    ashl r4, r3, r0
++; AIE2PS-NEXT:    extend.u8 r6, r4
++; AIE2PS-NEXT:    add r2, r2, r4; mov r0, r2
++; AIE2PS-NEXT:    ltu r2, r2, r4
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    add r4, r3, r6 // Delay Slot 5
++; AIE2PS-NEXT:    add r4, r4, r2 // Delay Slot 4
++; AIE2PS-NEXT:    extend.u8 r4, r4 // Delay Slot 3
++; AIE2PS-NEXT:    sub r4, r4, r6 // Delay Slot 2
++; AIE2PS-NEXT:    sub r1, r4, r2 // Delay Slot 1
++  %r = srem i64 %x, 1099511627776
++  ret i64 %r
++}
++
++define i64 @srem_i64_by_int_min(i64 %x) {
++; AIE2-LABEL: srem_i64_by_int_min:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    nopb ; mova r0, #-31; nops ; movxm r1, #2147483647; nopv
++; AIE2-NEXT:    nopa ; nopb ; ashl r4, r3, r0
++; AIE2-NEXT:    and r5, r4, r1
++; AIE2-NEXT:    add r2, r2, r4; mov r0, r2
++; AIE2-NEXT:    ltu r2, r2, r4
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    add r3, r3, r5 // Delay Slot 5
++; AIE2-NEXT:    add r3, r3, r2 // Delay Slot 4
++; AIE2-NEXT:    and r1, r3, r1 // Delay Slot 3
++; AIE2-NEXT:    sub r1, r1, r5 // Delay Slot 2
++; AIE2-NEXT:    sub r1, r1, r2 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i64_by_int_min:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-31; nopb ; nops ; movxm r1, #2147483647; nopv
++; AIE2P-NEXT:    nopa ; ashl r4, r3, r0; nopm
++; AIE2P-NEXT:    and r5, r4, r1
++; AIE2P-NEXT:    add r2, r2, r4; mov r0, r2
++; AIE2P-NEXT:    ltu r2, r2, r4
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    add r3, r3, r5 // Delay Slot 5
++; AIE2P-NEXT:    add r3, r3, r2 // Delay Slot 4
++; AIE2P-NEXT:    and r1, r3, r1 // Delay Slot 3
++; AIE2P-NEXT:    sub r1, r1, r5 // Delay Slot 2
++; AIE2P-NEXT:    sub r1, r1, r2 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i64_by_int_min:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-31; nopb ; nops ; movxm r4, #2147483647; nopv
++; AIE2PS-NEXT:    nopa ; ashl r6, r3, r0; nopm
++; AIE2PS-NEXT:    and r16, r6, r4
++; AIE2PS-NEXT:    add r2, r2, r6; mov r0, r2
++; AIE2PS-NEXT:    ltu r2, r2, r6
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    add r6, r3, r16 // Delay Slot 5
++; AIE2PS-NEXT:    add r6, r6, r2 // Delay Slot 4
++; AIE2PS-NEXT:    and r4, r6, r4 // Delay Slot 3
++; AIE2PS-NEXT:    sub r4, r4, r16 // Delay Slot 2
++; AIE2PS-NEXT:    sub r1, r4, r2 // Delay Slot 1
++  %r = srem i64 %x, -9223372036854775808
++  ret i64 %r
++}
++
++define i32 @srem_i64_by_8_is_zero(i64 %x) {
++; AIE2-LABEL: srem_i64_by_8_is_zero:
++; AIE2:       // %bb.0:
++; AIE2-NEXT:    mova r0, #-31
++; AIE2-NEXT:    mova r3, #7; ashl r0, r2, r0
++; AIE2-NEXT:    and r0, r0, r3
++; AIE2-NEXT:    add r1, r1, r0
++; AIE2-NEXT:    and r1, r1, r3
++; AIE2-NEXT:    ret lr
++; AIE2-NEXT:    sub r2, r1, r0 // Delay Slot 5
++; AIE2-NEXT:    mova r3, #0; ltu r0, r1, r0 // Delay Slot 4
++; AIE2-NEXT:    sub r0, r3, r0 // Delay Slot 3
++; AIE2-NEXT:    or r0, r2, r0 // Delay Slot 2
++; AIE2-NEXT:    eqz r0, r0 // Delay Slot 1
++;
++; AIE2P-LABEL: srem_i64_by_8_is_zero:
++; AIE2P:       // %bb.0:
++; AIE2P-NEXT:    mova r0, #-31
++; AIE2P-NEXT:    mova r3, #7; ashl r0, r2, r0
++; AIE2P-NEXT:    and r0, r0, r3
++; AIE2P-NEXT:    add r1, r1, r0
++; AIE2P-NEXT:    and r1, r1, r3
++; AIE2P-NEXT:    ret lr
++; AIE2P-NEXT:    sub r2, r1, r0 // Delay Slot 5
++; AIE2P-NEXT:    mova r3, #0; ltu r0, r1, r0 // Delay Slot 4
++; AIE2P-NEXT:    sub r0, r3, r0 // Delay Slot 3
++; AIE2P-NEXT:    or r0, r2, r0 // Delay Slot 2
++; AIE2P-NEXT:    eqz r0, r0 // Delay Slot 1
++;
++; AIE2PS-LABEL: srem_i64_by_8_is_zero:
++; AIE2PS:       // %bb.0:
++; AIE2PS-NEXT:    mova r0, #-31
++; AIE2PS-NEXT:    mova r4, #7; ashl r0, r2, r0
++; AIE2PS-NEXT:    and r0, r0, r4
++; AIE2PS-NEXT:    add r2, r1, r0
++; AIE2PS-NEXT:    and r2, r2, r4
++; AIE2PS-NEXT:    ret lr
++; AIE2PS-NEXT:    sub r4, r2, r0 // Delay Slot 5
++; AIE2PS-NEXT:    mova r6, #0; ltu r0, r2, r0 // Delay Slot 4
++; AIE2PS-NEXT:    sub r0, r6, r0 // Delay Slot 3
++; AIE2PS-NEXT:    or r0, r4, r0 // Delay Slot 2
++; AIE2PS-NEXT:    eqz r0, r0 // Delay Slot 1
++  %r = srem i64 %x, 8
++  %c = icmp eq i64 %r, 0
++  %z = zext i1 %c to i32
++  ret i32 %z
++}

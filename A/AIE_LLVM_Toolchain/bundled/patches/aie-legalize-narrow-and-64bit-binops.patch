@@ -28,7 +28,7 @@ takes the rules of G_AND / G_OR. Clamp these to 1024 bits so that
 Fixes #1425
 Fixes #1322
 ---
-Upstream: https://github.com/Xilinx/llvm-aie/pull/1427 (merged after f09f544d)
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1427 (merged after f09f544d, as 46b61fefbe65)
 
  llvm/lib/Target/AIE/AIELegalizerHelper.cpp    |  34 +-
  .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |  49 ++-
@@ -1948,7 +1948,7 @@ on the element size: bitcast them to 32-bit elements, as G_SELECT does.
 
 Part of #1393
 ---
-Upstream: https://github.com/Xilinx/llvm-aie/pull/1427 (merged after f09f544d)
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1427 (merged after f09f544d, as 46b61fefbe65)
 
  .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |   6 +
  .../Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp |   6 +
@@ -2608,7 +2608,7 @@ G_ADD and G_SUB on vectors of 64-bit elements had no legalization rule.
 The vector unit adds 64-bit lanes only in accumulators; compute them
 lane by lane, each as a 64-bit scalar add / sub.
 ---
-Upstream: https://github.com/Xilinx/llvm-aie/pull/1427 (merged after f09f544d)
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1427 (merged after f09f544d, as 46b61fefbe65)
 
  .../Target/AIE/aie2p/AIE2PLegalizerInfo.cpp   |   3 +
  .../Target/AIE/aie2ps/AIE2PSLegalizerInfo.cpp |   3 +

@@ -53,6 +53,11 @@ atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-lower-copysign-fpclass.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-bf16-fcmp-signed-zero.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/compiler-rt-aie-float-to-int64.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-ptr-mod-opt-stores.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-postra-unread-mode-writes.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-zol-bf16-fcmp-calls.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie-srem-by-pow2.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/aie2p-store-path-ports.patch
+atomic_patch -p1 ${WORKSPACE}/srcdir/patches/compiler-rt-aie-udivmoddi4.patch
 
 # llvm-libc's header generator (libc/utils/hdrgen) runs under the build image's
 # Python and imports PyYAML, which the base image lacks.

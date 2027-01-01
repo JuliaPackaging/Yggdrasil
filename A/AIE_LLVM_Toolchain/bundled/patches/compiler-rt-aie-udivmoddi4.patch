@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Fri, 1 Jan 2027 10:28:19 +0000
+Subject: [PATCH] [compiler-rt][AIE] Build udivmoddi4
+
+`__divdi3`, `__moddi3` and `__divmoddi4` call `__udivmoddi4`, which the
+library didn't have, so that a program with a signed 64-bit division didn't
+link. It was left out as llc couldn't select G_CTTZ_ZERO_UNDEF. It can now
+on AIE2P, AIE2PS and AIE4, but not on AIE2, where the function is still
+left out.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1681 (open)
+
+ compiler-rt/lib/builtins/CMakeLists.txt | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/compiler-rt/lib/builtins/CMakeLists.txt b/compiler-rt/lib/builtins/CMakeLists.txt
+index 56523f2d77ec7eddb05104c26a9c0ff672083b89..2cb4d4ee5494789635f29a79e10334733560fb60 100644
+--- a/compiler-rt/lib/builtins/CMakeLists.txt
++++ b/compiler-rt/lib/builtins/CMakeLists.txt
+@@ -486,6 +486,7 @@ set (aie2_SOURCES
+ 
+ set(aie2p_SOURCES
+   ${aie2_GENERIC_SOURCES}
++  udivmoddi4.c
+   aie2p/divsi3.c
+   aie2p/modsi3.c
+   aie2p/udivsi3.c
+@@ -494,6 +495,7 @@ set(aie2p_SOURCES
+ 
+ set(aie2ps_SOURCES
+   ${aie2_GENERIC_SOURCES}
++  udivmoddi4.c
+   aie2ps/divsi3.c
+   aie2ps/modsi3.c
+   aie2ps/udivsi3.c
+@@ -502,6 +504,7 @@ set(aie2ps_SOURCES
+ 
+ set(aie4_SOURCES
+   ${aie2_GENERIC_SOURCES}
++  udivmoddi4.c
+   aie4/divsi3.c
+   aie4/modsi3.c
+   aie4/udivsi3.c
