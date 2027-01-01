@@ -9,6 +9,27 @@ using BinaryBuilder2: get_default_target_spec, default_build_spec_generator
 
 # The versions of the JLLs of each GCC major version's runtime libraries
 const csl_gcc_jll_versions = Dict(
+    # GCC 6.5.0 (`GCC@6`): libgfortran 3
+    6 => Dict(
+        "GCC_support_libraries_jll" => v"6.5.2",
+        "LibStdCxx_jll" => v"6.5.2",
+        "LibGFortran_jll" => v"6.5.2",
+        "GCC_crt_objects_jll" => v"6.5.2",
+    ),
+    # GCC 7.5.0 (`GCC@7`): libgfortran 4
+    7 => Dict(
+        "GCC_support_libraries_jll" => v"7.5.2",
+        "LibStdCxx_jll" => v"7.5.2",
+        "LibGFortran_jll" => v"7.5.1",
+        "GCC_crt_objects_jll" => v"7.5.2",
+    ),
+    # GCC 11.5.0, 12.5.0 and 13.5.0 (`GCC@11`, `GCC@12`, `GCC@13`, Yggdrasil #16326, #16325, #16324)
+    (major => Dict(
+        "GCC_support_libraries_jll" => VersionNumber(major, 5, 0),
+        "LibStdCxx_jll" => VersionNumber(major, 5, 0),
+        "LibGFortran_jll" => VersionNumber(major, 5, 0),
+        "GCC_crt_objects_jll" => VersionNumber(major, 5, 0),
+    ) for major in (11, 12, 13))...,
     # GCC 14.4.0 (`GCC@14`, Yggdrasil #16092)
     14 => Dict(
         "GCC_support_libraries_jll" => v"14.4.3",
@@ -25,6 +46,10 @@ const csl_gcc_jll_versions = Dict(
     ),
 )
 
+# The GCC whose runtime libraries the libgfortran 3 and 4 builds ship, apart from `libstdc++`
+# and `libgomp`: the newest major version with that libgfortran
+const csl_libgfortran_gcc_major = Dict(3 => 6, 4 => 7)
+
 # The triplet naming `lib/gcc/<triplet>/<gcc_major>`, where Julia's `deps/csl.mk` finds the
 # static libraries and objects: BinaryBuilder's `aatriplet`, without OS versions.
 csl_static_triplet(target::AbstractString) =
@@ -32,34 +57,72 @@ csl_static_triplet(target::AbstractString) =
 
 const csl_script = raw"""
 # The GCC JLLs are installed in `${prefix}/gcc`, `Mingw_jll` in `${prefix}/mingw`: only the
-# files copied out of them below end up in this JLL.
+# files copied out of them below end up in this JLL.  The libgfortran 3 and 4 builds take
+# their runtime libraries from an older GCC in `${prefix}/gcc`, and `libstdc++` and `libgomp`
+# from this version's GCC, in `${prefix}/gcc_cxx/<major version>`.
 shopt -s nullglob
 gcc_libdirs=( ${prefix}/gcc/*/lib* )
 if [[ ${#gcc_libdirs[@]} == 0 ]]; then
     echo "No GCC runtime library directory in ${prefix}/gcc" >&2
     exit 1
 fi
-# `GCC_crt_objects_jll` installs into `lib/gcc/<triplet>/<GCC version>`
-gcc_versions=( ${prefix}/gcc/lib/gcc/*/* )
-if [[ ${#gcc_versions[@]} != 1 ]]; then
-    echo "Expected one GCC version in ${prefix}/gcc/lib/gcc, found: ${gcc_versions[*]}" >&2
+cxx_dirs=( ${prefix}/gcc_cxx/* )
+if [[ ${#cxx_dirs[@]} == 0 ]]; then
+    # `GCC_crt_objects_jll` installs into `lib/gcc/<triplet>/<GCC version>`
+    gcc_versions=( ${prefix}/gcc/lib/gcc/*/* )
+    if [[ ${#gcc_versions[@]} != 1 ]]; then
+        echo "Expected one GCC version in ${prefix}/gcc/lib/gcc, found: ${gcc_versions[*]}" >&2
+        exit 1
+    fi
+    GCC_MAJOR=$(basename "${gcc_versions[0]}")
+    GCC_MAJOR=${GCC_MAJOR%%.*}
+elif [[ ${#cxx_dirs[@]} == 1 ]]; then
+    GCC_MAJOR=$(basename "${cxx_dirs[0]}")
+else
+    echo "Expected one GCC in ${prefix}/gcc_cxx, found: ${cxx_dirs[*]}" >&2
     exit 1
 fi
-GCC_MAJOR=$(basename "${gcc_versions[0]}")
-GCC_MAJOR=${GCC_MAJOR%%.*}
-static_destdir="${prefix}/lib/gcc/$(sed -E -e 's/^armv[67]l-/arm-/' -e 's/(darwin|freebsd)[0-9.]+$/\1/' <<< "${target}")/${GCC_MAJOR}"
+# Named after this version's GCC, whatever the libgfortran version (Julia's `deps/csl.mk`).
+# Before v1.1.0, the static libraries were in `lib` (JuliaLang/julia#48081).
+if [[ "${STATIC_IN_LIBDIR}" == "true" ]]; then
+    static_destdir="${prefix}/lib"
+else
+    static_destdir="${prefix}/lib/gcc/$(sed -E -e 's/^armv[67]l-/arm-/' -e 's/(darwin|freebsd)[0-9.]+$/\1/' <<< "${target}")/${GCC_MAJOR}"
+fi
+
+# Copy the shared libraries and their symlinks in the GCC library directories `${3}...` whose
+# names match the pattern `${1}` and not `${2}` into `${shlibdir}`
+shopt -s extglob
+copy_shlibs() {
+    local include="${1}" exclude="${2}"; shift 2
+    local d f
+    for d in "$@"; do
+        for f in ${d}/*.${dlext} ${d}/*.${dlext}.*; do
+            # Skip the GDB pretty printers (`libstdc++.so.6.0.33-gdb.py`) and, on Windows,
+            # the import libraries (`libgfortran.dll.a`)
+            [[ "${f}" == *.py || "${f}" == *.a ]] && continue
+            [[ "$(basename "${f}")" == ${include} && "$(basename "${f}")" != ${exclude} ]] || continue
+            cp -av "${f}" ${shlibdir}/
+        done
+    done
+}
 
 # Every shared library and its symlinks, including the linker script `libgcc_s.so`, which
 # lets `gcc -shared` linking against this prefix pick up `libgcc.a` (JuliaLang/julia#61824)
 mkdir -p ${shlibdir}
-for d in "${gcc_libdirs[@]}"; do
-    for f in ${d}/*.${dlext} ${d}/*.${dlext}.*; do
-        # Skip the GDB pretty printers (`libstdc++.so.6.0.33-gdb.py`) and, on Windows,
-        # the import libraries (`libgfortran.dll.a`)
-        [[ "${f}" == *.py || "${f}" == *.a ]] && continue
-        cp -av "${f}" ${shlibdir}/
-    done
-done
+if [[ ${#cxx_dirs[@]} == 0 ]]; then
+    copy_shlibs '*' '' "${gcc_libdirs[@]}"
+else
+    # `libstdc++` and `libgomp` from this version's GCC.  On macOS also `libgcc_s`: its
+    # `libstdc++` links `libgcc_s.1.1.dylib` from GCC 12 on, and `libgcc_s.1.dylib` forwards
+    # to it there.
+    cxx_libs='@(libstdc++|libgomp)*'
+    if [[ ${target} == *-darwin* ]]; then
+        cxx_libs='@(libstdc++|libgomp|libgcc_s)*'
+    fi
+    copy_shlibs '*' "${cxx_libs}" "${gcc_libdirs[@]}"
+    copy_shlibs "${cxx_libs}" '' ${cxx_dirs[0]}/*/lib*
+fi
 
 # Install the one file named `${2}` found under `${1}` into `${static_destdir}`
 install_one() {
@@ -137,7 +200,7 @@ if [[ ${target} == *-mingw* ]]; then
 fi
 """
 
-function csl_products(platform, gcc_major::Int, unix_staticlibs::Bool)
+function csl_products(platform, gcc_major::Int, unix_staticlibs::Bool, static_in_libdir::Bool)
     products = AbstractProduct[
         LibraryProduct([
                 # On Linux and FreeBSD, `libgcc_s.so` is a linker script, not the library
@@ -154,16 +217,25 @@ function csl_products(platform, gcc_major::Int, unix_staticlibs::Bool)
         LibraryProduct("libgomp", :libgomp),
         LibraryProduct("libatomic", :libatomic),
     ]
-    # `libgfortran` links `libquadmath` wherever GCC has `__float128`.  Julia's stdlib
-    # wrapper of this JLL also has a `libquadmath` product.
-    if arch(platform) ∈ ("x86_64", "i686", "powerpc64le") || Sys.isapple(platform)
+    # On x86_64 macOS, BinaryBuilder2's GCC 11 and later name `libgcc_s`
+    # `libgcc_s.1.1.dylib`, with a `libgcc_s.1.dylib` that forwards to it.  The libgfortran 3
+    # and 4 builds' runtime libraries, from GCC 6 and 7, link the latter.
+    if Sys.isapple(platform) && arch(platform) == "x86_64" && libgfortran_version(platform).major < 5
+        push!(products, LibraryProduct("lib/libgcc_s.1.dylib", :libgcc_s_1))
+    end
+    # `libgfortran` links `libquadmath` wherever GCC has `__float128` (on powerpc64le, from
+    # GCC 8, i.e. libgfortran 5, on).  Julia's stdlib wrapper of this JLL also has a
+    # `libquadmath` product.
+    if arch(platform) ∈ ("x86_64", "i686") || Sys.isapple(platform) ||
+       (arch(platform) == "powerpc64le" && libgfortran_version(platform).major >= 5)
         push!(products, LibraryProduct("libquadmath", :libquadmath))
     end
     # GCC builds no libssp for musl
     if libc(platform) != "musl"
         push!(products, LibraryProduct("libssp", :libssp))
     end
-    destdir = "lib/gcc/$(csl_static_triplet(triplet(BinaryBuilder2.gcc_platform(platform))))/$(gcc_major)"
+    destdir = static_in_libdir ? "lib" :
+        "lib/gcc/$(csl_static_triplet(triplet(BinaryBuilder2.gcc_platform(platform))))/$(gcc_major)"
     static_files = String[]
     if Sys.iswindows(platform)
         # The other libraries link it
@@ -191,28 +263,48 @@ function csl_products(platform, gcc_major::Int, unix_staticlibs::Bool)
 end
 
 """
-    build_csl_bb2(version; gcc_major, unix_staticlibs, julia_compat)
+    build_csl_bb2(version; gcc_major, unix_staticlibs, julia_compat, libgfortran_versions = [5])
 
-Build CompilerSupportLibraries `version` for libgfortran 5 on every supported platform, with
-the runtime libraries of GCC `gcc_major(platform)`.  `unix_staticlibs` also ships `libgcc.a`
-and the CRT objects (and, on glibc, `libc_nonshared.a`) that Julia links pkgimages with
-outside Windows; Windows always gets its static and import libraries.
+Build CompilerSupportLibraries `version` on every supported platform, with the runtime
+libraries of GCC `gcc_major(platform)`, for each of `libgfortran_versions` that a GCC has
+builds for there.  The libgfortran 3 and 4 builds ship the runtime libraries of GCC 6 and 7,
+except `libstdc++` and `libgomp` (and on macOS `libgcc_s`), which come from GCC
+`gcc_major(platform)`.  `unix_staticlibs` also ships `libgcc.a` and the CRT objects (and, on
+glibc, `libc_nonshared.a`) that Julia links pkgimages with outside Windows; Windows always
+gets its static and import libraries.
 """
 function build_csl_bb2(version::VersionNumber; gcc_major::Function, unix_staticlibs::Bool,
-                       julia_compat::String)
+                       julia_compat::String, libgfortran_versions::Vector{Int} = [5])
     name = "CompilerSupportLibraries"
-    script = "UNIX_STATICLIBS=$(unix_staticlibs)\n" * csl_script
+    # Before v1.1.0, the static libraries were in `lib` (JuliaLang/julia#48081)
+    static_in_libdir = version < v"1.1.0"
+    script = "UNIX_STATICLIBS=$(unix_staticlibs)\nSTATIC_IN_LIBDIR=$(static_in_libdir)\n" * csl_script
 
-    platforms = map(supported_platforms()) do p
+    # The GCC whose runtime libraries, `libgfortran` among them, `platform`'s build ships
+    runtime_gcc_major(platform) = get(csl_libgfortran_gcc_major,
+                                      libgfortran_version(platform).major, gcc_major(platform))
+
+    platforms = AbstractPlatform[]
+    for p in supported_platforms(), v in libgfortran_versions
         p = deepcopy(p)
-        p["libgfortran_version"] = "5.0.0"
-        return p
+        p["libgfortran_version"] = "$(v).0.0"
+        if runtime_gcc_major(p) ∈ BinaryBuilder2.BinaryBuilderToolchains.available_gcc_majors(p)
+            push!(platforms, p)
+        end
     end
 
     function build_spec_generator(host, platform)
         target = BinaryBuilder2.host_if_crossplatform(platform)
+        runtime_major = runtime_gcc_major(target)
         gcc_deps = [JLLSource(jll; version, target="gcc")
-                    for (jll, version) in csl_gcc_jll_versions[gcc_major(target)]]
+                    for (jll, version) in csl_gcc_jll_versions[runtime_major]]
+        if runtime_major != gcc_major(target)
+            cxx_major = gcc_major(target)
+            for jll in ("LibStdCxx_jll", "GCC_support_libraries_jll")
+                push!(gcc_deps, JLLSource(jll; version=csl_gcc_jll_versions[cxx_major][jll],
+                                          target="gcc_cxx/$(cxx_major)"))
+            end
+        end
         if Sys.iswindows(target)
             # The MinGW-w64 version that GCC's runtime libraries were built against
             push!(gcc_deps, JLLSource("Mingw_jll"; version=v"11.0.1", target="mingw"))
@@ -228,7 +320,7 @@ function build_csl_bb2(version::VersionNumber; gcc_major::Function, unix_staticl
                 raw"""
                 extract ${prefix}/*
                 """,
-                csl_products(platform, gcc_major(platform), unix_staticlibs),
+                csl_products(platform, gcc_major(platform), unix_staticlibs, static_in_libdir),
                 get_default_target_spec(build_config);
                 jll_name = name,
                 platform,
