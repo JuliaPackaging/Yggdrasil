@@ -23,7 +23,7 @@ make -C lib -j${nproc}
 make -C lib install
 install -Dvm 644 include/iconv.h.inst ${includedir}/iconv.h
 
-# An explicit licence directory prevents BB2 from automatically collecting GPL COPYING.
+# An explicit license directory prevents BB2 from automatically collecting GPL COPYING.
 install_license COPYING.LIB
 
 # libiconv doesn't install a pkg-config file.  `libdir` is `lib` on Windows too, since
