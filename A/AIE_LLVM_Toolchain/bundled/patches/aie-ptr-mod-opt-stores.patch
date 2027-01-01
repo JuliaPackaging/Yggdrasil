@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-Date: Tue, 29 Dec 2026 09:44:52 +0000
+Date: Thu, 31 Dec 2026 19:30:00 +0000
 Subject: [PATCH] [AIE] Keep offset loads below aliasing stores
 
 `aie-ptr-mod-opt` moves a load with an immediate offset up to an earlier load
@@ -8,16 +8,15 @@ no copy. It only looked for barriers between the two, so the load could also
 move above a store to the same memory and read the old value.
 
 Look at the memory dependences as well. They come from the alias analysis, so
-a load can still move above a store to other memory. Two existing tests have
-such a store: their memory operands now say what they access.
+a load can still move above a store to other memory.
 
 Assisted-by: Claude Opus 5.6
 ---
-Upstream: https://github.com/Xilinx/llvm-aie/pull/1675 (open)
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1675 (open). Its two commits are one patch here.
 
  llvm/lib/Target/AIE/AIEGlobalCombinerPtrMods.cpp   |   8 +-
- .../reorder-across-side-effects.mir                | 144 +++++++++++++++++++--
- 2 files changed, 136 insertions(+), 16 deletions(-)
+ .../reorder-across-side-effects.mir                | 143 +++++++++++++++++++--
+ 2 files changed, 135 insertions(+), 16 deletions(-)
 
 diff --git a/llvm/lib/Target/AIE/AIEGlobalCombinerPtrMods.cpp b/llvm/lib/Target/AIE/AIEGlobalCombinerPtrMods.cpp
 index 07c3afe36f3c2b74865e5eed9563f904adf18026..0b9190b2a8ff03443ef948094662a74795e9c5a5 100644
@@ -41,7 +40,7 @@ index 07c3afe36f3c2b74865e5eed9563f904adf18026..0b9190b2a8ff03443ef948094662a747
  
      // The instruction would move from its current position to the candidate's
 diff --git a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/global-combiners/reorder-across-side-effects.mir b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/global-combiners/reorder-across-side-effects.mir
-index 7d161b9e8b032937a11215257a8e2de28eb16dd7..bd7ad96503e76fd326e41462bac4232f67a1becb 100644
+index 7d161b9e8b032937a11215257a8e2de28eb16dd7..193ea0cfc3df6a6e24ce66f3b86006a5c3d6fa23 100644
 --- a/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/global-combiners/reorder-across-side-effects.mir
 +++ b/llvm/test/CodeGen/AIE/aie2p/GlobalIsel/global-combiners/reorder-across-side-effects.mir
 @@ -13,6 +13,18 @@
@@ -103,7 +102,7 @@ index 7d161b9e8b032937a11215257a8e2de28eb16dd7..bd7ad96503e76fd326e41462bac4232f
      ; CHECK-NEXT: G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.aie2p.release), %lock2(s32), %lockval(s32)
      ; CHECK-NEXT: PseudoRET implicit $lr, implicit %first(s32), implicit %second(s32), implicit %ptr1(p0)
      %0:_(p0) = COPY $p0
-@@ -250,13 +262,121 @@ body:             |
+@@ -250,13 +262,120 @@ body:             |
  
      G_INTRINSIC_W_SIDE_EFFECTS intrinsic(@llvm.aie2p.acquire), %lock1(s32), %lockval(s32)
  
@@ -129,9 +128,9 @@ index 7d161b9e8b032937a11215257a8e2de28eb16dd7..bd7ad96503e76fd326e41462bac4232f
 +tracksRegLiveness: true
 +body:             |
 +  bb.0:
-+    liveins: $p0, $p1, $r0
++    liveins: $p0, $r0
 +    ; CHECK-LABEL: name: no_reorder_across_store
-+    ; CHECK: liveins: $p0, $p1, $r0
++    ; CHECK: liveins: $p0, $r0
 +    ; CHECK-NEXT: {{  $}}
 +    ; CHECK-NEXT: [[COPY:%[0-9]+]]:_(p0) = COPY $p0
 +    ; CHECK-NEXT: %value:_(s32) = COPY $r0
@@ -142,7 +141,6 @@ index 7d161b9e8b032937a11215257a8e2de28eb16dd7..bd7ad96503e76fd326e41462bac4232f
 +    ; CHECK-NEXT: %second:_(s32) = G_AIE_OFFSET_LOAD [[COPY]](p0), %off(s20) :: (load (s32) from %ir.p + 12)
 +    ; CHECK-NEXT: PseudoRET implicit $lr, implicit %first(s32), implicit %second(s32), implicit %ptr1(p0)
 +    %0:_(p0) = COPY $p0
-+    %1:_(p0) = COPY $p1
 +    %value:_(s32) = COPY $r0
 +    %off:_(s20) = G_CONSTANT i20 12
 +    %inc:_(s20) = G_CONSTANT i20 4

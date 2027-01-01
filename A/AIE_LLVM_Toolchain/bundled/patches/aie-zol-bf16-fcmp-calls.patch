@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Wed, 30 Dec 2026 20:42:50 +0000
+Subject: [PATCH] [AIE] Keep bf16 compare calls out of ZOLs
+
+`isAllowedInZOL` accepted every bf16 `fcmp`. The unordered relations and
+`ord` are widened to f32 and become calls of `__nesf2` and the like, so
+the zero-overhead loops around them had calls in them and could stop
+early. Reject these on all targets but AIE4, which has no calls for them.
+
+Reject `mul` of i64 vectors too: it becomes a call of `__muldi3` for each
+element, as the scalar one does.
+
+Assisted-by: Claude Opus 5.6
+---
+Upstream: https://github.com/Xilinx/llvm-aie/pull/1677 (open)
+
+ llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp |  12 ++-
+ .../Target/AIE/aie4/AIE4TargetTransformInfo.cpp    |   7 +-
+ llvm/test/CodeGen/AIE/aie2p/zol/no-rt-calls.ll     |  22 +++++
+ llvm/test/CodeGen/AIE/aie2ps/zol/no-rt-calls.ll    |  22 +++++
+ .../AIE/hardware-loops/zol-inline-ops-allowed.ll   | 102 +++++++++++++++++++++
+ 5 files changed, 161 insertions(+), 4 deletions(-)
+
+diff --git a/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp b/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
+index 9d8972a925f5cbeae49b655676a89de7dcf4cc94..428131d1b94f9640a4719d48d66530943a5045ba 100644
+--- a/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
++++ b/llvm/lib/Target/AIE/AIEBaseTargetTransformInfo.cpp
+@@ -179,6 +179,13 @@ bool AIETTICommon::isAllowedInZOL(Instruction &I) const {
+     if (!CmpTy->getScalarType()->isBFloatTy()) {
+       return false;
+     }
++    // vge.bf16 and vlt.bf16 are false for NaNs, so only the ordered relations
++    // use them. The other compares are widened to f32, which is a libcall.
++    const CmpInst::Predicate Pred = cast<FCmpInst>(I).getPredicate();
++    if (!CmpTy->isVectorTy() &&
++        (CmpInst::isUnordered(Pred) || Pred == CmpInst::FCMP_ORD)) {
++      return false;
++    }
+     break;
+   }
+   case Instruction::FPExt: {
+@@ -231,8 +238,9 @@ bool AIETTICommon::isAllowedInZOL(Instruction &I) const {
+   case Instruction::URem:
+     return false;
+   case Instruction::Mul:
+-    // i32 MUL is legal; i64 MUL lowers to a __muldi3 libcall.
+-    if (!Ty->isVectorTy() && Ty->getScalarType()->getScalarSizeInBits() > 32)
++    // i32 MUL is legal; i64 MUL lowers to a __muldi3 libcall, for each element
++    // of a vector.
++    if (Ty->getScalarSizeInBits() > 32)
+       return false;
+     break;
+   }
+diff --git a/llvm/lib/Target/AIE/aie4/AIE4TargetTransformInfo.cpp b/llvm/lib/Target/AIE/aie4/AIE4TargetTransformInfo.cpp
+index d41b08aaa4a9a5965553bf528d6e86fa328105be..5221e3b909f9ac7deefb31635c25496d8727cd4c 100644
+--- a/llvm/lib/Target/AIE/aie4/AIE4TargetTransformInfo.cpp
++++ b/llvm/lib/Target/AIE/aie4/AIE4TargetTransformInfo.cpp
+@@ -52,10 +52,13 @@ bool AIE4TTICommon::isAllowedInZOL(Instruction &I) const {
+     if (I.getType()->getScalarType()->isFloatTy())
+       return true;
+     break;
+-  case Instruction::FCmp:
+-    if (I.getOperand(0)->getType()->getScalarType()->isFloatTy())
++  case Instruction::FCmp: {
++    // bf16 compares are widened to f32.
++    const Type *CmpTy = I.getOperand(0)->getType()->getScalarType();
++    if (CmpTy->isFloatTy() || CmpTy->isBFloatTy())
+       return true;
+     break;
++  }
+   default:
+     break;
+   }
+diff --git a/llvm/test/CodeGen/AIE/aie2p/zol/no-rt-calls.ll b/llvm/test/CodeGen/AIE/aie2p/zol/no-rt-calls.ll
+index 7980f9cd7a991e333916f2ac83b1065dadc4cc1b..1f058ef2ec3c29c78838befb1c6d994902d8b79d 100644
+--- a/llvm/test/CodeGen/AIE/aie2p/zol/no-rt-calls.ll
++++ b/llvm/test/CodeGen/AIE/aie2p/zol/no-rt-calls.ll
+@@ -180,6 +180,28 @@ for.cond.cleanup:                                 ; preds = %for.body
+   ret i64 %m
+ }
+ 
++; A vector i64 mul lowers to a __muldi3 libcall for each element, so no ZOL must
++; be formed.
++
++; CHECK-NOT: llvm.set.loop.iterations
++; CHECK-NOT: llvm.loop.decrement
++
++define dso_local <8 x i64> @mul_v8i64_test(i32 noundef %n, <8 x i64> %x, <8 x i64> %y) local_unnamed_addr {
++entry:
++  br label %for.body
++
++for.body:                                         ; preds = %entry, %for.body
++  %i.05 = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %acc = phi <8 x i64> [ %x, %entry ], [ %m, %for.body ]
++  %m = mul <8 x i64> %acc, %y
++  %inc = add nuw nsw i32 %i.05, 1
++  %exitcond.not = icmp eq i32 %inc, %n
++  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
++
++for.cond.cleanup:                                 ; preds = %for.body
++  ret <8 x i64> %m
++}
++
+ ; frem lowers to a fmodf libcall, so no ZOL must be formed.
+ 
+ ; CHECK-NOT: llvm.set.loop.iterations
+diff --git a/llvm/test/CodeGen/AIE/aie2ps/zol/no-rt-calls.ll b/llvm/test/CodeGen/AIE/aie2ps/zol/no-rt-calls.ll
+index fb3939fb88afec85fb781e3713e4cbc33937d358..6af23bc666dfc9cbbb8cf45ebc187ce952f25427 100644
+--- a/llvm/test/CodeGen/AIE/aie2ps/zol/no-rt-calls.ll
++++ b/llvm/test/CodeGen/AIE/aie2ps/zol/no-rt-calls.ll
+@@ -178,6 +178,28 @@ for.cond.cleanup:                                 ; preds = %for.body
+   ret i64 %m
+ }
+ 
++; A vector i64 mul lowers to a __muldi3 libcall for each element, so no ZOL must
++; be formed.
++
++; CHECK-NOT: llvm.set.loop.iterations
++; CHECK-NOT: llvm.loop.decrement
++
++define dso_local <8 x i64> @mul_v8i64_test(i32 noundef %n, <8 x i64> %x, <8 x i64> %y) local_unnamed_addr {
++entry:
++  br label %for.body
++
++for.body:                                         ; preds = %entry, %for.body
++  %i.05 = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %acc = phi <8 x i64> [ %x, %entry ], [ %m, %for.body ]
++  %m = mul <8 x i64> %acc, %y
++  %inc = add nuw nsw i32 %i.05, 1
++  %exitcond.not = icmp eq i32 %inc, %n
++  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
++
++for.cond.cleanup:                                 ; preds = %for.body
++  ret <8 x i64> %m
++}
++
+ ; frem lowers to a fmodf libcall, so no ZOL must be formed.
+ 
+ ; CHECK-NOT: llvm.set.loop.iterations
+diff --git a/llvm/test/CodeGen/AIE/hardware-loops/zol-inline-ops-allowed.ll b/llvm/test/CodeGen/AIE/hardware-loops/zol-inline-ops-allowed.ll
+index ad35041837d263f9dbf07b17fff7d91e2e49f3a0..f93c2740cf868ef2cb2325400ce0539104e9e19d 100644
+--- a/llvm/test/CodeGen/AIE/hardware-loops/zol-inline-ops-allowed.ll
++++ b/llvm/test/CodeGen/AIE/hardware-loops/zol-inline-ops-allowed.ll
+@@ -141,6 +141,108 @@ for.cond.cleanup:
+   ret float %s
+ }
+ 
++; bf16 compares that are unordered, or ord, are widened to f32, and so lower to
++; __*sf2 libcalls, except on AIE4.
++; CHECK-LABEL: bf16_fcmp_une
++; FCMP-LIBCALL-NOT: call void @llvm.set.loop.iterations
++; FCMP-NATIVE: call void @llvm.set.loop.iterations
++; LEGAL-LABEL: name: bf16_fcmp_une
++; LEGAL-FCMP-LIBCALL: PseudoJL &__nesf2
++; LEGAL-FCMP-NATIVE-NOT: PseudoJL
++define dso_local bfloat @bf16_fcmp_une(ptr noalias %p, i32 noundef %n) local_unnamed_addr {
++entry:
++  br label %for.body
++
++for.body:
++  %i = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %a = phi bfloat [ 0.000000e+00, %entry ], [ %s, %for.body ]
++  %pp = getelementptr inbounds bfloat, ptr %p, i32 %i
++  %x = load bfloat, ptr %pp, align 2
++  %c = fcmp une bfloat %x, %a
++  %s = select i1 %c, bfloat %x, bfloat %a
++  %inc = add nuw nsw i32 %i, 1
++  %exitcond.not = icmp eq i32 %inc, %n
++  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
++
++for.cond.cleanup:
++  ret bfloat %s
++}
++
++; CHECK-LABEL: bf16_fcmp_ult
++; FCMP-LIBCALL-NOT: call void @llvm.set.loop.iterations
++; FCMP-NATIVE: call void @llvm.set.loop.iterations
++; LEGAL-LABEL: name: bf16_fcmp_ult
++; LEGAL-FCMP-LIBCALL: PseudoJL &__gesf2
++; LEGAL-FCMP-NATIVE-NOT: PseudoJL
++define dso_local bfloat @bf16_fcmp_ult(ptr noalias %p, i32 noundef %n) local_unnamed_addr {
++entry:
++  br label %for.body
++
++for.body:
++  %i = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %a = phi bfloat [ 0.000000e+00, %entry ], [ %s, %for.body ]
++  %pp = getelementptr inbounds bfloat, ptr %p, i32 %i
++  %x = load bfloat, ptr %pp, align 2
++  %c = fcmp ult bfloat %x, %a
++  %s = select i1 %c, bfloat %x, bfloat %a
++  %inc = add nuw nsw i32 %i, 1
++  %exitcond.not = icmp eq i32 %inc, %n
++  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
++
++for.cond.cleanup:
++  ret bfloat %s
++}
++
++; CHECK-LABEL: bf16_fcmp_ord
++; FCMP-LIBCALL-NOT: call void @llvm.set.loop.iterations
++; FCMP-NATIVE: call void @llvm.set.loop.iterations
++; LEGAL-LABEL: name: bf16_fcmp_ord
++; LEGAL-FCMP-LIBCALL: PseudoJL &__unordsf2
++; LEGAL-FCMP-NATIVE-NOT: PseudoJL
++define dso_local bfloat @bf16_fcmp_ord(ptr noalias %p, i32 noundef %n) local_unnamed_addr {
++entry:
++  br label %for.body
++
++for.body:
++  %i = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %a = phi bfloat [ 0.000000e+00, %entry ], [ %s, %for.body ]
++  %pp = getelementptr inbounds bfloat, ptr %p, i32 %i
++  %x = load bfloat, ptr %pp, align 2
++  %c = fcmp ord bfloat %x, %a
++  %s = select i1 %c, bfloat %x, bfloat %a
++  %inc = add nuw nsw i32 %i, 1
++  %exitcond.not = icmp eq i32 %inc, %n
++  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
++
++for.cond.cleanup:
++  ret bfloat %s
++}
++
++; The other bf16 compares use vge.bf16 or vlt.bf16, or eq.f and the like on AIE4.
++; CHECK-LABEL: bf16_fcmp_olt
++; CHECK: call void @llvm.set.loop.iterations
++; CHECK: call i1 @llvm.loop.decrement
++; LEGAL-LABEL: name: bf16_fcmp_olt
++; LEGAL-NOT: PseudoJL
++define dso_local bfloat @bf16_fcmp_olt(ptr noalias %p, i32 noundef %n) local_unnamed_addr {
++entry:
++  br label %for.body
++
++for.body:
++  %i = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %a = phi bfloat [ 0.000000e+00, %entry ], [ %s, %for.body ]
++  %pp = getelementptr inbounds bfloat, ptr %p, i32 %i
++  %x = load bfloat, ptr %pp, align 2
++  %c = fcmp olt bfloat %x, %a
++  %s = select i1 %c, bfloat %x, bfloat %a
++  %inc = add nuw nsw i32 %i, 1
++  %exitcond.not = icmp eq i32 %inc, %n
++  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body, !llvm.loop !0
++
++for.cond.cleanup:
++  ret bfloat %s
++}
++
+ ; CHECK-LABEL: f32_fadd
+ ; CHECK: call void @llvm.set.loop.iterations
+ ; CHECK: call i1 @llvm.loop.decrement
