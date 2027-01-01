@@ -1,0 +1,50 @@
+Build with MinGW: use the MSVC-only flags (/MP, /wd*, /openmp) only with MSVC, name the Windows system
+libraries without .lib, and compile the static febiotest, which is linked into febiolib, as part of
+febiolib, so that GNU ld doesn't see dllimport references to febiolib's own symbols.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -149,7 +149,7 @@
+ endif()
+ 
+ ##### Set up compiler flags #####
+-if(WIN32)
++if(MSVC)
+     add_compile_options(/MP /wd4996 /wd4251 /wd4275)
+ elseif(APPLE)
+     set(CMAKE_BUILD_RPATH @executable_path/../lib/;@executable_path/../Frameworks)
+@@ -216,7 +216,7 @@
+ file(GLOB SOURCES "FEBio/*.cpp")
+ add_executable (febio4 ${HEADERS} ${SOURCES})
+ 
+-if(WIN32)
++if(MSVC)
+     target_compile_options(febio4 PRIVATE /openmp)
+     target_compile_options(febiofluid PRIVATE /openmp)
+     target_compile_options(febiolib PRIVATE /openmp)
+@@ -406,7 +406,7 @@
+ 
+ 
+ if(WIN32)
+-	target_link_libraries(febio4 psapi.lib ws2_32.lib)
++	target_link_libraries(febio4 psapi ws2_32)
+ else()
+     target_link_libraries(febio4 -ldl)
+ endif()
+@@ -415,6 +415,7 @@
+ target_link_libraries(numcore PRIVATE fecore)
+ target_link_libraries(febioxml PRIVATE fecore)
+ target_link_libraries(febiotest PRIVATE fecore)
++target_compile_definitions(febiotest PRIVATE febiolib_EXPORTS)
+ target_link_libraries(febioplot PRIVATE fecore)
+ target_link_libraries(feimglib PRIVATE fecore)
+ target_link_libraries(feamr PRIVATE fecore)
+@@ -431,7 +432,7 @@
+ target_link_libraries(fecore PRIVATE febcode)
+ 
+ if (WIN32)
+-    target_link_libraries(febiolib PRIVATE psapi.lib)
++    target_link_libraries(febiolib PRIVATE psapi)
+ endif()
+ 
+ # Link FEBio libraries

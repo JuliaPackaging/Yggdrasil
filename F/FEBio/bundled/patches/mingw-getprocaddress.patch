@@ -1,0 +1,14 @@
+Cast GetProcAddress's FARPROC to void* explicitly, which GCC (MinGW) requires and MSVC does implicitly.
+
+diff -ru a/FEBioLib/plugin.cpp b/FEBioLib/plugin.cpp
+--- a/FEBioLib/plugin.cpp
++++ b/FEBioLib/plugin.cpp
+@@ -57,7 +57,7 @@
+ // Wrappers for system calls
+ #ifdef WIN32
+ FEBIO_PLUGIN_HANDLE LoadPlugin(const char* szfile) { return LoadLibraryA(szfile); }
+-void* FindPluginFunc(FEBIO_PLUGIN_HANDLE ph, const char* szfunc) { return GetProcAddress(ph, szfunc); }
++void* FindPluginFunc(FEBIO_PLUGIN_HANDLE ph, const char* szfunc) { return (void*)GetProcAddress(ph, szfunc); }
+ bool UnloadPlugin(FEBIO_PLUGIN_HANDLE ph) { return (FreeLibrary(ph) == TRUE); }
+ #endif
+ #ifdef LINUX

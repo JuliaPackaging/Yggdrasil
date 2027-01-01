@@ -1,0 +1,39 @@
+Define the max macro in these headers only for MSVC: with MinGW it breaks the libstdc++ headers
+included after them, and the code uses std::max there as on Linux.
+
+diff -ru a/FEBioMech/FEDamageMaterialPoint.h b/FEBioMech/FEDamageMaterialPoint.h
+--- a/FEBioMech/FEDamageMaterialPoint.h
++++ b/FEBioMech/FEDamageMaterialPoint.h
+@@ -30,7 +30,7 @@
+ #include "FEReactiveMaterialPoint.h"
+ #include "febiomech_api.h"
+ 
+-#ifdef WIN32
++#ifdef _MSC_VER
+ #define max(a,b) ((a)>(b)?(a):(b))
+ #endif
+ 
+diff -ru a/FEBioMech/FEDamageTransIsoMooneyRivlin.h b/FEBioMech/FEDamageTransIsoMooneyRivlin.h
+--- a/FEBioMech/FEDamageTransIsoMooneyRivlin.h
++++ b/FEBioMech/FEDamageTransIsoMooneyRivlin.h
+@@ -29,7 +29,7 @@
+ #pragma once
+ #include "FEUncoupledMaterial.h"
+ 
+-#ifdef WIN32
++#ifdef _MSC_VER
+ #define max(a,b) ((a)>(b)?(a):(b))
+ #endif
+ 
+diff -ru a/FEBioMech/FEReactiveMaterialPoint.h b/FEBioMech/FEReactiveMaterialPoint.h
+--- a/FEBioMech/FEReactiveMaterialPoint.h
++++ b/FEBioMech/FEReactiveMaterialPoint.h
+@@ -30,7 +30,7 @@
+ #include <FECore/FEMaterialPoint.h>
+ #include "febiomech_api.h"
+ 
+-#ifdef WIN32
++#ifdef _MSC_VER
+ #define max(a,b) ((a)>(b)?(a):(b))
+ #endif
+ 
