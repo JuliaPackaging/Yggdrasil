@@ -78,12 +78,14 @@ ninja install
 platforms = supported_platforms()
 
 # The products that we will ensure are always built
+# The JLL opens these in this order. Keep each library after the ones it links to, so that
+# an older system GLib in LD_LIBRARY_PATH is not picked up instead.
 products = [
-    LibraryProduct(["libgio-2", "libgio-2.0"], :libgio),
     LibraryProduct(["libglib-2", "libglib-2.0"], :libglib),
     LibraryProduct(["libgmodule-2", "libgmodule-2.0"], :libgmodule),
     LibraryProduct(["libgobject-2", "libgobject-2.0"], :libgobject),
     LibraryProduct(["libgthread-2", "libgthread-2.0"], :libgthread),
+    LibraryProduct(["libgio-2", "libgio-2.0"], :libgio),
     LibraryProduct(["libgirepository-2", "libgirepository-2.0"], :libgirepository),
 ]
 
