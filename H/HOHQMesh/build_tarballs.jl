@@ -3,11 +3,11 @@
 using BinaryBuilder, Pkg
 
 name = "HOHQMesh"
-version = v"1.7.0"
+version = v"1.8.0"
 
 # Collection of sources required to complete build
 sources = [
-    ArchiveSource("https://github.com/trixi-framework/HOHQMesh/releases/download/v$(version)/HOHQMesh-v$(version).tar.gz", "e6f69449a3ec7e5703709e02e98dd0b0077a4028e4ad21f58bff5aa36840e4d5"),
+    ArchiveSource("https://github.com/trixi-framework/HOHQMesh/releases/download/v$(version)/HOHQMesh-v$(version).tar.gz", "a701e8164ca75bef9cfee4ef7a4c8da190e171e05cbc6a93385f2585c832b639"),
 ]
 
 # Bash recipe for building across all platforms
@@ -64,4 +64,4 @@ dependencies = Dependency[
 
 # Build the tarballs, and possibly a `build.jl` as well.
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               preferred_gcc_version = v"9.1.0", julia_compat="1.6")
+               preferred_gcc_version = v"9.1.0", julia_compat="1.10")
