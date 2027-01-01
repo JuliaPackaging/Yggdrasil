@@ -7,14 +7,14 @@ include(joinpath(YGGDRASIL_DIR, "platforms", "llvm.jl"))
 include("../common.jl")
 
 name = "Clang_unified"
-version = v"0.1.17"
+version = v"0.1.18"
 llvm_full_versions = [
-    v"15.0.7+12",               # Julia 1.10
-    v"16.0.6+6",                # Julia 1.11
+    v"15.0.7+17",               # Julia 1.10
+    v"16.0.6+9",                # Julia 1.11
     # v"17.0.6+5",
-    v"18.1.7+5",                # Julia 1.12
+    v"18.1.7+9",                # Julia 1.12
     # v"19.1.7+2",
-    v"20.1.8+2",                # Julia 1.13
+    v"20.1.8+6",                # Julia 1.13
     v"21.1.8+1",
     v"22.1.8+1",
     v"23.1.4+5",                # Julia 1.14, 1.15
