@@ -4,11 +4,11 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "smf"
-version = v"0.3.4"
+version = v"0.3.6"
 
 sources = [
     GitSource("https://github.com/danlil240/smf-solver.git",
-              "8865e5df82da12fcc5dd242d727ecc2dec2cc6f9"; tag="v$(version)"),
+              "e9524c32970dc6556e7f03d05bf93881e5afe055"; tag="v$(version)"),
 ]
 
 script = raw"""
@@ -36,10 +36,12 @@ cmake -S solver -B build -G Ninja \
 cmake --build build -j ${nproc}
 cmake --install build
 
-install_license LICENSE
 install_license solver/third_party/LICENSE-Apache-2.0.txt
-install_license solver/third_party/metis/LICENSE
+install_license solver/third_party/LICENSE-hsl_ma97d.txt
 install_license solver/third_party/gklib/LICENSE.txt
+# Last, so that no other file named LICENSE replaces it. The one of METIS is
+# in share/doc/smf/third_party.
+install_license LICENSE
 """
 
 # libc++ with C++20's std::bit_cast and std::span
