@@ -33,6 +33,8 @@ atomic_patch -p1 "${WORKSPACE}/srcdir/patches/windows-near-far.patch"
 
 atomic_patch -p1 "${WORKSPACE}/srcdir/patches/CMakeLists.txt.patch"
 
+atomic_patch -p1 "${WORKSPACE}/srcdir/patches/split-edge-two-faces.patch"
+
 mkdir build
 cd build
 # GetDP needs Gmsh's private headers and symbols.
