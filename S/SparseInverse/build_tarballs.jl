@@ -1,12 +1,12 @@
 using BinaryBuilder, Pkg
 
 name = "SparseInverse"
-version = v"0.1.1"
+version = v"0.1.2"
 
 sources = [
     GitSource(
         "https://github.com/100110110101/SparseInverse.git",
-        "6332d908a91a64cf814bfc8a5b39ae9fe58d0173";
+        "748e4aabacf6422f263d9b7e421fb5065d86bfcd";
         tag = "v$(version)",
     ),
 ]
