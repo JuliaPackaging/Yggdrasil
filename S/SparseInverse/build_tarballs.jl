@@ -7,7 +7,7 @@ sources = [
     GitSource(
         "https://github.com/100110110101/SparseInverse.git",
         "6332d908a91a64cf814bfc8a5b39ae9fe58d0173";
-        tag = "v0.1.1",
+        tag = "v$(version)",
     ),
 ]
 
